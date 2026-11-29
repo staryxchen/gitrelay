@@ -20,11 +20,11 @@
 2. **强制回环监听**：`LISTEN_ADDR` 必须校验为回环地址（`127.0.0.1`、`::1` 或 `localhost`）。不要在 Go 进程内实现登录鉴权或公网暴露，公网访问控制与 TLS 统一由前置反代负责。
 3. **无状态流式转发**：禁止引入本地磁盘缓存。响应必须使用 `sync.Pool` 固定缓冲逐块流式写出并及时 `Flush`；上下游压缩流原样透传，禁止在进程内解压或重压请求/响应体。
 4. **严格目标与协议边界**：
-   - 仅放行校验通过的 `https://github.com:443` Git Smart HTTP 端点，默认保持只读（拒绝 `git-receive-pack`、Release、Archive、Raw 等路径）。
+   - 仅放行校验通过的 `https://github.com:443` Git Smart HTTP 端点。默认只读，拒绝 `git-receive-pack`、Release、Archive、Raw 等路径。`ENABLE_PUSH=true` 时额外放行 `GET /info/refs?service=git-receive-pack` 与 `POST /git-receive-pack`，且启动时要求 `ENABLE_AUTH_PASSTHROUGH=true`。
    - `CONNECT` 与非 `GET`/`POST` 请求必须在限流和并发槽之前直接返回 `405 Method Not Allowed` 与 `Allow: GET, POST`。
    - 上游拨号必须先解析全部 DNS 记录，拒绝任意非公网地址后直连数字 IP，防止 DNS rebinding 与 SSRF。
-   - 不在服务端跟随上游重定向。仅 `GET /info/refs?service=git-upload-pack` 的 `301`、`302`、`307`、`308`，且单个 `Location` 经 `parseRedirectTarget` 校验后仍是 `https://github.com` 只读路径时，改写为中继根相对路径返回。源站相对路径只拼接 `https://github.com`，不使用 `url.ResolveReference`。自环、跨主机、`POST` 及其他 `3xx` 返回 `502`。禁止为重放跳转而缓冲 `POST` 请求体。
-5. **零服务端凭据**：绝不在服务端配置或存储常驻 GitHub PAT。私有仓库只读拉取通过默认关闭的 `ENABLE_AUTH_PASSTHROUGH`（默认 `false`）按需透传客户端 `Authorization`（仅限 `https://github.com`）与上游 `401` `WWW-Authenticate`，后续写入能力也必须共用同一边界，且严禁把 `Authorization` 或 `Cookie` 写入任何日志或错误响应。
+   - 不在服务端跟随上游重定向。仅 `GET /info/refs?service=git-upload-pack` 的 `301`、`302`、`307`、`308`，且单个 `Location` 经 `parseRedirectTarget` 校验后仍是 `https://github.com` 只读路径时，改写为中继根相对路径返回。`parseRedirectTarget` 固定以 `allowPush=false` 校验 `Location`。`git-receive-pack` 的 `3xx` 返回 `502`。源站相对路径只拼接 `https://github.com`，不使用 `url.ResolveReference`。自环、跨主机、`POST` 及其他 `3xx` 返回 `502`。禁止为重放跳转而缓冲 `POST` 请求体。
+5. **零服务端凭据**：绝不在服务端配置或存储常驻 GitHub PAT。私有仓库读取与可选 `git push` 共用默认关闭的 `ENABLE_AUTH_PASSTHROUGH`（默认 `false`），按需透传客户端 `Authorization`（仅限 `https://github.com`）与上游 `401` `WWW-Authenticate`。`ENABLE_PUSH=true` 在启动时要求 `ENABLE_AUTH_PASSTHROUGH=true`。严禁把 `Authorization` 或 `Cookie` 写入任何日志或错误响应。
 6. **O(1) 轻量观测**：结构化 JSON 日志不输出原始 URL、查询参数与请求头；`/metrics` 仅暴露固定 `atomic.Int64` 标量，禁止引入按仓库或 IP 展开的高基数标签。
 7. **禁止泄露私有环境信息**：仓库代码、文档、脚本、测试、PR 与 Issue 中严禁出现真实个人域名、VPS IP、白名单出口 IP、自定义 SSH 端口或凭据，统一使用 `relay.example.com` 与 `<ALLOWED_CLIENT_IP>` 占位。
 
@@ -41,7 +41,7 @@ bash -n scripts/*.sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/gitrelay ./gitrelay
 ```
 
-集成测试会在临时目录用本机 `git` 与 `git-http-backend` 创建 60 分支仓库，覆盖真实 `git clone`、增量 `git fetch`、`Content-Encoding: gzip` 请求体转发、私有仓库 `401 -> 200` 凭据透传（`credential.helper`）、默认关闭时的凭据剥离、日志零泄漏校验与 `git push` 拦截。
+集成测试会在临时目录用本机 `git` 与 `git-http-backend` 创建 60 分支仓库，覆盖真实 `git clone`、增量 `git fetch`、`Content-Encoding: gzip` 请求体转发、私有仓库先收到 `401` 再凭据重试得到 `200` 的透传（`credential.helper`）、默认关闭时的凭据剥离、日志零泄漏校验，以及默认 `git push` 拦截。开启 `ENABLE_PUSH` 后，另有 HTTP/2 上游上的已知长度与分块 `git push`、错误 PAT、`413` 和 `git-receive-pack` 重定向拒绝。
 
 ### 本地回环冒烟检查
 

@@ -29,12 +29,25 @@ func testConfig() config {
 		RequestsPerSec:  10000,
 		Burst:           10000,
 		GitRequestBytes: 1024,
+		GitPushBytes:    2048,
 	}
 }
 
 func localUpstream(t *testing.T, handler http.HandlerFunc) *http.Client {
 	t.Helper()
-	upstream := httptest.NewTLSServer(handler)
+	return localTLSUpstream(t, false, handler)
+}
+
+func http2Upstream(t *testing.T, handler http.HandlerFunc) *http.Client {
+	t.Helper()
+	return localTLSUpstream(t, true, handler)
+}
+
+func localTLSUpstream(t *testing.T, http2 bool, handler http.HandlerFunc) *http.Client {
+	t.Helper()
+	upstream := httptest.NewUnstartedServer(handler)
+	upstream.EnableHTTP2 = http2
+	upstream.StartTLS()
 	t.Cleanup(upstream.Close)
 	local, _ := url.Parse(upstream.URL)
 	tr := upstream.Client().Transport.(*http.Transport).Clone()
@@ -460,17 +473,17 @@ func TestForwardHeadersRejectsUntrustedUpstream(t *testing.T) {
 		{Scheme: "http", Host: "github.com"},
 		{Scheme: "https", Host: "evil.example"},
 	} {
-		got := forwardHeaders(src, actionInfoRefs, upstream, true)
+		got := forwardHeaders(src, actionUploadPackRefs, upstream, true)
 		if got.Get("Authorization") != "" {
 			t.Errorf("upstream=%v Authorization=%q", upstream, got.Get("Authorization"))
 		}
 	}
 	trusted := &url.URL{Scheme: "https", Host: "github.com"}
-	got := forwardHeaders(src, actionInfoRefs, trusted, true)
+	got := forwardHeaders(src, actionUploadPackRefs, trusted, true)
 	if vals := got.Values("Authorization"); len(vals) != 2 || vals[0] != sentinelAuthorization || vals[1] != "Bearer second" {
 		t.Fatalf("trusted Authorization=%#v", vals)
 	}
-	if denied := forwardHeaders(src, actionInfoRefs, trusted, false); denied.Get("Authorization") != "" {
+	if denied := forwardHeaders(src, actionUploadPackRefs, trusted, false); denied.Get("Authorization") != "" {
 		t.Fatalf("allowAuth false Authorization=%q", denied.Get("Authorization"))
 	}
 }
@@ -623,5 +636,269 @@ func TestRedirectRewriteAndRejections(t *testing.T) {
 	}
 	if errorsOf(t) != "gitrelay_upstream_errors_total 3" {
 		t.Fatal("rejected redirects did not increment upstream errors", errorsOf(t))
+	}
+}
+
+func assertNoSentinel(t *testing.T, logs string, out *httptest.ResponseRecorder) {
+	t.Helper()
+	blob := logs + out.Body.String() + fmt.Sprint(out.Header())
+	if strings.Contains(blob, sentinelToken) || strings.Contains(blob, sentinelEncoded) {
+		t.Fatalf("credential leaked logs=%s body=%q headers=%v", logs, out.Body.String(), out.Header())
+	}
+}
+
+func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
+	const (
+		receiveRefs = "/https://github.com/o/r.git/info/refs?service=git-receive-pack"
+		receivePack = "/https://github.com/o/r.git/git-receive-pack"
+	)
+	recvHdr := http.Header{
+		"Content-Type":  {"application/x-git-receive-pack-request"},
+		"Authorization": {sentinelAuthorization},
+		"Git-Protocol":  {"version=2"},
+	}
+	uploadHdr := http.Header{
+		"Content-Type":  {"application/x-git-upload-pack-request"},
+		"Authorization": {sentinelAuthorization},
+	}
+	pushCfg := testConfig()
+	pushCfg.EnablePush = true
+	pushCfg.AuthPassthrough = true
+	var upstreamCalls atomic.Int64
+	noUpstream := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		upstreamCalls.Add(1)
+		return nil, errors.New("unexpected upstream call")
+	})}
+
+	t.Run("disabled", func(t *testing.T) {
+		h := newHandler(testConfig(), handlerOptions{Client: noUpstream})
+		if out := proxyRequest(t, h, http.MethodGet, receiveRefs, recvHdr, ""); out.Code != http.StatusBadRequest {
+			t.Fatalf("refs code=%d", out.Code)
+		}
+		if out := proxyRequest(t, h, http.MethodPost, receivePack, recvHdr, "0000"); out.Code != http.StatusBadRequest {
+			t.Fatalf("pack code=%d", out.Code)
+		}
+		metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+		if upstreamCalls.Load() != 0 || !strings.Contains(metrics.Body.String(), "gitrelay_receive_pack_total 0\n") {
+			t.Fatalf("calls=%d metrics=%s", upstreamCalls.Load(), metrics.Body.String())
+		}
+	})
+
+	t.Run("identity_gzip_and_metrics", func(t *testing.T) {
+		var gotBody atomic.Value
+		var gotEncoding atomic.Value
+		client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			if r.Method == http.MethodPost {
+				gotBody.Store(string(body))
+				gotEncoding.Store(r.Header.Get("Content-Encoding"))
+				if r.Header.Get("Content-Type") != "application/x-git-receive-pack-request" {
+					t.Errorf("content-type %q", r.Header.Get("Content-Type"))
+				}
+				if r.URL.Path != "/o/r.git/git-receive-pack" {
+					t.Errorf("path %s", r.URL.Path)
+				}
+			}
+			if r.Header.Get("Git-Protocol") != "version=2" && r.Method == http.MethodPost {
+				t.Error("git protocol header lost")
+			}
+			w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+			io.WriteString(w, "0000")
+		})
+		var logs bytes.Buffer
+		h := newHandler(pushCfg, handlerOptions{Client: client, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+		refs := proxyRequest(t, h, http.MethodGet, receiveRefs, recvHdr, "")
+		if refs.Code != http.StatusOK {
+			t.Fatalf("refs code=%d body=%s", refs.Code, refs.Body.String())
+		}
+		assertNoSentinel(t, logs.String(), refs)
+		identity := proxyRequest(t, h, http.MethodPost, receivePack, recvHdr, "0000")
+		if identity.Code != http.StatusOK || identity.Body.String() != "0000" || gotBody.Load() != "0000" || gotEncoding.Load() != "" {
+			t.Fatalf("code=%d body=%q upstream=%v encoding=%v", identity.Code, identity.Body.String(), gotBody.Load(), gotEncoding.Load())
+		}
+		assertNoSentinel(t, logs.String(), identity)
+		folded := recvHdr.Clone()
+		folded.Set("Content-Encoding", "GZIP")
+		foldedOut := proxyRequest(t, h, http.MethodPost, receivePack, folded, "folded")
+		if foldedOut.Code != http.StatusOK || gotBody.Load() != "folded" || gotEncoding.Load() != "GZIP" {
+			t.Fatalf("code=%d upstream=%v encoding=%v", foldedOut.Code, gotBody.Load(), gotEncoding.Load())
+		}
+		assertNoSentinel(t, logs.String(), foldedOut)
+		text := logs.String()
+		if !strings.Contains(text, `"action":"info_refs"`) || !strings.Contains(text, `"action":"receive_pack"`) {
+			t.Fatalf("logs=%s", text)
+		}
+		metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+		if !strings.Contains(metrics.Body.String(), "gitrelay_receive_pack_total 2\n") ||
+			!strings.Contains(metrics.Body.String(), "gitrelay_request_bytes_total 10\n") {
+			t.Fatalf("metrics=%s", metrics.Body.String())
+		}
+	})
+
+	t.Run("media_type", func(t *testing.T) {
+		var logs bytes.Buffer
+		h := newHandler(pushCfg, handlerOptions{Client: noUpstream, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+		wrong := proxyRequest(t, h, http.MethodPost, receivePack, uploadHdr, "0000")
+		if wrong.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("wrong type code=%d", wrong.Code)
+		}
+		assertNoSentinel(t, logs.String(), wrong)
+		br := recvHdr.Clone()
+		br.Set("Content-Encoding", "br")
+		unsupported := proxyRequest(t, h, http.MethodPost, receivePack, br, "0000")
+		if unsupported.Code != http.StatusUnsupportedMediaType || upstreamCalls.Load() != 0 ||
+			!strings.Contains(logs.String(), `"error_kind":"unsupported_media_type"`) {
+			t.Fatalf("code=%d calls=%d logs=%s", unsupported.Code, upstreamCalls.Load(), logs.String())
+		}
+		assertNoSentinel(t, logs.String(), unsupported)
+	})
+
+	t.Run("unexpected_body", func(t *testing.T) {
+		var logs bytes.Buffer
+		h := newHandler(pushCfg, handlerOptions{Client: noUpstream, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+		out := proxyRequest(t, h, http.MethodGet, receiveRefs, recvHdr, "x")
+		if out.Code != http.StatusBadRequest || upstreamCalls.Load() != 0 || !strings.Contains(logs.String(), `"error_kind":"unexpected_body"`) {
+			t.Fatalf("code=%d calls=%d logs=%s", out.Code, upstreamCalls.Load(), logs.String())
+		}
+		assertNoSentinel(t, logs.String(), out)
+	})
+
+	t.Run("limits", func(t *testing.T) {
+		var calls atomic.Int64
+		client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		})
+		var logs bytes.Buffer
+		h := newHandler(pushCfg, handlerOptions{Client: client, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+		proxyChunked := func(path string, hdr http.Header, n int) *httptest.ResponseRecorder {
+			t.Helper()
+			r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(bytes.Repeat([]byte("x"), n)))
+			r.ContentLength = -1
+			r.TransferEncoding = []string{"chunked"}
+			r.Header = hdr.Clone()
+			out := httptest.NewRecorder()
+			h.ServeHTTP(out, r)
+			return out
+		}
+		for _, tt := range []struct {
+			name, path string
+			hdr        http.Header
+			n          int
+			chunked    bool
+			want       int
+		}{
+			{"upload_limit", uploadPackPath, uploadHdr, 1024, false, http.StatusOK},
+			{"upload_over", uploadPackPath, uploadHdr, 1025, false, http.StatusRequestEntityTooLarge},
+			{"receive_limit", receivePack, recvHdr, 2048, false, http.StatusOK},
+			{"receive_over", receivePack, recvHdr, 2049, false, http.StatusRequestEntityTooLarge},
+			{"chunked_upload_over", uploadPackPath, uploadHdr, 1025, true, http.StatusRequestEntityTooLarge},
+			{"chunked_receive_between", receivePack, recvHdr, 1500, true, http.StatusOK},
+			{"chunked_receive_over", receivePack, recvHdr, 2049, true, http.StatusRequestEntityTooLarge},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				before := calls.Load()
+				var out *httptest.ResponseRecorder
+				if tt.chunked {
+					out = proxyChunked(tt.path, tt.hdr, tt.n)
+				} else {
+					out = proxyRequest(t, h, http.MethodPost, tt.path, tt.hdr, strings.Repeat("x", tt.n))
+				}
+				if out.Code != tt.want {
+					t.Fatalf("code=%d body=%s", out.Code, out.Body.String())
+				}
+				if !tt.chunked && tt.want == http.StatusRequestEntityTooLarge && calls.Load() != before {
+					t.Fatalf("calls=%d want=%d", calls.Load(), before)
+				}
+				if tt.want != http.StatusOK {
+					assertNoSentinel(t, logs.String(), out)
+				}
+			})
+		}
+		if !strings.Contains(logs.String(), `"error_kind":"body_too_large"`) {
+			t.Fatalf("logs=%s", logs.String())
+		}
+	})
+
+	t.Run("redirect", func(t *testing.T) {
+		const loc = "https://github.com/o/new.git/info/refs?service=git-receive-pack&sig=TOPSECRET"
+		for _, tt := range []struct {
+			name, method, path string
+			status             int
+			hdr                http.Header
+			body               string
+		}{
+			{"refs", http.MethodGet, receiveRefs, http.StatusMovedPermanently, recvHdr, ""},
+			{"pack", http.MethodPost, receivePack, http.StatusFound, recvHdr, "0000"},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				client := scriptUpstream(tt.status, http.Header{"Location": {loc}}, "redirected", nil)
+				var logs bytes.Buffer
+				h := newHandler(pushCfg, handlerOptions{Client: client, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+				out := proxyRequest(t, h, tt.method, tt.path, tt.hdr, tt.body)
+				blob := logs.String() + out.Body.String() + fmt.Sprint(out.Header())
+				if out.Code != http.StatusBadGateway || out.Header().Get("Location") != "" ||
+					!strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) ||
+					strings.Contains(blob, "TOPSECRET") || strings.Contains(blob, "new.git") {
+					t.Fatalf("code=%d loc=%q logs=%s body=%q", out.Code, out.Header().Get("Location"), logs.String(), out.Body.String())
+				}
+				assertNoSentinel(t, logs.String(), out)
+			})
+		}
+	})
+}
+
+func TestLargePushStreamWithoutWholeObjectBuffer(t *testing.T) {
+	const size = 8 << 20
+	var got int64
+	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/o/r.git/git-receive-pack" {
+			http.Error(w, "unexpected path", http.StatusBadRequest)
+			return
+		}
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		got = n
+		w.WriteHeader(http.StatusOK)
+	})
+	cfg := testConfig()
+	cfg.EnablePush = true
+	cfg.GitRequestBytes = 1024
+	cfg.GitPushBytes = 16 << 20
+	h := newHandler(cfg, handlerOptions{Client: client})
+	proxy := httptest.NewServer(h)
+	defer proxy.Close()
+	req, err := http.NewRequest(http.MethodPost, proxy.URL+"/https://github.com/o/r.git/git-receive-pack", bytes.NewReader(bytes.Repeat([]byte("a"), size)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+	resp, err := proxy.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || got != size {
+		t.Fatalf("code=%d bytes=%d", resp.StatusCode, got)
+	}
+	metrics, err := proxy.Client().Get(proxy.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(metrics.Body)
+	metrics.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if !strings.Contains(text, "gitrelay_receive_pack_total 1\n") ||
+		!strings.Contains(text, fmt.Sprintf("gitrelay_request_bytes_total %d\n", size)) {
+		t.Fatalf("metrics=%s", text)
 	}
 }

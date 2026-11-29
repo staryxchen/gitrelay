@@ -31,6 +31,7 @@ type counters struct {
 	requests            atomic.Int64
 	infoRefs            atomic.Int64
 	uploadPack          atomic.Int64
+	receivePack         atomic.Int64
 	reqBytes            atomic.Int64
 	respBytes           atomic.Int64
 	upstreamErrors      atomic.Int64
@@ -197,40 +198,43 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.metrics(w)
 		return
 	}
-	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery)
+	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush)
 	if err != nil {
 		errorKind = "invalid_target"
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	repo = target.Owner + "/" + target.Repo
-	if target.Action == actionInfoRefs {
-		action = "info_refs"
+	action = target.Action.logName()
+	switch target.Action {
+	case actionUploadPackRefs, actionReceivePackRefs:
 		h.stats.infoRefs.Add(1)
-	} else {
-		action = "upload_pack"
+	case actionUploadPack:
 		h.stats.uploadPack.Add(1)
+	case actionReceivePack:
+		h.stats.receivePack.Add(1)
 	}
-	if target.Action != actionUploadPack && (r.ContentLength > 0 || len(r.TransferEncoding) > 0) {
+	if !target.Action.hasRequestBody() && (r.ContentLength > 0 || len(r.TransferEncoding) > 0) {
 		errorKind = "unexpected_body"
 		http.Error(w, "request body is not supported", http.StatusBadRequest)
 		return
 	}
 	var body io.Reader
-	if target.Action == actionUploadPack {
+	if target.Action.hasRequestBody() {
 		ce := r.Header.Get("Content-Encoding")
-		if r.Header.Get("Content-Type") != "application/x-git-upload-pack-request" ||
+		if r.Header.Get("Content-Type") != target.Action.requestContentType() ||
 			(ce != "" && !strings.EqualFold(ce, "gzip")) {
 			errorKind = "unsupported_media_type"
-			http.Error(w, "expected git-upload-pack request (identity or gzip)", http.StatusUnsupportedMediaType)
+			http.Error(w, "expected "+target.Action.expectedRequestLabel()+" request (identity or gzip)", http.StatusUnsupportedMediaType)
 			return
 		}
-		if r.ContentLength > h.cfg.GitRequestBytes {
+		limit := target.Action.maxRequestBytes(h.cfg)
+		if r.ContentLength > limit {
 			errorKind = "body_too_large"
 			http.Error(w, "git request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, h.cfg.GitRequestBytes)}
+		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, limit)}
 		body = reqCounter
 	}
 	up, err := http.NewRequestWithContext(r.Context(), r.Method, target.UpstreamURL.String(), body)
@@ -240,7 +244,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		return
 	}
 	up.Header = forwardHeaders(r.Header, target.Action, target.UpstreamURL, h.cfg.AuthPassthrough)
-	if target.Action == actionUploadPack {
+	if target.Action.hasRequestBody() {
 		up.ContentLength = r.ContentLength
 	}
 	upstreamStart := h.now()
@@ -338,7 +342,7 @@ func forwardHeaders(src http.Header, action gitAction, upstream *url.URL, allowA
 	for _, name := range [...]string{"Content-Type", "Git-Protocol", "Accept", "Accept-Encoding", "Cache-Control", "Pragma"} {
 		copyHeader(name)
 	}
-	if action == actionUploadPack {
+	if action.hasRequestBody() {
 		copyHeader("Content-Encoding")
 	}
 	if allowAuth && upstream != nil && upstream.Scheme == "https" && upstream.Host == allowedUpstreamHost {
@@ -390,6 +394,7 @@ func (h *handler) metrics(w http.ResponseWriter) {
 		{"requests_total", "counter", h.stats.requests.Load()},
 		{"info_refs_total", "counter", h.stats.infoRefs.Load()},
 		{"upload_pack_total", "counter", h.stats.uploadPack.Load()},
+		{"receive_pack_total", "counter", h.stats.receivePack.Load()},
 		{"active_requests", "gauge", int64(len(h.slots))},
 		{"request_bytes_total", "counter", h.stats.reqBytes.Load()},
 		{"response_bytes_total", "counter", h.stats.respBytes.Load()},

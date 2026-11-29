@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/cgi"
@@ -581,4 +582,273 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 		}
 		omitPAT(t, logs.String())
 	})
+}
+
+func TestRealGitPush(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git executable not installed; protocol boundary tests still run")
+	}
+	const authUser, authPAT, wrongPAT = "x-access-token", "ghp_push_secret", "ghp_push_wrong"
+	validAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(authUser+":"+authPAT))
+	cred := func(key string) string {
+		return `!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$` + key + `"; fi; }; f`
+	}
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_TERMINAL_PROMPT=0", "TEST_PAT="+authPAT, "TEST_WRONG_PAT="+wrongPAT)
+	run := func(ok bool, args ...string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, git, args...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			t.Fatalf("git %v timed out: %v\n%s", args, ctx.Err(), out)
+		}
+		if ok != (err == nil) {
+			t.Fatalf("git %v ok=%v: %v\n%s", args, ok, err, out)
+		}
+		return string(out)
+	}
+	backend := filepath.Join(strings.TrimSpace(run(true, "--exec-path")), "git-http-backend")
+	if _, err := os.Stat(backend); err != nil {
+		t.Skip("git-http-backend is not installed")
+	}
+	root, seed := t.TempDir(), t.TempDir()
+	bare := filepath.Join(root, "o", "r.git")
+	run(true, "init", "--bare", "--template=", bare)
+	run(true, "init", "--template=", seed)
+	run(true, "-C", seed, "checkout", "-b", "main")
+	commit := func(dir, name, content, msg string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		run(true, "-C", dir, "add", name)
+		run(true, "-C", dir, "-c", "user.name=Gitrelay Test", "-c", "user.email=test@example.invalid",
+			"-c", "core.hooksPath="+os.DevNull, "commit", "--no-gpg-sign", "-m", msg)
+	}
+	commit(seed, "file.txt", "push-v1", "init")
+	run(true, "-C", seed, "push", bare, "HEAD:main")
+	run(true, "--git-dir="+bare, "symbolic-ref", "HEAD", "refs/heads/main")
+	rev := func() string {
+		t.Helper()
+		return strings.TrimSpace(run(true, "--git-dir="+bare, "rev-parse", "refs/heads/main"))
+	}
+	pattern := func(n int, step byte) string {
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = byte(i)*step + 1
+		}
+		return string(buf)
+	}
+
+	type pushHit struct {
+		method, path, query, auth, proto string
+		clen                             int64
+	}
+	var hitMu sync.Mutex
+	var hits []pushHit
+	resetHits := func() {
+		hitMu.Lock()
+		hits = nil
+		hitMu.Unlock()
+	}
+	snapshot := func() []pushHit {
+		hitMu.Lock()
+		defer hitMu.Unlock()
+		out := make([]pushHit, len(hits))
+		copy(out, hits)
+		return out
+	}
+	record := func(r *http.Request) {
+		hitMu.Lock()
+		hits = append(hits, pushHit{r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"), r.Proto, r.ContentLength})
+		hitMu.Unlock()
+	}
+	isReceive := func(r *http.Request) bool {
+		return strings.Contains(r.URL.Path, "git-receive-pack") || r.URL.RawQuery == "service=git-receive-pack"
+	}
+	client := http2Upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		if !isReceive(r) {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != validAuth {
+			w.Header().Set("WWW-Authenticate", `Basic realm="GitHub"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		(&cgi.Handler{Path: backend, Root: "/", Dir: root, Env: []string{
+			"GIT_PROJECT_ROOT=" + root,
+			"GIT_HTTP_EXPORT_ALL=1",
+			"GIT_PROTOCOL=" + r.Header.Get("Git-Protocol"),
+			"REMOTE_USER=gitrelay",
+		}}).ServeHTTP(w, r)
+	})
+	redirectClient := http2Upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		if !isReceive(r) {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodPost {
+			http.Error(w, "unexpected push", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Location", "https://github.com/location-sentinel/r.git/info/refs?service=git-receive-pack")
+		w.WriteHeader(http.StatusMovedPermanently)
+	})
+
+	work := filepath.Join(t.TempDir(), "work")
+	run(true, "clone", "--quiet", bare, work)
+
+	var proxy *httptest.Server
+	t.Cleanup(func() {
+		if proxy != nil {
+			proxy.Close()
+		}
+	})
+	start := func(up *http.Client, max int64) *syncBuffer {
+		t.Helper()
+		if proxy != nil {
+			proxy.Close()
+		}
+		resetHits()
+		logs := &syncBuffer{}
+		cfg := testConfig()
+		cfg.AuthPassthrough = true
+		cfg.EnablePush = true
+		cfg.GitRequestBytes = 1 << 20
+		cfg.GitPushBytes = max
+		proxy = httptest.NewServer(newHandler(cfg, handlerOptions{
+			Client: up, Logger: slog.New(slog.NewJSONHandler(logs, nil)),
+		}))
+		run(true, "-C", work, "remote", "set-url", "origin", proxy.URL+"/https://github.com/o/r.git")
+		return logs
+	}
+	omit := func(text string) {
+		t.Helper()
+		for _, pat := range []string{authPAT, wrongPAT} {
+			for _, secret := range []string{
+				pat,
+				base64.StdEncoding.EncodeToString([]byte(pat)),
+				base64.StdEncoding.EncodeToString([]byte(authUser + ":" + pat)),
+			} {
+				if strings.Contains(text, secret) {
+					t.Fatal("credential appeared in logs or output")
+				}
+			}
+		}
+	}
+	push := func(ok bool, key string, extra ...string) string {
+		t.Helper()
+		args := append([]string{"-C", work}, extra...)
+		args = append(args, "-c", "credential.helper="+cred(key), "push", "origin", "HEAD:main")
+		return run(ok, args...)
+	}
+	postCount := func() int {
+		n := 0
+		for _, hit := range snapshot() {
+			if hit.method == http.MethodPost {
+				n++
+			}
+		}
+		return n
+	}
+
+	logs := start(client, 128<<20)
+	before := rev()
+	commit(work, "file.txt", "push-v2", "small")
+	out := push(true, "TEST_PAT")
+	if rev() == before {
+		t.Fatal("small push did not update the ref")
+	}
+	var sawChallenge, sawAuthedGet, sawKnownPost, sawHTTP2 bool
+	for _, hit := range snapshot() {
+		if hit.proto == "HTTP/2.0" {
+			sawHTTP2 = true
+		}
+		if hit.method == http.MethodGet && hit.query == "service=git-receive-pack" && hit.auth == "" {
+			sawChallenge = true
+		}
+		if hit.method == http.MethodGet && hit.query == "service=git-receive-pack" && hit.auth == validAuth {
+			sawAuthedGet = true
+		}
+		if hit.method == http.MethodPost && hit.path == "/o/r.git/git-receive-pack" && hit.clen >= 0 && hit.auth == validAuth {
+			sawKnownPost = true
+		}
+	}
+	if !sawChallenge || !sawAuthedGet || !sawKnownPost || !sawHTTP2 || !strings.Contains(logs.String(), `"action":"receive_pack"`) {
+		t.Fatalf("hits=%+v logs=%s out=%s", snapshot(), logs.String(), out)
+	}
+	metricsResp, err := proxy.Client().Get(proxy.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metricsBody, err := io.ReadAll(metricsResp.Body)
+	metricsResp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics := string(metricsBody); strings.Contains(metrics, "gitrelay_receive_pack_total 0\n") || strings.Contains(metrics, "gitrelay_request_bytes_total 0\n") {
+		t.Fatalf("metrics=%s", metrics)
+	}
+	omit(logs.String() + out)
+
+	before = rev()
+	resetHits()
+	commit(work, "big.bin", pattern(32<<10, 17), "chunked")
+	out = push(true, "TEST_PAT", "-c", "http.postBuffer=4096")
+	if rev() == before {
+		t.Fatal("chunked push did not update the ref")
+	}
+	sawChunked := false
+	for _, hit := range snapshot() {
+		if hit.method == http.MethodPost && hit.clen < 0 && hit.proto == "HTTP/2.0" {
+			sawChunked = true
+		}
+	}
+	if !sawChunked {
+		t.Fatalf("expected chunked HTTP/2 POST, hits=%+v out=%s", snapshot(), out)
+	}
+	omit(logs.String() + out)
+
+	before = rev()
+	resetHits()
+	commit(work, "file.txt", "wrong-pat", "wrong")
+	out = push(false, "TEST_WRONG_PAT")
+	if rev() != before || !strings.Contains(logs.String(), `"status":401`) {
+		t.Fatalf("rev changed=%v out=%s logs=%s", rev() != before, out, logs.String())
+	}
+	omit(logs.String() + out)
+
+	logs = start(client, 256)
+	before = rev()
+	commit(work, "medium.bin", pattern(4096, 31), "known-too-big")
+	out = push(false, "TEST_PAT", "-c", "http.postBuffer=1048576")
+	if rev() != before || postCount() != 0 || !strings.Contains(logs.String(), `"status":413`) || !strings.Contains(logs.String(), `"error_kind":"body_too_large"`) {
+		t.Fatalf("posts=%d out=%s logs=%s", postCount(), out, logs.String())
+	}
+	omit(logs.String() + out)
+
+	before = rev()
+	resetHits()
+	commit(work, "chunked.bin", pattern(16<<10, 13), "chunked-too-big")
+	out = push(false, "TEST_PAT", "-c", "http.postBuffer=2048")
+	if rev() != before || !strings.Contains(logs.String(), `"error_kind":"body_too_large"`) {
+		t.Fatalf("out=%s logs=%s", out, logs.String())
+	}
+	omit(logs.String() + out)
+
+	logs = start(redirectClient, 128<<20)
+	before = rev()
+	out = push(false, "TEST_PAT")
+	blob := logs.String() + out
+	if rev() != before || postCount() != 0 || strings.Contains(blob, "location-sentinel") || !strings.Contains(logs.String(), `"status":502`) || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) {
+		t.Fatalf("posts=%d out=%s logs=%s", postCount(), out, logs.String())
+	}
+	omit(blob)
 }

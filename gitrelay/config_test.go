@@ -9,7 +9,7 @@ func cleanConfigEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
 		"LISTEN_ADDR", "MAX_CONCURRENT", "REQUESTS_PER_SECOND", "REQUEST_BURST", "GIT_REQUEST_MAX_BYTES",
-		"ENABLE_AUTH_PASSTHROUGH",
+		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH",
 	} {
 		old, present := os.LookupEnv(name)
 		os.Unsetenv(name)
@@ -35,6 +35,12 @@ func TestConfigurationValidation(t *testing.T) {
 	if c.AuthPassthrough {
 		t.Fatal("default AuthPassthrough = true, want false")
 	}
+	if c.EnablePush {
+		t.Fatal("default EnablePush = true, want false")
+	}
+	if c.GitPushBytes != 128<<20 {
+		t.Fatalf("default GitPushBytes = %d, want %d", c.GitPushBytes, 128<<20)
+	}
 	for _, listen := range []string{"[::1]:8080", "localhost:9090"} {
 		t.Run("valid_"+listen, func(t *testing.T) {
 			t.Setenv("LISTEN_ADDR", listen)
@@ -56,9 +62,16 @@ func TestConfigurationValidation(t *testing.T) {
 		{"REQUEST_BURST", "10001"},
 		{"GIT_REQUEST_MAX_BYTES", "1073741825"},
 		{"GIT_REQUEST_MAX_BYTES", "0"},
+		{"GIT_PUSH_MAX_BYTES", "0"},
+		{"GIT_PUSH_MAX_BYTES", "-1"},
+		{"GIT_PUSH_MAX_BYTES", "abc"},
+		{"GIT_PUSH_MAX_BYTES", "1073741825"},
 		{"ENABLE_AUTH_PASSTHROUGH", ""},
 		{"ENABLE_AUTH_PASSTHROUGH", "yes"},
 		{"ENABLE_AUTH_PASSTHROUGH", "2"},
+		{"ENABLE_PUSH", ""},
+		{"ENABLE_PUSH", "yes"},
+		{"ENABLE_PUSH", "2"},
 	} {
 		t.Run(tt.name+"="+tt.value, func(t *testing.T) {
 			t.Setenv(tt.name, tt.value)
@@ -73,5 +86,37 @@ func TestConfigurationValidation(t *testing.T) {
 		if err != nil || got.AuthPassthrough != (value == "true" || value == "1") {
 			t.Fatalf("ENABLE_AUTH_PASSTHROUGH=%q err=%v AuthPassthrough=%v", value, err, got.AuthPassthrough)
 		}
+	}
+	t.Run("push_requires_auth", func(t *testing.T) {
+		t.Setenv("ENABLE_AUTH_PASSTHROUGH", "false")
+		t.Setenv("ENABLE_PUSH", "1")
+		_, err := loadConfig()
+		if err == nil || err.Error() != "ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true" {
+			t.Fatalf("err=%v", err)
+		}
+	})
+	for _, tt := range []struct {
+		name          string
+		env           map[string]string
+		wantPush      bool
+		wantAuth      bool
+		wantPushBytes int64
+	}{
+		{"push_false", map[string]string{"ENABLE_AUTH_PASSTHROUGH": "false", "ENABLE_PUSH": "false"}, false, false, 128 << 20},
+		{"push_zero", map[string]string{"ENABLE_AUTH_PASSTHROUGH": "0", "ENABLE_PUSH": "0"}, false, false, 128 << 20},
+		{"push_true", map[string]string{"ENABLE_AUTH_PASSTHROUGH": "true", "ENABLE_PUSH": "true", "GIT_PUSH_MAX_BYTES": "2048"}, true, true, 2048},
+		{"push_one", map[string]string{"ENABLE_AUTH_PASSTHROUGH": "true", "ENABLE_PUSH": "1", "GIT_PUSH_MAX_BYTES": "2048"}, true, true, 2048},
+		{"bytes_without_push", map[string]string{"ENABLE_AUTH_PASSTHROUGH": "false", "ENABLE_PUSH": "false", "GIT_PUSH_MAX_BYTES": "1048576"}, false, false, 1 << 20},
+		{"bytes_at_cap", map[string]string{"ENABLE_AUTH_PASSTHROUGH": "false", "ENABLE_PUSH": "false", "GIT_PUSH_MAX_BYTES": "1073741824"}, false, false, 1 << 30},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+			got, err := loadConfig()
+			if err != nil || got.EnablePush != tt.wantPush || got.AuthPassthrough != tt.wantAuth || got.GitPushBytes != tt.wantPushBytes {
+				t.Fatalf("err=%v cfg=%+v", err, got)
+			}
+		})
 	}
 }

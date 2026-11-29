@@ -109,7 +109,7 @@ git -C REPO fetch --prune
 
 - 白名单机器访问 `https://relay.example.com/healthz` 和 `https://relay.example.com/metrics` 返回 `404`。
 - 非白名单公网 IP 连接 `https://relay.example.com` 被直接断开。
-- 尝试 `git push` 被拒绝。
+- 默认配置下尝试 `git push` 被拒绝。
 
 ## 5. 从 GitHub Release 校验并升级
 
@@ -196,7 +196,7 @@ systemctl is-active --quiet gitrelay
 
 ## 6. 访问私密仓库（可选）
 
-`gitrelay` 默认剥离一切认证头，也不在服务端保存任何 GitHub PAT。如果需要通过中继克隆或拉取私密仓库，必须在服务端显式开启 `ENABLE_AUTH_PASSTHROUGH=true`，并确认宿主机 Caddy 已启用敏感头日志脱敏。开启后 `git push`（`git-receive-pack`）依然会被 `400` 拒绝，中继保持只读。建议为客户端创建仅勾选目标仓库 `Contents: Read-only` 权限的 Fine-grained PAT。
+`gitrelay` 默认剥离一切认证头，也不在服务端保存任何 GitHub PAT。如果需要通过中继克隆或拉取私密仓库，必须在服务端显式开启 `ENABLE_AUTH_PASSTHROUGH=true`，并确认宿主机 Caddy 已启用敏感头日志脱敏。只打开这个开关时，`git push` 仍返回 `400`。要转发推送，继续按第 7 节设置 `ENABLE_PUSH=true`。拉取私密仓库时，建议为客户端创建仅勾选目标仓库 `Contents: Read-only` 权限的 Fine-grained PAT。
 
 ### 6.1 核查宿主机 Caddy 日志脱敏并重载
 
@@ -273,3 +273,42 @@ GIT_TERMINAL_PROMPT=0 git \
 ```
 
 不要将明文 PAT 写入外层地址（`https://user:<PAT>@relay.example.com/...`）或全局 `http.extraHeader`，否则凭据会落盘到本地 `.git/config` 或误发给其他仓库。内层 URL 内嵌凭据、路径前缀携带 Token、自定义请求头与服务端常驻 PAT 均不受支持，具体取舍见 [架构设计与核心取舍（ADR-5）](design.md#adr-5-零服务端凭据原则与标准-http-认证透传)。
+
+## 7. 开启 git push（可选）
+
+`gitrelay` 默认拒绝 `git-receive-pack`。只有 `ENABLE_AUTH_PASSTHROUGH=true` 且 `ENABLE_PUSH=true` 时才转发 `git push`。`ENABLE_PUSH=true` 但认证透传未打开时，进程拒绝启动，日志包含 `ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true`。
+
+推送请求体使用 `GIT_PUSH_MAX_BYTES`，默认 `134217728`（128 MiB），最大 1 GiB。超限请求返回 `413`。服务按块转发，不把整个请求体读进内存。
+
+### 7.1 确认 Caddy 已脱敏
+
+先完成第 6.1 节。确认 `log_credentials` 保持关闭，并且 `Authorization`、`Cookie`、`Proxy-Authorization`、`Set-Cookie` 会被删除。未完成这一步时，不要打开推送。
+
+### 7.2 写入环境变量并核对启动日志
+
+在 `/etc/gitrelay/gitrelay.env` 中设置下面三项。`GIT_PUSH_MAX_BYTES` 可以不写，不写时使用默认 128 MiB。
+
+```sh
+mkdir -p /etc/gitrelay
+touch /etc/gitrelay/gitrelay.env
+grep -q '^ENABLE_AUTH_PASSTHROUGH=' /etc/gitrelay/gitrelay.env || echo 'ENABLE_AUTH_PASSTHROUGH=true' >> /etc/gitrelay/gitrelay.env
+grep -q '^ENABLE_PUSH=' /etc/gitrelay/gitrelay.env || echo 'ENABLE_PUSH=true' >> /etc/gitrelay/gitrelay.env
+grep -q '^GIT_PUSH_MAX_BYTES=' /etc/gitrelay/gitrelay.env || echo 'GIT_PUSH_MAX_BYTES=134217728' >> /etc/gitrelay/gitrelay.env
+sed -i 's/^ENABLE_AUTH_PASSTHROUGH=.*/ENABLE_AUTH_PASSTHROUGH=true/' /etc/gitrelay/gitrelay.env
+sed -i 's/^ENABLE_PUSH=.*/ENABLE_PUSH=true/' /etc/gitrelay/gitrelay.env
+systemctl restart gitrelay
+journalctl -u gitrelay -n 20 --no-pager | grep '"auth_passthrough":true' | grep '"push_enabled":true'
+```
+
+`service started` 应同时包含 `"auth_passthrough":true` 和 `"push_enabled":true`。
+
+### 7.3 客户端 PAT 与推送
+
+凭据辅助器的配法与第 6.3 节相同。`git` 查询的主机名是 `relay.example.com`。Fine-grained PAT 只勾选目标仓库的 `Contents: Read and write`。不要在服务端保存 PAT。
+
+```sh
+git clone https://relay.example.com/https://github.com/OWNER/REPO
+git -C REPO push
+```
+
+取舍见 [ADR-9](design.md#adr-9-可选打开-git-push-且重定向保持只读)。

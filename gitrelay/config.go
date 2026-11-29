@@ -16,7 +16,9 @@ type config struct {
 	RequestsPerSec  int
 	Burst           int
 	GitRequestBytes int64
+	GitPushBytes    int64
 	AuthPassthrough bool
+	EnablePush      bool
 }
 
 func loadConfig() (config, error) {
@@ -26,6 +28,7 @@ func loadConfig() (config, error) {
 		RequestsPerSec:  10,
 		Burst:           20,
 		GitRequestBytes: 32 << 20,
+		GitPushBytes:    128 << 20,
 	}
 	if value, ok := os.LookupEnv("LISTEN_ADDR"); ok {
 		c.Listen = value
@@ -36,6 +39,13 @@ func loadConfig() (config, error) {
 			return c, errors.New("GIT_REQUEST_MAX_BYTES must be a positive integer in bytes")
 		}
 		c.GitRequestBytes = n
+	}
+	if value, ok := os.LookupEnv("GIT_PUSH_MAX_BYTES"); ok {
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || n <= 0 {
+			return c, errors.New("GIT_PUSH_MAX_BYTES must be a positive integer in bytes")
+		}
+		c.GitPushBytes = n
 	}
 	for name, dest := range map[string]*int{
 		"MAX_CONCURRENT": &c.Concurrency, "REQUESTS_PER_SECOND": &c.RequestsPerSec,
@@ -56,6 +66,13 @@ func loadConfig() (config, error) {
 		}
 		c.AuthPassthrough = enabled
 	}
+	if value, ok := os.LookupEnv("ENABLE_PUSH"); ok {
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			return c, errors.New("ENABLE_PUSH must be a boolean (true or false)")
+		}
+		c.EnablePush = enabled
+	}
 	host, portStr, err := net.SplitHostPort(c.Listen)
 	if err != nil {
 		return c, fmt.Errorf("invalid LISTEN_ADDR: %w", err)
@@ -72,6 +89,12 @@ func loadConfig() (config, error) {
 	}
 	if c.GitRequestBytes > 1<<30 {
 		return c, errors.New("GIT_REQUEST_MAX_BYTES must be at most 1 GiB")
+	}
+	if c.GitPushBytes > 1<<30 {
+		return c, errors.New("GIT_PUSH_MAX_BYTES must be at most 1 GiB")
+	}
+	if c.EnablePush && !c.AuthPassthrough {
+		return c, errors.New("ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true")
 	}
 	return c, nil
 }
