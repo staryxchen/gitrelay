@@ -34,7 +34,10 @@
 
 ### 单元测试、竞态检测与静态构建
 
+格式与 `gofmt` 不一致时，`gofmt -d .` 把 diff 打到标准输出，退出码为 1。
+
 ```sh
+gofmt -d .
 go vet ./...
 go test -race -count=1 ./...
 bash -n scripts/*.sh
