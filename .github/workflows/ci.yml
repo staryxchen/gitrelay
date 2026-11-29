@@ -62,3 +62,86 @@ jobs:
           GITRELAY_VERSION: dev
           GITRELAY_COMMIT: ${{ github.sha }}
         run: ./scripts/build-release.sh --smoke dist
+
+  coverage:
+    name: coverage
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      head: ${{ steps.head.outputs.cov }}
+      base: ${{ steps.base.outputs.cov }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26'
+          check-latest: true
+          cache: false
+      - run: test -x "$(git --exec-path)/git-http-backend"
+      - id: head
+        run: |
+          set -euo pipefail
+          go test -count=1 -coverprofile=cover.out ./...
+          cov=$(go tool cover -func=cover.out | awk '/^total:/ { print $NF }')
+          test -n "$cov"
+          echo "cov=${cov}" >> "$GITHUB_OUTPUT"
+          rm -f cover.out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+      - id: base
+        run: |
+          set -euo pipefail
+          go test -count=1 -coverprofile=cover.out ./...
+          cov=$(go tool cover -func=cover.out | awk '/^total:/ { print $NF }')
+          test -n "$cov"
+          echo "cov=${cov}" >> "$GITHUB_OUTPUT"
+          rm -f cover.out
+
+  coverage-comment:
+    name: coverage-comment
+    needs: coverage
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.coverage.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Update coverage comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ needs.coverage.outputs.head }}
+          BASE: ${{ needs.coverage.outputs.base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          delta=$(awk -v h="$HEAD" -v b="$BASE" 'BEGIN { gsub("%","",h); gsub("%","",b); printf "%+.1f%%", h-b }')
+          marker='<!-- gitrelay-coverage -->'
+          body=$(cat <<EOF
+          ${marker}
+          ## Coverage
+
+          | Commit | Statements |
+          | --- | --- |
+          | main \`${BASE_SHA:0:7}\` | ${BASE} |
+          | head \`${HEAD_SHA:0:7}\` | ${HEAD} |
+          | Difference | ${delta} |
+
+          The command is \`go test -count=1 -coverprofile=cover.out ./...\`. The total is the \`total\` line from \`go tool cover -func\`. \`main\` is the base branch tip when this run starts. A new push reruns the workflow and updates this comment.
+          EOF
+          )
+          body=$(printf '%s\n' "$body" | sed 's/^          //')
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments?per_page=100" --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- gitrelay-coverage -->")))][0].id // empty')
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" --raw-field body="$body" >/dev/null
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --raw-field body="$body" >/dev/null
+          fi
