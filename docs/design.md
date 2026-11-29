@@ -6,7 +6,7 @@
 
 ## ADR-1 仅做 Git Smart HTTP 中继，不做通用代理与文件镜像
 
-- **决策**：仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、`raw.githubusercontent.com` 与网页浏览。
+- **决策**：仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单。
 - **原因与取舍**：支持任意下载或 `CONNECT` 会立刻把个人小服务变成开放代理或高带宽大文件镜像，既放大 SSRF、滥用和滥发流量风险，也容易把低配 VPS 带宽和内存打满。把协议面收窄到 Git Smart HTTP，使目标解析、请求体校验和内容类型约束都可以精确白名单化。
 - **接受的代价**：无法直接用同一服务加速 `curl` 下载 GitHub Release 二进制或 Raw 脚本。
 - **重估条件**：如果未来确实需要代理 Git LFS 等大文件对象存储（见路线图远期调研项），需先单独完成域名白名单、流控和单文件上限的安全边界设计。
@@ -24,7 +24,7 @@
 ## ADR-3 无状态流式转发与低配 VPS 资源裁剪
 
 - **决策**：不设本地磁盘缓存，不落盘临时 packfile；使用 `sync.Pool` 复用 32 KiB 缓冲逐块流式转发并立即 `Flush`；上下游 `gzip` 请求与响应原样透传，不在进程内解压。
-- **原因与取舍**：低配 VPS 磁盘与内存都有限，磁盘缓存会引入淘汰策略、锁竞争、残缺缓存清理和冷热膨胀等一整套状态复杂度。流式转发配合全局并发槽（默认 `8`）、令牌桶限流（默认 `10 req/s`、突发 `20`）、请求体上限（默认 `32 MiB`）与 `systemd` 内存配额（`GOMEMLIMIT=128MiB`、`MemoryHigh=128M`、`MemoryMax=192M`），可以把最坏情况资源占用锁死在可控区间，同时避免压缩炸弹攻击。
+- **原因与取舍**：低配 VPS 磁盘与内存都有限，磁盘缓存会引入淘汰策略、锁竞争、残缺缓存清理和冷热膨胀等一整套状态复杂度。流式转发配合全局并发槽（默认 `8`）、令牌桶限流（默认 `10 req/s`、突发 `20`）、请求体上限（`git-upload-pack` 默认 `32 MiB`，`git-receive-pack` 默认 `128 MiB`）与 `systemd` 内存配额（`GOMEMLIMIT=128MiB`、`MemoryHigh=128M`、`MemoryMax=192M`），可以把最坏情况资源占用锁死在可控区间，同时避免压缩炸弹攻击。
 - **接受的代价**：多个客户端重复克隆同一大仓库时每次都会回源 GitHub，无法复用本地磁盘缓存。
 - **重估条件**：当团队级高频重复拉取同一超大仓库、且部署机器具备独立大容量存储与足够内存时，再评估是否单独引入外部缓存层。
 
@@ -37,13 +37,13 @@
 
 ## ADR-5 零服务端凭据原则与标准 HTTP 认证透传
 
-- **决策**：服务端绝不保存或配置常驻 GitHub PAT。私密仓库只读拉取通过默认关闭的环境变量 `ENABLE_AUTH_PASSTHROUGH`（默认 `false`）启用。开启后，进程仅在目标通过校验且指向 `https://github.com` 时透传客户端 `Authorization` 请求头，且仅在上游返回 `401 Unauthorized` 时原样透传 `WWW-Authenticate` 响应头以触发本地 `git` 凭据协商，同时配合宿主机 Caddy `format filter` 删除日志中的 `Authorization`、`Cookie`、`Proxy-Authorization` 与 `Set-Cookie` 字段。后续若支持 `git push`（`git-receive-pack`），将继续复用同一零服务端凭据边界。明确拒绝以下四种替代凭据注入方案：
+- **决策**：服务端绝不保存或配置常驻 GitHub PAT。私密仓库读取和可选 `git push` 共用默认关闭的环境变量 `ENABLE_AUTH_PASSTHROUGH`（默认 `false`）。开启后，进程仅在目标通过校验且指向 `https://github.com` 时透传客户端 `Authorization` 请求头，且仅在上游返回 `401 Unauthorized` 时原样透传 `WWW-Authenticate` 响应头以触发本地 `git` 凭据协商，同时配合宿主机 Caddy `format filter` 删除日志中的 `Authorization`、`Cookie`、`Proxy-Authorization` 与 `Set-Cookie` 字段。`ENABLE_PUSH=true` 在启动时要求 `ENABLE_AUTH_PASSTHROUGH=true`。推送不另建凭据通道，见 ADR-9。明确拒绝以下四种替代凭据注入方案：
   - **服务端常驻 PAT（环境变量或密钥文件）**：一旦 VPS 或白名单内任意客户端失陷，攻击者即可获取该 PAT 覆盖的全部仓库权限，违背按客户端最小权限隔离原则。
   - **自定义非标准 HTTP 请求头（如 `X-GitHub-Token`、`X-Relay-Token`）**：破坏标准 Git Smart HTTP `401` 协商流程，绕过反向代理和日志组件的默认敏感头脱敏规则，并迫使服务端解析和改写凭据。
   - **目标 GitHub URL 内嵌凭据（`/https://user:PAT@github.com/...`）**：`target.go` 在 `u.User != nil` 时直接以 `400` 拒绝，防止密钥进入请求路径后残留在反向代理日志、报错输出和终端历史中。
   - **路径前缀携带 Token（`/<TOKEN>/https://github.com/...`）**：将密钥暴露在 URL 路径中，带来日志、监控链路和 shell 历史泄漏风险，同时破坏直接拼接中继域名的标准 Git URL 形式。
 - **原因与取舍**：标准 `Authorization` 与 `WWW-Authenticate` 按需透传让 `gitrelay` 保持无状态纯转发，不解析凭据内容，也不落盘任何密钥。虽要求每台客户端机器按中继域名配置本地 `credential.helper`，但换来了服务端零密钥落盘、按客户端最小权限隔离以及全链路日志零凭据泄漏。
-- **接受的代价**：客户端访问私密仓库（以及未来可能的推送）时需要在本地为中继域名配置 Git 凭据辅助器，无法实现免客户端鉴权的全局代拉私有库。
+- **接受的代价**：客户端访问私密仓库或通过中继 `git push` 时，需要在本地为中继域名配置 Git 凭据辅助器，无法实现免客户端鉴权的全局代拉或代推。
 - **重估条件**：仅在封闭私网内作为受控 CI 专用只读拉取代理、且明确接受机器级凭据托管风险时，才考虑独立派生模式。
 
 ## ADR-6 原生 systemd 静态二进制部署，不引入 Docker
@@ -66,3 +66,10 @@
 - **原因与取舍**：仓库改名或转移后，GitHub 在 `info/refs` 上返回重定向。若在服务端跟随，后续 `POST /git-upload-pack` 必须先缓存请求体才能重放。上限是 `GIT_REQUEST_MAX_BYTES`，默认 32 MiB，最大 1 GiB。这会打破 32 KiB 流式转发，也会超出 `MemoryMax=192M`。把校验后的 `Location` 交回 `git` 后，客户端打印 `warning: redirecting to ...`，并把后续 `POST` 直接发到新仓库。规范化后的 URL 与当前 `info/refs` 相同时立即返回 `502`。两个仓库互相把 `info/refs` 指到对方时，由 `git` 最多跟随 20 次重定向和现有令牌桶的 `429` 终止。进程不保存跳转链，也不把 `Authorization` 发到其他主机。
 - **接受的代价**：`git` 会显示重定向警告，远程 URL 变为中继上的新仓库路径。`POST` 上的 `3xx` 直接返回 `502`，服务端不重放请求体。Git 2.35 在 `401` 早于 `301` 时不会更新仓库基址。私有仓库要先在旧路径返回重定向，再在新路径返回 `401`。
 - **重估条件**：如果 GitHub 改为只在 `POST /git-upload-pack` 上重定向，或必须隐藏客户端的重定向警告，再评估有上限的请求体缓冲。在此之前不在服务端跟随重定向。
+
+## ADR-9 可选打开 git push 且重定向保持只读
+
+- **决策**：默认拒绝 `git-receive-pack`。只有 `ENABLE_PUSH=true` 且 `ENABLE_AUTH_PASSTHROUGH=true` 时，才放行 `GET /info/refs?service=git-receive-pack` 和 `POST /git-receive-pack`。`GIT_PUSH_MAX_BYTES` 单独限制推送请求体，默认 `134217728` 字节（128 MiB），最大 1 GiB。变量只要出现就校验，与推送开关是否打开无关。已知 `Content-Length` 超限时，在拨号前返回 `413`。长度未知时，用 `http.MaxBytesReader` 按同一上限流式截断并返回 `413`。`Content-Type` 必须是 `application/x-git-receive-pack-request`。`Content-Encoding` 只允许空值或大小写不敏感的 `gzip`，压缩字节原样转发，进程内不解码。`parseRedirectTarget` 只接受 `GET /info/refs?service=git-upload-pack`，并用 `allowPush=false` 校验 `Location`。`git-receive-pack` 上的任何 `3xx` 返回 `502`，`error_kind` 为 `upstream_redirect`。
+- **原因与取舍**：GitHub 拒绝每一次未认证的 push。只打开 `ENABLE_PUSH` 而继续剥离 `Authorization` 时，客户端会在 `401` 上反复重试。启动时拒绝这种组合，操作者必须先完成 Caddy 脱敏。推送包通常大于 `git-upload-pack` 请求，所以上限与 `GIT_REQUEST_MAX_BYTES`（默认 32 MiB）分开，但仍不超过 1 GiB，避免一个请求长时间占住并发槽和带宽。服务端跟随 `POST` 重定向必须先缓冲请求体。推送沿用 ADR-8，不缓冲，也不把只读 `info/refs` 重定向改写到 `git-receive-pack`。
+- **接受的代价**：默认部署不能 `git push`。开启后，客户端 PAT 需要对目标仓库具备 `Contents: Read and write`。服务端不保存该 PAT。超限推送直接失败，不落盘。`git-receive-pack` 的重定向不能改写成中继路径。
+- **重估条件**：如果需要匿名推送、服务端托管 PAT，或在 `POST /git-receive-pack` 上跟随重定向，先单独重做凭据存储和请求体缓冲。

@@ -11,7 +11,9 @@
 | `REQUESTS_PER_SECOND` | `10` | 全局令牌桶每秒补充数，整数 `1` 到 `10000` |
 | `REQUEST_BURST` | `20` | 全局令牌桶突发容量，整数 `1` 到 `10000` |
 | `GIT_REQUEST_MAX_BYTES` | `33554432` | `POST /git-upload-pack` 压缩后请求体上限，默认 32 MiB，最大 1 GiB |
+| `GIT_PUSH_MAX_BYTES` | `134217728` | `POST /git-receive-pack` 请求体上限，默认 128 MiB，最大 1 GiB。变量出现时就校验，即使 `ENABLE_PUSH=false` |
 | `ENABLE_AUTH_PASSTHROUGH` | `false` | 布尔值（Go `strconv.ParseBool`，如 `true`、`false`、`1`、`0`），空值或非法值拒绝启动。开启后仅向 `https://github.com` 透传 `Authorization`，并在上游 `401` 时原样返回 `WWW-Authenticate` |
+| `ENABLE_PUSH` | `false` | 布尔值，规则与 `ENABLE_AUTH_PASSTHROUGH` 相同。`true` 时必须同时 `ENABLE_AUTH_PASSTHROUGH=true`，否则进程拒绝启动。打开后放行 `git-receive-pack` |
 
 ## 常用排查命令
 
@@ -36,19 +38,19 @@ systemd-analyze cat-config systemd/journald.conf | grep -vE '^[[:space:]]*(#|$)'
 
 ## 日志字段
 
-服务启动时向标准输出写一条 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built` 和布尔字段 `auth_passthrough`。
+服务启动时向标准输出写一条 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough` 和 `push_enabled`。
 
 每条请求向标准输出写一行 `request` JSON 日志。所有请求都包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。
 
 通过路径校验的 Git 请求会额外记录三个字段：
 
-- `action` 为 `info_refs` 或 `upload_pack`。
+- `action` 为 `info_refs`、`upload_pack` 或 `receive_pack`。两类 `info/refs` 查询都记为 `info_refs`。`POST /git-receive-pack` 记为 `receive_pack`。
 - `repo` 为校验后的 `owner/repo`。
 - `upstream_ms` 为请求发出到收到 GitHub 响应头的毫秒数，对比 `duration_ms` 可以分清慢在 GitHub 上游还是客户端链路。
 
 发生拒绝或失败时附加 `error_kind`。请求日志与错误日志均不输出 `Authorization`、`Cookie`、原始 URL、查询参数和请求头。
 
-`error_kind` 为 `upstream_redirect` 时，上游 `3xx` 未通过 `info/refs` 重定向校验，响应为 `502`。`error_kind` 为 `upstream_redirect_loop` 时，`Location` 规范化后与当前 `info/refs` 地址相同，响应同样为 `502`。这两种日志都不包含 `Location`。校验通过并改写的 `301`、`302`、`307`、`308` 不设置 `error_kind`。
+`error_kind` 为 `upstream_redirect` 时，上游 `3xx` 未通过只读 `info/refs` 重定向校验，响应为 `502`。`git-receive-pack` 上的 `3xx` 同样返回 `502`。`error_kind` 为 `upstream_redirect_loop` 时，`Location` 规范化后与当前 `info/refs` 地址相同，响应同样为 `502`。这两种日志都不包含 `Location`。校验通过并改写的 `301`、`302`、`307`、`308` 不设置 `error_kind`。
 
 ## `/metrics` 指标
 
@@ -57,10 +59,11 @@ systemd-analyze cat-config systemd/journald.conf | grep -vE '^[[:space:]]*(#|$)'
 | 指标名 | 类型 | 含义 |
 |---|---|---|
 | `gitrelay_requests_total` | counter | 收到的总请求数 |
-| `gitrelay_info_refs_total` | counter | `GET /info/refs` 请求数 |
+| `gitrelay_info_refs_total` | counter | `GET /info/refs` 请求数，包含 `git-upload-pack` 与 `git-receive-pack` |
 | `gitrelay_upload_pack_total` | counter | `POST /git-upload-pack` 请求数 |
+| `gitrelay_receive_pack_total` | counter | `POST /git-receive-pack` 请求数。未开启推送时保持 `0` |
 | `gitrelay_active_requests` | gauge | 当前正在处理的请求数 |
-| `gitrelay_request_bytes_total` | counter | 上行 `git-upload-pack` 累计字节数 |
+| `gitrelay_request_bytes_total` | counter | 上行 `git-upload-pack` 与 `git-receive-pack` 请求体累计字节数 |
 | `gitrelay_response_bytes_total` | counter | 下行响应累计字节数 |
 | `gitrelay_upstream_errors_total` | counter | 上游失败、5xx、被拒绝的重定向、重定向自环和断流次数。校验通过的 `info/refs` 重定向不计入 |
 | `gitrelay_client_aborts_total` | counter | 客户端主动取消或断连次数 |
