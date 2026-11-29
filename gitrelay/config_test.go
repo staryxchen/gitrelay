@@ -119,4 +119,16 @@ func TestConfigurationValidation(t *testing.T) {
 			}
 		})
 	}
+	t.Run("limits", func(t *testing.T) {
+		t.Setenv("MAX_CONCURRENT", "3")
+		t.Setenv("REQUESTS_PER_SECOND", "4")
+		t.Setenv("REQUEST_BURST", "5")
+		got, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Concurrency != 3 || got.RequestsPerSec != 4 || got.Burst != 5 {
+			t.Fatalf("Concurrency=%d RequestsPerSec=%d Burst=%d", got.Concurrency, got.RequestsPerSec, got.Burst)
+		}
+	})
 }

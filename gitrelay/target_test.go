@@ -85,6 +85,7 @@ func TestParseTargetBoundaries(t *testing.T) {
 		{"HEAD", "/https://github.com/o/r.git/info/refs?service=git-receive-pack", false, 0, "", "", "", true},
 		{"POST", "/https://github.com/o/r.git/git-receive-pack?extra=1", false, 0, "", "", "", true},
 		{"GET", "/https://github.com/o/r.git/info/refs?service=git-receive-pack&extra=1", false, 0, "", "", "", true},
+		{"GET", "/https://github.com/o/r.git/info/refs/?service=git-upload-pack", false, 0, "", "", "", false},
 	}
 	for _, tt := range tests {
 		name := tt.method + " " + tt.path
@@ -97,11 +98,18 @@ func TestParseTargetBoundaries(t *testing.T) {
 			if (err == nil) != tt.ok {
 				t.Fatalf("push=%v target=%+v err=%v", tt.allowPush, got, err)
 			}
+			if tt.path == "/https://github.com/o/r.git/info/refs/?service=git-upload-pack" && (err == nil || err.Error() != "empty upstream path component") {
+				t.Fatalf("err=%v", err)
+			}
 			if tt.ok && (got.Action != tt.action || got.Owner != tt.owner || got.Repo != tt.repo || got.UpstreamURL.String() != tt.wantURL) {
 				t.Fatalf("got=%+v url=%q, want owner=%q repo=%q action=%d url=%q",
 					got, got.UpstreamURL.String(), tt.owner, tt.repo, tt.action, tt.wantURL)
 			}
 		})
+	}
+	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false)
+	if err == nil || err.Error() != "invalid upstream URL" {
+		t.Fatalf("newline path err=%v", err)
 	}
 }
 
@@ -185,6 +193,7 @@ func TestParseRedirectTargetBoundaries(t *testing.T) {
 		{"cr_or_lf_control", current, 301, []string{want + "\r"}, false},
 		{"empty_fragment_absolute", current, 301, []string{want + "#"}, false},
 		{"empty_fragment_relative", current, 301, []string{relLoc + "#"}, false},
+		{"invalid_percent", current, 301, []string{"https://github.com/%zz"}, false},
 	}
 	for _, tt := range rejects {
 		t.Run(tt.name, func(t *testing.T) {
@@ -197,6 +206,9 @@ func TestParseRedirectTargetBoundaries(t *testing.T) {
 			}
 			if err == nil || errors.Is(err, errRedirectLoop) {
 				t.Fatalf("got=%+v err=%v", got, err)
+			}
+			if tt.name == "invalid_percent" && err.Error() != "unsupported upstream redirect" {
+				t.Fatalf("err=%v", err)
 			}
 		})
 	}

@@ -3,12 +3,66 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+func TestMain(m *testing.M) {
+	if os.Getenv("GITRELAY_COVER_CHILD") == "1" {
+		os.Args = append([]string{os.Args[0]}, strings.Fields(os.Getenv("GITRELAY_COVER_ARGS"))...)
+		main()
+	}
+	os.Exit(m.Run())
+}
+
+func runCoverChild(t *testing.T, args string, extra []string, afterStart func(*os.Process)) (int, string) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0])
+	env := os.Environ()
+	for _, kv := range append([]string{"GITRELAY_COVER_CHILD=1", "GITRELAY_COVER_ARGS=" + args}, extra...) {
+		key, _, _ := strings.Cut(kv, "=")
+		prefix := key + "="
+		dst := make([]string, 0, len(env)+1)
+		for _, existing := range env {
+			if !strings.HasPrefix(existing, prefix) {
+				dst = append(dst, existing)
+			}
+		}
+		env = append(dst, kv)
+	}
+	cmd.Env = env
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	if afterStart != nil {
+		afterStart(cmd.Process)
+	}
+	err := cmd.Wait()
+	if err == nil {
+		return 0, out.String()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), out.String()
+	}
+	t.Fatal(err)
+	return -1, out.String()
+}
 
 func TestHealthcheckURL(t *testing.T) {
 	for _, tt := range []struct {
@@ -54,6 +108,9 @@ func TestParseCommand(t *testing.T) {
 }
 
 func TestResolveBuildInfoAndString(t *testing.T) {
+	if readBuildInfo() == nil {
+		t.Fatal("readBuildInfo() = nil")
+	}
 	const sha = "ba17b5c6e5f955ecca2f934455391465344b22c2"
 	cleanBI := &debug.BuildInfo{
 		Settings: []debug.BuildSetting{
@@ -269,4 +326,201 @@ func execBinary(t *testing.T, bin string, extraEnv []string, args ...string) (st
 	}
 	t.Fatalf("exec %s %v failed unexpectedly: %v", bin, args, err)
 	return "", "", -1
+}
+
+func TestChildProcess(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := ln.Addr().String()
+	ln.Close()
+	code, out := runCoverChild(t, "healthcheck", []string{"LISTEN_ADDR=" + closed}, nil)
+	if code != 1 {
+		t.Fatalf("healthcheck code=%d out=%s", code, out)
+	}
+
+	code, out = runCoverChild(t, "", []string{"LISTEN_ADDR=0.0.0.0:8080"}, nil)
+	if code != 1 || !strings.Contains(out, "loopback") {
+		t.Fatalf("listen code=%d out=%s", code, out)
+	}
+
+	ln, err = net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	code, out = runCoverChild(t, "", []string{"LISTEN_ADDR=" + addr}, func(p *os.Process) {
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			resp, getErr := http.Get("http://" + addr + "/healthz")
+			if getErr == nil {
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				_ = p.Kill()
+				t.Fatalf("child /healthz not ready: %v", getErr)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if sigErr := p.Signal(syscall.SIGTERM); sigErr != nil {
+			t.Fatal(sigErr)
+		}
+	})
+	if code != 0 || !strings.Contains(out, "service started") {
+		t.Fatalf("serve code=%d out=%s", code, out)
+	}
+}
+
+func TestCheckHealth(t *testing.T) {
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(okSrv.Close)
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(badSrv.Close)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := ln.Addr().String()
+	ln.Close()
+	for _, tt := range []struct {
+		name string
+		addr string
+		ok   bool
+	}{
+		{"bad", "bad", false},
+		{"closed", closed, false},
+		{"status", strings.TrimPrefix(badSrv.URL, "http://"), false},
+		{"ok", strings.TrimPrefix(okSrv.URL, "http://"), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkHealth(tt.addr)
+			if (err == nil) != tt.ok {
+				t.Fatalf("checkHealth(%q) err=%v", tt.addr, err)
+			}
+		})
+	}
+}
+
+func TestRunBusyPort(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	t.Setenv("LISTEN_ADDR", ln.Addr().String())
+	if err := run(slog.New(slog.NewJSONHandler(io.Discard, nil)), buildInfo{}); err == nil {
+		t.Fatal("busy port accepted")
+	}
+}
+
+type acceptFailListener struct{}
+
+func (acceptFailListener) Accept() (net.Conn, error) {
+	return nil, errors.New("accept failed")
+}
+
+func (acceptFailListener) Close() error { return nil }
+
+func (acceptFailListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+}
+
+func TestAcceptFailure(t *testing.T) {
+	origListen := listenFn
+	origTimeout := shutdownTimeout
+	t.Cleanup(func() {
+		listenFn = origListen
+		shutdownTimeout = origTimeout
+	})
+	listenFn = func(string, string) (net.Listener, error) { return acceptFailListener{}, nil }
+	t.Setenv("LISTEN_ADDR", "127.0.0.1:8080")
+	err := run(slog.New(slog.NewJSONHandler(io.Discard, nil)), buildInfo{})
+	if err == nil || !strings.Contains(err.Error(), "accept failed") {
+		t.Fatalf("err=%v", err)
+	}
+	if errAfterShutdown(http.ErrServerClosed) != nil {
+		t.Fatal("errAfterShutdown(ErrServerClosed) != nil")
+	}
+	other := errors.New("still open")
+	if got := errAfterShutdown(other); got != other {
+		t.Fatalf("errAfterShutdown=%v", got)
+	}
+}
+
+func TestShutdownTimeout(t *testing.T) {
+	origListen := listenFn
+	origTimeout := shutdownTimeout
+	t.Cleanup(func() {
+		listenFn = origListen
+		shutdownTimeout = origTimeout
+	})
+	shutdownTimeout = 200 * time.Millisecond
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	t.Setenv("LISTEN_ADDR", addr)
+	var logs bytes.Buffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- run(slog.New(slog.NewJSONHandler(&logs, nil)), buildInfo{})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		resp, getErr := http.Get("http://" + addr + "/healthz")
+		if getErr == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("server not ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET /healthz HTTP/1.1\r\nHost: "+addr+"\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	proc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("run err=%v logs=%s", err, logs.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("run did not return")
+	}
+	if !strings.Contains(logs.String(), "graceful shutdown timed out") {
+		t.Fatal(logs.String())
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = conn.Read(make([]byte, 8))
+	var netErr net.Error
+	if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+		t.Fatalf("held conn read err=%v", err)
+	}
 }
