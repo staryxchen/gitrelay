@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"net/netip"
 	"testing"
 )
@@ -61,5 +62,44 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 		if _, err := dial(context.Background(), "tcp", addr); err == nil {
 			t.Fatalf("disallowed dial address %s accepted", addr)
 		}
+	}
+	first, other := net.Pipe()
+	t.Cleanup(func() {
+		first.Close()
+		other.Close()
+	})
+	var dialed []string
+	dial = guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("140.82.112.3"), netip.MustParseAddr("140.82.113.4")}, nil
+	}, func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		return first, nil
+	})
+	conn, err := dial(context.Background(), "tcp", "github.com:443")
+	if err != nil || conn != first || len(dialed) != 1 || dialed[0] != "140.82.112.3:443" {
+		t.Fatalf("conn=%v err=%v dialed=%v", conn, err, dialed)
+	}
+	dial = guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
+		return nil, errors.New("dns down")
+	}, func(context.Context, string, string) (net.Conn, error) {
+		t.Fatal("dialed after dns error")
+		return nil, nil
+	})
+	if _, err := dial(context.Background(), "tcp", "github.com:443"); err == nil || err.Error() != "dns down" {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestNewUpstreamClient(t *testing.T) {
+	client := newUpstreamClient(4)
+	if err := client.CheckRedirect(nil, nil); err != http.ErrUseLastResponse {
+		t.Fatalf("CheckRedirect err=%v", err)
+	}
+	conn, err := client.Transport.(*http.Transport).DialContext(context.Background(), "tcp", "github.com:80")
+	if conn != nil {
+		conn.Close()
+	}
+	if err == nil || conn != nil {
+		t.Fatalf("conn=%v err=%v", conn, err)
 	}
 }

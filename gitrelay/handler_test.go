@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -900,5 +901,94 @@ func TestLargePushStreamWithoutWholeObjectBuffer(t *testing.T) {
 	if !strings.Contains(text, "gitrelay_receive_pack_total 1\n") ||
 		!strings.Contains(text, fmt.Sprintf("gitrelay_request_bytes_total %d\n", size)) {
 		t.Fatalf("metrics=%s", text)
+	}
+}
+
+func TestMustUpstreamRequestPanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("mustUpstreamRequest did not panic")
+		}
+	}()
+	mustUpstreamRequest(context.Background(), "G ET", "https://github.com/o/r.git/info/refs?service=git-upload-pack", nil)
+}
+
+func TestClientAbortAndUpstreamTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var logs bytes.Buffer
+	h := newHandler(testConfig(), handlerOptions{
+		Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, r.Context().Err()
+		})},
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+	req := httptest.NewRequest(http.MethodGet, infoRefsPath, nil).WithContext(ctx)
+	out := httptest.NewRecorder()
+	h.ServeHTTP(out, req)
+	if out.Code == http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"client_abort"`) {
+		t.Fatalf("code=%d logs=%s", out.Code, logs.String())
+	}
+	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+	if !strings.Contains(metrics.Body.String(), "gitrelay_client_aborts_total 1\n") ||
+		!strings.Contains(metrics.Body.String(), "gitrelay_upstream_errors_total 0\n") {
+		t.Fatal(metrics.Body.String())
+	}
+
+	logs.Reset()
+	h = newHandler(testConfig(), handlerOptions{
+		Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, os.ErrDeadlineExceeded
+		})},
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+	out = proxyRequest(t, h, http.MethodGet, infoRefsPath, nil, "")
+	if out.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_timeout"`) {
+		t.Fatalf("code=%d logs=%s", out.Code, logs.String())
+	}
+	metrics = proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+	if !strings.Contains(metrics.Body.String(), "gitrelay_upstream_errors_total 1\n") {
+		t.Fatal(metrics.Body.String())
+	}
+}
+
+type flushFailWriter struct {
+	header http.Header
+}
+
+func (w *flushFailWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *flushFailWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func (w *flushFailWriter) WriteHeader(int) {}
+
+func (w *flushFailWriter) FlushError() error { return errors.New("flush failed") }
+
+func TestFlushErrorAbortsStream(t *testing.T) {
+	var logs bytes.Buffer
+	h := newHandler(testConfig(), handlerOptions{
+		Client: scriptUpstream(http.StatusOK, nil, "pack", nil),
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+	func() {
+		defer func() {
+			rec := recover()
+			if rec != http.ErrAbortHandler {
+				t.Fatalf("panic=%v", rec)
+			}
+		}()
+		h.ServeHTTP(&flushFailWriter{}, httptest.NewRequest(http.MethodGet, infoRefsPath, nil))
+	}()
+	if !strings.Contains(logs.String(), `"error_kind":"stream_interrupted"`) {
+		t.Fatal(logs.String())
+	}
+	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+	if !strings.Contains(metrics.Body.String(), "gitrelay_upstream_errors_total 1\n") {
+		t.Fatal(metrics.Body.String())
 	}
 }

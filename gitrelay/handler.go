@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -128,6 +129,14 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func mustUpstreamRequest(ctx context.Context, method, rawURL string, body io.Reader) *http.Request {
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
+	if err != nil {
+		panic(err)
+	}
+	return req
+}
+
 func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	w := &responseLog{ResponseWriter: out}
 	start := h.now()
@@ -237,12 +246,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, limit)}
 		body = reqCounter
 	}
-	up, err := http.NewRequestWithContext(r.Context(), r.Method, target.UpstreamURL.String(), body)
-	if err != nil {
-		errorKind = "invalid_upstream_request"
-		http.Error(w, "invalid upstream request", http.StatusBadRequest)
-		return
-	}
+	up := mustUpstreamRequest(r.Context(), r.Method, target.UpstreamURL.String(), body)
 	up.Header = forwardHeaders(r.Header, target.Action, target.UpstreamURL, h.cfg.AuthPassthrough)
 	if target.Action.hasRequestBody() {
 		up.ContentLength = r.ContentLength

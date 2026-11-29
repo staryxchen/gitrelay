@@ -99,11 +99,8 @@ func vcsCommit(bi *debug.BuildInfo) string {
 }
 
 func readBuildInfo() *debug.BuildInfo {
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return nil
-	}
-	return bi
+	info, _ := debug.ReadBuildInfo()
+	return info
 }
 
 func runCLI(args []string, stdout, stderr io.Writer, info buildInfo, runHealthcheck func() error, runServer func() error) int {
@@ -180,6 +177,18 @@ func healthcheckURL(listenAddr string) (string, error) {
 	return "http://" + net.JoinHostPort(host, port) + "/healthz", nil
 }
 
+func errAfterShutdown(err error) error {
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+var (
+	shutdownTimeout = 30 * time.Second
+	listenFn        = net.Listen
+)
+
 func run(log *slog.Logger, info buildInfo) error {
 	c, err := loadConfig()
 	if err != nil {
@@ -196,7 +205,7 @@ func run(log *slog.Logger, info buildInfo) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	listener, err := net.Listen("tcp", c.Listen)
+	listener, err := listenFn("tcp", c.Listen)
 	if err != nil {
 		return err
 	}
@@ -207,18 +216,12 @@ func run(log *slog.Logger, info buildInfo) error {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		shutdown, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := server.Shutdown(shutdown); err != nil {
 			log.Warn("graceful shutdown timed out; interrupting active streams", "error", err)
-			if closeErr := server.Close(); closeErr != nil {
-				return closeErr
-			}
+			_ = server.Close()
 		}
-		err := <-done
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
+		return errAfterShutdown(<-done)
 	}
 }
