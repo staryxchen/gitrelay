@@ -98,6 +98,16 @@ journalctl --disk-usage
 ./scripts/verify-e2e.sh https://relay.example.com
 ```
 
+服务端按第 6 节或第 7 节开启可选能力后，可以通过以下两个环境变量扩展同一份校验脚本（均填写不带 `.git` 后缀的 `OWNER/REPO`；脚本不读取 PAT 环境变量，复用本机已有 `credential.helper` 并固定 `GIT_TERMINAL_PROMPT=0`）：
+
+- `E2E_PRIVATE_REPO=OWNER/REPO`：验证私密仓库链路。脚本会先发起一次无凭据请求，确认返回 `401` 与 `WWW-Authenticate`，再执行浅克隆与 `fetch --prune`；未设置 `E2E_PUSH_REPO` 时还会验证推送被只读边界拒绝。
+- `E2E_PUSH_REPO=OWNER/REPO`：验证 `git push` 链路，必须与公开只读仓库 `E2E_REPO` 不同（可与 `E2E_PRIVATE_REPO` 指向同一个可写私密测试仓库，也可分开指定）。脚本会克隆目标仓库、提交一次临时空提交、推送临时分支 `refs/heads/gitrelay-e2e-<随机后缀>`、拉取确认分支存在并删除该分支。设置该变量后，脚本会跳过只读推送拒绝检查，仅向 `E2E_PUSH_REPO` 发送 `git-receive-pack`。
+
+```sh
+E2E_PRIVATE_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
+E2E_PUSH_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
+```
+
 也可以手动分步测试克隆，确认不带 `.git` 和带 `.git` 都能正常工作：
 
 ```sh
@@ -274,6 +284,12 @@ GIT_TERMINAL_PROMPT=0 git \
 
 不要将明文 PAT 写入外层地址（`https://user:<PAT>@relay.example.com/...`）或全局 `http.extraHeader`，否则凭据会落盘到本地 `.git/config` 或误发给其他仓库。内层 URL 内嵌凭据、路径前缀携带 Token、自定义请求头与服务端常驻 PAT 均不受支持，具体取舍见 [架构设计与核心取舍（ADR-5）](design.md#adr-5-零服务端凭据原则与标准-http-认证透传)。
 
+配置完成后，可按[第 4 节](#4-验收)使用 `E2E_PRIVATE_REPO` 验收私密仓库链路：
+
+```sh
+E2E_PRIVATE_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
+```
+
 ## 7. 开启 git push（可选）
 
 `gitrelay` 默认拒绝 `git-receive-pack`。只有 `ENABLE_AUTH_PASSTHROUGH=true` 且 `ENABLE_PUSH=true` 时才转发 `git push`。`ENABLE_PUSH=true` 但认证透传未打开时，进程拒绝启动，日志包含 `ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true`。
@@ -309,6 +325,12 @@ journalctl -u gitrelay -n 20 --no-pager | grep '"auth_passthrough":true' | grep 
 ```sh
 git clone https://relay.example.com/https://github.com/OWNER/REPO
 git -C REPO push
+```
+
+配置完成后，可按[第 4 节](#4-验收)使用 `E2E_PUSH_REPO` 验收推送与临时分支清理（需与公开只读仓库 `E2E_REPO` 不同）：
+
+```sh
+E2E_PUSH_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
 ```
 
 取舍见 [ADR-9](design.md#adr-9-可选打开-git-push-且重定向保持只读)。

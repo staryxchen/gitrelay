@@ -12,10 +12,51 @@ Examples:
   $0 http://127.0.0.1:8080
 
 Environment overrides:
-  E2E_REPO        Public GitHub repo for clone/fetch/push checks (default: staryxchen/gitrelay)
-  E2E_LARGE_REPO  Public GitHub repo for shallow streaming check (default: golang/example)
-  E2E_TIMEOUT     Per-request curl timeout in seconds (default: 15)
+  E2E_REPO          Public GitHub OWNER/REPO for clone/fetch/push checks (default: staryxchen/gitrelay)
+  E2E_LARGE_REPO    Public GitHub OWNER/REPO for shallow streaming check (default: golang/example)
+  E2E_PRIVATE_REPO  Optional private GitHub OWNER/REPO for 401 probe, clone, and fetch via existing credential.helper
+  E2E_PUSH_REPO     Optional writable GitHub OWNER/REPO (must differ from E2E_REPO) for ephemeral branch push/fetch/delete
+  E2E_TIMEOUT       Per-request curl timeout in seconds (default: 15)
 EOF
+}
+
+validate_repo() {
+  local var_name="$1"
+  local value="$2"
+  local LC_ALL=C
+
+  if [[ ! "$value" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] \
+    || [[ "$value" == *.git ]] \
+    || [[ "${value#*/}" == "." || "${value#*/}" == ".." ]]; then
+    echo "error: ${var_name} must be OWNER/REPO without .git suffix" >&2
+    exit 1
+  fi
+}
+
+lower_ascii() {
+  printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+random_suffix() {
+  local hex=""
+  if [[ -r /dev/urandom ]]; then
+    hex="$(od -An -N6 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n\t' || true)"
+  fi
+  if [[ ! "$hex" =~ ^[0-9a-f]{12}$ ]]; then
+    hex="$(printf '%x-%x-%x' "$(date +%s)" "$$" "$RANDOM")"
+  fi
+  printf '%s' "$hex"
+}
+
+read_err() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  tr -d '\0' <"$file" | tr '\r\n' '  ' | LC_ALL=C sed -E \
+    -e 's#([A-Za-z][A-Za-z0-9+.-]*://)[^[:space:]/@"'\''<>]+@#\1[REDACTED]@#g' \
+    -e 's#(([Pp][Rr][Oo][Xx][Yy]-)?[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][[:space:]]*:?[[:space:]]+[A-Za-z]+[[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'',;)}]+)#\1[REDACTED]#g' \
+    -e 's#((^|[^A-Za-z0-9_])[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]"'\'',;)}]+)#\1[REDACTED]#g' \
+    -e 's#(gh[pousr]|github_pat)_[A-Za-z0-9_-]+#[REDACTED]#g' \
+    -e 's#((^|[^A-Za-z0-9_])[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd][[:space:]]*=[[:space:]]*)("[^"]*"|'\''[^'\'']*'\''|[^[:space:]&;,"'\''<>]+)#\1[REDACTED]#g'
 }
 
 mode="auto"
@@ -55,18 +96,18 @@ if (( $# != 1 )); then
   exit 1
 fi
 
-relay_url="${1%/}"
-if [[ ! "$relay_url" =~ ^https?://[^[:space:]]+$ ]]; then
-  echo "error: RELAY_URL must start with http:// or https://, got '${relay_url}'" >&2
-  exit 1
-fi
-
 for cmd in git curl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "error: required command '$cmd' is not installed" >&2
     exit 1
   fi
 done
+
+relay_url="${1%/}"
+if [[ ! "$relay_url" =~ ^https?://[^[:space:]]+$ || "$relay_url" =~ ^https?://[^/]*@ ]]; then
+  echo "error: RELAY_URL must start with http:// or https:// and must not contain userinfo" >&2
+  exit 1
+fi
 
 if [[ "$mode" == "auto" ]]; then
   if [[ "$relay_url" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?$ ]]; then
@@ -76,17 +117,52 @@ if [[ "$mode" == "auto" ]]; then
   fi
 fi
 
-repo="${E2E_REPO:-staryxchen/gitrelay}"
-large_repo="${E2E_LARGE_REPO:-golang/example}"
 curl_timeout="${E2E_TIMEOUT:-15}"
-
 if [[ ! "$curl_timeout" =~ ^[0-9]+$ ]] || (( curl_timeout <= 0 )); then
   echo "error: E2E_TIMEOUT must be a positive integer, got '${curl_timeout}'" >&2
   exit 1
 fi
 
+repo="${E2E_REPO:-staryxchen/gitrelay}"
+large_repo="${E2E_LARGE_REPO:-golang/example}"
+private_repo="${E2E_PRIVATE_REPO:-}"
+push_repo="${E2E_PUSH_REPO:-}"
+
+validate_repo "E2E_REPO" "$repo"
+validate_repo "E2E_LARGE_REPO" "$large_repo"
+if [[ -n "$private_repo" ]]; then
+  validate_repo "E2E_PRIVATE_REPO" "$private_repo"
+fi
+if [[ -n "$push_repo" ]]; then
+  validate_repo "E2E_PUSH_REPO" "$push_repo"
+  if [[ "$(lower_ascii "$push_repo")" == "$(lower_ascii "$repo")" ]]; then
+    echo "error: E2E_PUSH_REPO must differ from E2E_REPO (${repo})" >&2
+    exit 1
+  fi
+fi
+
+export GIT_TERMINAL_PROMPT=0
+unset GIT_CURL_VERBOSE GIT_TRACE_CURL GIT_TRACE_CURL_NO_DATA
+
 tmp_dir="$(mktemp -d)"
+pending_delete_dir=""
+pending_delete_ref=""
+
+delete_remote_ref() {
+  local repo_dir="$1"
+  local ref="$2"
+  local out_file="$3"
+  if [[ "$ref" != refs/heads/gitrelay-e2e-* ]]; then
+    printf 'refusing to delete non-ephemeral ref: %s\n' "$ref" >"$out_file"
+    return 1
+  fi
+  git -C "$repo_dir" push origin ":${ref}" >"$out_file" 2>&1
+}
+
 cleanup() {
+  if [[ -n "$pending_delete_ref" && -d "${pending_delete_dir}/.git" ]]; then
+    delete_remote_ref "$pending_delete_dir" "$pending_delete_ref" "${tmp_dir}/trap-delete.out" || true
+  fi
   rm -rf "$tmp_dir"
 }
 trap cleanup EXIT
@@ -113,7 +189,7 @@ http_status() {
   local url="$1"
   local code
   set +e
-  code="$(curl -sS --max-time "$curl_timeout" -o /dev/null -w '%{http_code}' "${extra_args[@]}" "$url" 2>/dev/null)"
+  code="$(curl -q -sS --max-time "$curl_timeout" -o /dev/null -w '%{http_code}' "${extra_args[@]}" "$url" 2>/dev/null)"
   set -e
   if [[ -z "$code" ]]; then
     code="000"
@@ -131,28 +207,58 @@ now_ms() {
   fi
 }
 
+check_push_rejected() {
+  local repo_dir="$1"
+  local out_file="$2"
+  local pass_msg="$3"
+  local label="$4"
+
+  if [[ ! -d "${repo_dir}/.git" ]]; then
+    if [[ -n "$label" ]]; then
+      fail "skipped ${label} git push check because clone failed"
+    else
+      fail "skipped git push check because initial clone failed"
+    fi
+    return
+  fi
+
+  local reject_ref="refs/heads/gitrelay-e2e-should-fail-$(random_suffix)"
+  if git -C "$repo_dir" push origin "HEAD:${reject_ref}" >"$out_file" 2>&1; then
+    local del_out="${out_file}.delete"
+    if delete_remote_ref "$repo_dir" "$reject_ref" "$del_out"; then
+      fail "${label:+${label} }git push unexpectedly succeeded (deleted ${reject_ref})"
+    else
+      fail "${label:+${label} }git push unexpectedly succeeded and cleanup delete of ${reject_ref} failed: $(read_err "$del_out")"
+    fi
+  elif grep -qiE 'error: 400|error: 403|error: 405|unsupported GitHub path|not allowed' "$out_file"; then
+    pass "$pass_msg"
+  else
+    fail "${label:+${label} }git push failed with unexpected reason: $(read_err "$out_file")"
+  fi
+}
+
 echo "Target: ${relay_url} (mode=${mode}, repo=${repo})"
 
 # 1. Clone without .git and fetch --prune
 t0="$(now_ms)"
 head1_full=""
 head1=""
-if GIT_TERMINAL_PROMPT=0 git clone --quiet "${relay_url}/https://github.com/${repo}" "${tmp_dir}/repo" 2>"${tmp_dir}/clone1.err"; then
+if git clone --quiet "${relay_url}/https://github.com/${repo}" "${tmp_dir}/repo" 2>"${tmp_dir}/clone1.err"; then
   head1_full="$(git -C "${tmp_dir}/repo" rev-parse HEAD)"
   head1="$(git -C "${tmp_dir}/repo" rev-parse --short HEAD)"
-  if GIT_TERMINAL_PROMPT=0 git -C "${tmp_dir}/repo" fetch --prune --quiet 2>"${tmp_dir}/fetch.err"; then
+  if git -C "${tmp_dir}/repo" fetch --prune --quiet 2>"${tmp_dir}/fetch.err"; then
     dt=$(( $(now_ms) - t0 ))
     pass "clone (no .git) + fetch --prune: HEAD=${head1} (${dt}ms)"
   else
-    fail "fetch --prune failed: $(tr '\n' ' ' < "${tmp_dir}/fetch.err")"
+    fail "fetch --prune failed: $(read_err "${tmp_dir}/fetch.err")"
   fi
 else
-  fail "clone (no .git) failed: $(tr '\n' ' ' < "${tmp_dir}/clone1.err")"
+  fail "clone (no .git) failed: $(read_err "${tmp_dir}/clone1.err")"
 fi
 
 # 2. Clone with .git suffix
 t0="$(now_ms)"
-if GIT_TERMINAL_PROMPT=0 git clone --quiet "${relay_url}/https://github.com/${repo}.git" "${tmp_dir}/repo-dotgit" 2>"${tmp_dir}/clone2.err"; then
+if git clone --quiet "${relay_url}/https://github.com/${repo}.git" "${tmp_dir}/repo-dotgit" 2>"${tmp_dir}/clone2.err"; then
   head2_full="$(git -C "${tmp_dir}/repo-dotgit" rev-parse HEAD)"
   head2="$(git -C "${tmp_dir}/repo-dotgit" rev-parse --short HEAD)"
   dt=$(( $(now_ms) - t0 ))
@@ -164,18 +270,18 @@ if GIT_TERMINAL_PROMPT=0 git clone --quiet "${relay_url}/https://github.com/${re
     fail "clone (.git) HEAD unrelated to initial clone: ${head2} vs ${head1}"
   fi
 else
-  fail "clone (.git) failed: $(tr '\n' ' ' < "${tmp_dir}/clone2.err")"
+  fail "clone (.git) failed: $(read_err "${tmp_dir}/clone2.err")"
 fi
 
 # 3. Shallow streaming clone of larger multi-branch repo
 if [[ "$skip_large" == "false" ]]; then
   t0="$(now_ms)"
-  if GIT_TERMINAL_PROMPT=0 git clone --depth=1 --quiet "${relay_url}/https://github.com/${large_repo}" "${tmp_dir}/large" 2>"${tmp_dir}/large.err"; then
+  if git clone --depth=1 --quiet "${relay_url}/https://github.com/${large_repo}" "${tmp_dir}/large" 2>"${tmp_dir}/large.err"; then
     large_head="$(git -C "${tmp_dir}/large" rev-parse --short HEAD)"
     dt=$(( $(now_ms) - t0 ))
     pass "shallow clone (${large_repo}): HEAD=${large_head} (${dt}ms)"
   else
-    fail "shallow clone (${large_repo}) failed: $(tr '\n' ' ' < "${tmp_dir}/large.err")"
+    fail "shallow clone (${large_repo}) failed: $(read_err "${tmp_dir}/large.err")"
   fi
 fi
 
@@ -189,8 +295,8 @@ if [[ "$mode" == "public" ]]; then
     fail "expected /healthz=404 and /metrics=404 on public URL, got /healthz=${hz_code} /metrics=${mt_code}"
   fi
 else
-  hz_body="$(curl -fsS --max-time "$curl_timeout" "${relay_url}/healthz" 2>/dev/null || true)"
-  mt_body="$(curl -fsS --max-time "$curl_timeout" "${relay_url}/metrics" 2>/dev/null || true)"
+  hz_body="$(curl -q -fsS --max-time "$curl_timeout" "${relay_url}/healthz" 2>/dev/null || true)"
+  mt_body="$(curl -q -fsS --max-time "$curl_timeout" "${relay_url}/metrics" 2>/dev/null || true)"
   if [[ "$hz_body" == "ok" ]] && grep -q '^gitrelay_requests_total ' <<<"$mt_body"; then
     pass "internal endpoints healthy on loopback (/healthz=ok, /metrics valid)"
   else
@@ -201,7 +307,7 @@ fi
 # 5. Reject HTTP CONNECT tunnel
 connect_out="${tmp_dir}/connect.err"
 set +e
-connect_code="$(curl --http1.1 -sS --max-time "$curl_timeout" -o /dev/null -w '%{http_code}' -X CONNECT "${relay_url}/github.com:443" 2>"$connect_out")"
+connect_code="$(curl -q --http1.1 -sS --max-time "$curl_timeout" -o /dev/null -w '%{http_code}' -X CONNECT "${relay_url}/github.com:443" 2>"$connect_out")"
 connect_rc=$?
 set -e
 if [[ "$connect_code" == "405" || "$connect_code" == "400" || "$connect_code" == "403" ]]; then
@@ -209,7 +315,7 @@ if [[ "$connect_code" == "405" || "$connect_code" == "400" || "$connect_code" ==
 elif (( connect_rc != 0 )) && grep -qiE 'PROTOCOL_ERROR|405|400' "$connect_out"; then
   pass "HTTP CONNECT rejected at protocol layer (curl exit ${connect_rc})"
 else
-  fail "HTTP CONNECT unexpected result: code=${connect_code} rc=${connect_rc} err=$(tr '\n' ' ' < "$connect_out")"
+  fail "HTTP CONNECT unexpected result: code=${connect_code} rc=${connect_rc} err=$(read_err "$connect_out")"
 fi
 
 # 6. Reject non-Git archive download path
@@ -220,17 +326,113 @@ else
   fail "expected HTTP 400 for archive path, got ${archive_code}"
 fi
 
-# 7. Read-only boundary (git push rejected)
-if [[ -d "${tmp_dir}/repo/.git" ]]; then
-  if GIT_TERMINAL_PROMPT=0 git -C "${tmp_dir}/repo" push origin HEAD:refs/heads/gitrelay-e2e-should-fail >"${tmp_dir}/push.out" 2>&1; then
-    fail "git push unexpectedly succeeded"
-  elif grep -qiE 'error: 400|error: 403|error: 405|unsupported GitHub path|not allowed' "${tmp_dir}/push.out"; then
-    pass "read-only boundary enforced (git push rejected)"
-  else
-    fail "git push failed with unexpected reason: $(tr '\n' ' ' < "${tmp_dir}/push.out")"
+# 7. Read-only boundary (git push rejected) when E2E_PUSH_REPO is unset
+if [[ -z "$push_repo" ]]; then
+  check_push_rejected \
+    "${tmp_dir}/repo" \
+    "${tmp_dir}/push.out" \
+    "read-only boundary enforced (git push rejected)" \
+    ""
+fi
+
+# 8. Optional private repo check (unauthenticated 401 probe, clone, fetch, optional read-only push check)
+if [[ -n "$private_repo" ]]; then
+  priv_probe_url="${relay_url}/https://github.com/${private_repo}.git/info/refs?service=git-upload-pack"
+  priv_headers="${tmp_dir}/private-probe.hdr"
+  priv_probe_err="${tmp_dir}/private-probe.err"
+  set +e
+  priv_probe_code="$(curl -q -sS --max-time "$curl_timeout" -D "$priv_headers" -o /dev/null -w '%{http_code}' "$priv_probe_url" 2>"$priv_probe_err")"
+  priv_probe_rc=$?
+  set -e
+  if [[ -z "$priv_probe_code" ]]; then
+    priv_probe_code="000"
   fi
-else
-  fail "skipped git push check because initial clone failed"
+  if [[ "$priv_probe_code" == "401" ]] && (( priv_probe_rc == 0 )) && [[ -f "$priv_headers" ]] && tr -d '\r' <"$priv_headers" | grep -qiE '^www-authenticate:[[:space:]]*[^[:space:]]'; then
+    pass "private repo unauthenticated probe (${private_repo}): HTTP 401 with WWW-Authenticate"
+  elif [[ "$priv_probe_code" == "401" ]] && (( priv_probe_rc == 0 )); then
+    fail "private repo unauthenticated probe (${private_repo}): HTTP 401 missing WWW-Authenticate header"
+  else
+    fail "private repo unauthenticated probe (${private_repo}): expected HTTP 401 with WWW-Authenticate, got HTTP ${priv_probe_code} (rc=${priv_probe_rc}) $(read_err "$priv_probe_err")"
+  fi
+
+  t0="$(now_ms)"
+  priv_dir="${tmp_dir}/private-repo"
+  if git clone --depth=1 --quiet "${relay_url}/https://github.com/${private_repo}" "$priv_dir" 2>"${tmp_dir}/priv-clone.err"; then
+    priv_head="$(git -C "$priv_dir" rev-parse --short HEAD)"
+    if git -C "$priv_dir" fetch --prune --quiet 2>"${tmp_dir}/priv-fetch.err"; then
+      dt=$(( $(now_ms) - t0 ))
+      pass "private repo clone (--depth=1) + fetch --prune (${private_repo}): HEAD=${priv_head} (${dt}ms)"
+    else
+      fail "private repo fetch --prune (${private_repo}) failed: $(read_err "${tmp_dir}/priv-fetch.err")"
+    fi
+  else
+    fail "private repo clone (${private_repo}) failed: $(read_err "${tmp_dir}/priv-clone.err")"
+  fi
+
+  if [[ -z "$push_repo" ]]; then
+    check_push_rejected \
+      "$priv_dir" \
+      "${tmp_dir}/priv-push.out" \
+      "private repo read-only boundary enforced (${private_repo}, git push rejected)" \
+      "private repo (${private_repo})"
+  fi
+fi
+
+# 9. Optional git push check (clone, local commit, push ephemeral branch, fetch verify, delete)
+if [[ -n "$push_repo" ]]; then
+  t0="$(now_ms)"
+  push_dir="${tmp_dir}/push-repo"
+  push_branch="gitrelay-e2e-$(random_suffix)"
+  push_ref="refs/heads/${push_branch}"
+  push_clone_err="${tmp_dir}/push-clone.err"
+  push_commit_err="${tmp_dir}/push-commit.err"
+  push_out="${tmp_dir}/push-ephemeral.out"
+  push_fetch_err="${tmp_dir}/push-fetch.err"
+  push_del_out="${tmp_dir}/push-delete.out"
+
+  if ! git clone --depth=1 --quiet "${relay_url}/https://github.com/${push_repo}" "$push_dir" 2>"$push_clone_err"; then
+    fail "push check clone (${push_repo}) failed: $(read_err "$push_clone_err")"
+  elif ! git -C "$push_dir" \
+    -c user.name="gitrelay-e2e" \
+    -c user.email="gitrelay-e2e@example.invalid" \
+    -c author.name="gitrelay-e2e" \
+    -c author.email="gitrelay-e2e@example.invalid" \
+    -c committer.name="gitrelay-e2e" \
+    -c committer.email="gitrelay-e2e@example.invalid" \
+    -c commit.gpgsign=false \
+    -c core.hooksPath=/dev/null \
+    commit --allow-empty --no-gpg-sign --quiet -m "gitrelay e2e push check" 2>"$push_commit_err"; then
+    fail "push check local commit (${push_repo}) failed: $(read_err "$push_commit_err")"
+  else
+    pushed_oid="$(git -C "$push_dir" rev-parse HEAD)"
+    pending_delete_dir="$push_dir"
+    pending_delete_ref="$push_ref"
+    if ! git -C "$push_dir" push origin "HEAD:${push_ref}" >"$push_out" 2>&1; then
+      fail "push ephemeral branch (${push_repo} ${push_branch}) failed: $(read_err "$push_out")"
+    else
+      pass "push ephemeral branch (${push_repo}): ${push_branch} (${pushed_oid:0:7})"
+
+      if git -C "$push_dir" fetch --quiet origin "+${push_ref}:refs/remotes/origin/${push_branch}" 2>"$push_fetch_err"; then
+        fetched_oid="$(git -C "$push_dir" rev-parse --verify "refs/remotes/origin/${push_branch}" 2>/dev/null || true)"
+        if [[ "$fetched_oid" == "$pushed_oid" ]]; then
+          pass "fetch ephemeral branch (${push_repo}): ${push_branch} verified"
+        else
+          fail "fetch ephemeral branch (${push_repo}): ${push_branch} missing or mismatched OID"
+        fi
+      else
+        fail "fetch ephemeral branch (${push_repo}): ${push_branch} failed: $(read_err "$push_fetch_err")"
+      fi
+
+      if delete_remote_ref "$push_dir" "$push_ref" "$push_del_out"; then
+        pending_delete_ref=""
+        pending_delete_dir=""
+        dt=$(( $(now_ms) - t0 ))
+        pass "delete ephemeral branch (${push_repo}): ${push_branch} (${dt}ms)"
+      else
+        fail "delete ephemeral branch (${push_repo}): ${push_branch} failed: $(read_err "$push_del_out")"
+      fi
+    fi
+  fi
 fi
 
 total=$((pass_count + fail_count))
