@@ -133,6 +133,37 @@ is_expected_asset() {
   return 1
 }
 
+resolve_repo_slug() {
+  if [[ -n "${GITHUB_REPOSITORY:-}" ]]; then
+    printf '%s\n' "$GITHUB_REPOSITORY"
+    return 0
+  fi
+  gh repo view --json nameWithOwner --jq '.nameWithOwner'
+}
+
+find_previous_release_tag() {
+  local repo_slug="$1"
+  local current_tag="$2"
+  local include_prerelease="$3"
+  local jq_expr
+  if [[ "$include_prerelease" == true ]]; then
+    jq_expr='[.[][] | select(.draft == false and (.tag_name | test("^v[0-9]")))] | sort_by(.published_at) | reverse | .[].tag_name'
+  else
+    jq_expr='[.[][] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]")))] | sort_by(.published_at) | reverse | .[].tag_name'
+  fi
+
+  local candidates
+  candidates="$(gh api --paginate --slurp "/repos/${repo_slug}/releases?per_page=100" --jq "$jq_expr")"
+
+  local candidate
+  while IFS= read -r candidate; do
+    if [[ -n "$candidate" && "$candidate" != "$current_tag" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done <<< "$candidates"
+}
+
 if [[ "$mode" == "nightly" ]]; then
   git push --force origin "${sha}:refs/tags/nightly"
 
@@ -162,15 +193,31 @@ else
   if [[ "$tag" == *-* ]]; then
     prerelease_flag="--prerelease"
     latest_flag="--latest=false"
+    include_prerelease=true
   else
     prerelease_flag="--prerelease=false"
     latest_flag="--latest"
+    include_prerelease=false
   fi
 
   if [[ "$release_exists" == true ]]; then
     gh release upload "$tag" "${asset_paths[@]}" --clobber
     gh release edit "$tag" "$prerelease_flag" "$latest_flag" --title "$tag"
   else
-    gh release create "$tag" "${asset_paths[@]}" --verify-tag "$prerelease_flag" "$latest_flag" --title "$tag" --generate-notes
+    repo_slug="$(resolve_repo_slug)"
+    prev_tag="$(find_previous_release_tag "$repo_slug" "$tag" "$include_prerelease")"
+    if [[ -n "$prev_tag" ]]; then
+      gh release create "$tag" "${asset_paths[@]}" --verify-tag "$prerelease_flag" "$latest_flag" --title "$tag" --generate-notes --notes-start-tag "$prev_tag"
+    else
+      notes_file="$(mktemp)"
+      {
+        printf 'Initial release `%s` from commit `%s`.\n\n' "$tag" "$sha"
+        printf '### SHA256SUMS\n\n```text\n'
+        cat "$sums_file"
+        printf '```\n\n'
+        printf '**Full Changelog**: https://github.com/%s/commits/%s\n' "$repo_slug" "$tag"
+      } > "$notes_file"
+      gh release create "$tag" "${asset_paths[@]}" --verify-tag "$prerelease_flag" "$latest_flag" --title "$tag" --notes-file "$notes_file"
+    fi
   fi
 fi
