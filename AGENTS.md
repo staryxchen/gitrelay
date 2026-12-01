@@ -10,7 +10,7 @@
 
 - `gitrelay/`：全部 Go 源码与测试（`package main`，含目标路径解析、公网 IP 固定拨号、流式处理器、指标与真实 `git-http-backend` 集成测试）。
 - `deploy/`：原生 `systemd` 服务单元、宿主机 Caddy 2 配置模板与环境变量示例。
-- `scripts/`：多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）与公网/回环端到端校验（`verify-e2e.sh`）。
+- `scripts/`：多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）、公网/回环端到端校验（`verify-e2e.sh`），以及宿主机白名单与健康诊断运维（`ops.sh`）。
 - `docs/`：使用、部署运维与架构决策文档。
 - `.github/workflows/`：PR 门禁（`ci.yml`）、每日预发布（`nightly.yml`）与标签正式发布（`release.yml`）。
 
