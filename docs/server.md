@@ -68,6 +68,25 @@ ss -tlnp | grep :443
 
 正常情况下 `:443` 只应有一条监听记录。若同一 Caddy 进程同时挂着多条 `*:443` 监听，说明热重载未释放旧套接字，新旧配置会在 `SO_REUSEPORT` 下随机分流，导致新域名 TLS 握手偶发 `tlsv1 alert internal error`（`no certificate available`）。确认 `caddy validate` 通过且现有插件状态已持久化到磁盘后，执行一次 `systemctl restart caddy` 清理旧套接字并复查 `ss -tlnp | grep :443`。
 
+### 2.1 用 ops.sh 维护白名单
+
+`scripts/ops.sh` 只修改目标站点块的 `@allowed remote_ip` 行，不改动也不重启 `gitrelay`。手工编辑 `/etc/caddy/Caddyfile` 依然有效，两种方式可混用。
+
+```sh
+./scripts/ops.sh allow-list
+./scripts/ops.sh allow-add 203.0.113.10
+./scripts/ops.sh allow-add 2001:db8::/32
+./scripts/ops.sh allow-remove 198.51.100.20
+./scripts/ops.sh allow-add --restart 203.0.113.11
+```
+
+- 改写前备份为 `/etc/caddy/Caddyfile.bak.ops`，再执行 `caddy validate`。校验失败时还原备份并跳过重载。校验通过后执行 `systemctl reload caddy`，传入 `--restart` 时改为 `systemctl restart caddy`。
+- 重复添加已有 IP 或删除不存在的 IP 时输出 `unchanged` 并返回 `0`，不写文件也不重载。
+- 拒绝删除最后一个白名单条目，避免生成空的 `remote_ip`。
+- 只接受合法 IPv4、IPv6 与 CIDR。
+- 重载后检查 `:443` 监听。同一 Caddy 进程出现多条监听时打印 `[WARN]`，提示改用 `--restart`。
+- `Caddyfile` 中只有一个站点含 `@allowed remote_ip` 时自动选中，有多个时用 `--site relay.example.com` 指定。路径可用 `--caddyfile` 或环境变量 `CADDYFILE` 覆盖。
+
 ## 3. 限制 journald 日志容量（建议）
 
 `gitrelay` 与宿主机 Caddy 的标准输出均由 `systemd-journald` 收集，默认按根分区容量的 10% 且封顶 4 GiB 自动轮转。查看当前日志占用与生效上限可执行：
@@ -249,6 +268,15 @@ journalctl -u gitrelay -n 20 --no-pager | grep '"auth_passthrough":true' | grep 
 | `ENABLE_PUSH` | `false` | 布尔值，规则同上。为 `true` 时要求同时 `ENABLE_AUTH_PASSTHROUGH=true` 否则拒绝启动，打开后放行 `git-receive-pack` |
 
 ### 6.2 常用排查命令
+
+`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay healthcheck`、回环 `/metrics` 摘要、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`：
+
+```sh
+./scripts/ops.sh status
+./scripts/ops.sh status --lines 500
+```
+
+也可以分别手工查看：
 
 ```sh
 systemctl status gitrelay --no-pager
