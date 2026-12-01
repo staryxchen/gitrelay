@@ -266,11 +266,11 @@ git config --global credential.https://relay.example.com.helper cache
 git clone https://relay.example.com/https://github.com/OWNER/PRIVATE_REPO
 ```
 
-- **复用本地 `gh` CLI 登录态**：因为 `git` 查询的 `host` 为 `relay.example.com`，而 `gh auth login` 默认将令牌保存在 `github.com` 名下，直接执行 `git config --global credential.https://relay.example.com.helper '!gh auth git-credential'` 会因主机名不匹配而查不到凭据。可通过内联函数将查询主机指定为 `github.com` 后交给 `gh auth git-credential`：
+- **复用本地 `gh` CLI 登录态**：因为 `git` 查询的 `host` 为 `relay.example.com`，而 `gh auth login` 默认将令牌保存在 `github.com` 名下，直接执行 `git config --global credential.https://relay.example.com.helper '!gh auth git-credential'` 会因主机名不匹配而查不到凭据。可通过内联函数将查询主机指定为 `github.com` 后交给 `gh auth git-credential`，并只保留 `username=` 与 `password=` 行（避免输出中的 `host=github.com` 覆盖外层中继域名）：
 
 ```sh
 git config --global credential.https://relay.example.com.helper \
-  '!f() { [ "$1" = get ] && printf "%s\n" protocol=https host=github.com "" | gh auth git-credential get; }; f'
+  '!f() { [ "$1" = get ] && printf "%s\n" protocol=https host=github.com "" | gh auth git-credential get | grep -E "^(username|password)="; }; f'
 ```
 
 - **CI 或脚本无交互内存辅助器**：通过 `GIT_TERMINAL_PROMPT=0` 禁用终端交互提示，并用单次 `-c` 内存辅助器从环境变量读取只读 PAT。保持 `-c` 参数使用单引号包裹，避免令牌在命令行参数中展开，也不会把 PAT 写入 `.git/config` 或磁盘文件：
