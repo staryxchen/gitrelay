@@ -1,0 +1,116 @@
+# 客户端使用指南
+
+将文档中的 `relay.example.com` 替换为你自己的中继域名。
+
+## 1. 基础用法
+
+在目标 GitHub 仓库地址前直接拼接中继域名（带或不带 `.git` 后缀均可）：
+
+```sh
+git clone https://relay.example.com/https://github.com/OWNER/REPO
+git clone https://relay.example.com/https://github.com/OWNER/REPO.git
+git -C REPO fetch --prune
+```
+
+已有本地仓库可直接切换 `origin` 地址：
+
+```sh
+git -C REPO remote set-url origin https://relay.example.com/https://github.com/OWNER/REPO
+```
+
+## 2. 全局透明加速（insteadOf 与 pushInsteadOf）
+
+如果希望继续使用原始 `https://github.com/...` 地址，而让底层 `git` 自动改写为走中继：
+
+```sh
+git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"
+```
+
+若只想加速特定组织或用户的仓库，可收窄前缀：
+
+```sh
+git config --global url."https://relay.example.com/https://github.com/ORG/".insteadOf "https://github.com/ORG/"
+```
+
+当服务端保持默认只读（未开启 `git push`）时，可叠加 `pushInsteadOf`，让拉取走中继而推送直连 `github.com`（或用 SSH 地址直连）：
+
+```sh
+git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"
+git config --global url."https://github.com/".pushInsteadOf "https://github.com/"
+```
+
+需要取消透明改写时执行：
+
+```sh
+git config --global --unset-all url."https://relay.example.com/https://github.com/".insteadOf
+git config --global --unset-all url."https://github.com/".pushInsteadOf
+```
+
+## 3. 私密仓库与 git push 凭据配置
+
+`gitrelay` 服务端不保存任何 GitHub PAT。访问私密仓库需服务端开启 `ENABLE_AUTH_PASSTHROUGH=true`，`git push` 需服务端同时开启 `ENABLE_PUSH=true`（服务端配置见 [服务端部署与运维](server.md)）。
+
+首次请求私密仓库或执行 `git push` 时，GitHub 返回的 `401` 与 `WWW-Authenticate` 会经中继原样传回本地 `git`。注意 `git` 按**外层主机名**（`relay.example.com`）查询凭据辅助器，而不是 `github.com`。令牌建议使用最小权限 Fine-grained PAT：只读拉取仅勾选目标仓库 `Contents: Read-only`，需要推送时勾选 `Contents: Read and write`。
+
+按使用场景选择以下任一种配置方式：
+
+- **桌面端或交互式凭据辅助器**：为 `https://relay.example.com` 绑定系统钥匙串或内存缓存辅助器（如 macOS 的 `osxkeychain`、Windows 的 `manager`、Linux 的 `libsecret` 或 `cache`）。首次 `git clone` 弹出提示时，用户名填 `x-access-token`，密码填 PAT：
+
+```sh
+git config --global credential.https://relay.example.com.helper cache
+git clone https://relay.example.com/https://github.com/OWNER/PRIVATE_REPO
+```
+
+- **复用本地 `gh` CLI 登录态**：因为 `gh auth login` 默认将令牌保存在 `github.com` 名下，可通过内联函数指定查询 `host=github.com`，并只保留 `username=` 与 `password=` 行（避免输出中的 `host=github.com` 覆盖外层中继域名）：
+
+```sh
+git config --global credential.https://relay.example.com.helper \
+  '!f() { [ "$1" = get ] && printf "%s\n" protocol=https host=github.com "" | gh auth git-credential get | grep -E "^(username|password)="; }; f'
+```
+
+- **CI 或脚本无交互内存辅助器**：通过 `GIT_TERMINAL_PROMPT=0` 禁用终端提示，并用单引号包裹 `-c` 从环境变量读取 PAT，避免密钥展开到命令行历史或写入 `.git/config`：
+
+```sh
+export GITHUB_PAT="<MINIMAL_SCOPE_PAT>"
+GIT_TERMINAL_PROMPT=0 git \
+  -c 'credential.https://relay.example.com.helper=!f() { [ "$1" = get ] && printf "%s\n" "username=x-access-token" "password=${GITHUB_PAT}"; }; f' \
+  clone https://relay.example.com/https://github.com/OWNER/PRIVATE_REPO
+```
+
+不要将明文 PAT 写入外层地址（`https://user:<PAT>@relay.example.com/...`）、内层 GitHub URL 或全局 `http.extraHeader`，否则凭据容易落盘或在错误日志与终端历史中泄露。相关安全边界取舍见 [架构设计与核心取舍（ADR-5）](design.md#adr-5-零服务端凭据原则与标准-http-认证透传)。
+
+## 4. 常见工具链适配
+
+- **Git 子模块（`git submodule`）**：`.gitmodules` 中使用 `https://github.com/...` 的子模块会自动继承全局 `url.<relay>.insteadOf` 配置。
+- **Go 模块拉取（`go get`）**：当为私有仓库设置了 `GOPRIVATE=github.com/ORG/*` 时，`go` 会直接调用本机 `git` 拉取代码，自动复用上述 `insteadOf` 与 `credential.helper`。
+- **边界提醒**：`gitrelay` 仅代理 Git Smart HTTP，不支持 GitHub Release 附件、源码 Archive、`raw.githubusercontent.com` 与 Git LFS。使用前确认目标仓库不依赖 LFS 大文件下载。
+
+## 5. 端到端自检与常见报错排查
+
+白名单客户端机器可直接运行仓库自带的 `scripts/verify-e2e.sh` 一次性校验公开克隆（不带 `.git` / 带 `.git` / 浅克隆）、`/healthz` 与 `/metrics` 公网隐藏、`CONNECT` 与归档下载拦截，以及默认只读推送拦截：
+
+```sh
+./scripts/verify-e2e.sh https://relay.example.com
+```
+
+服务端按 [服务端部署与运维](server.md) 开启可选能力后，可通过环境变量扩展同一脚本（填写不带 `.git` 后缀的 `OWNER/REPO`；脚本固定 `GIT_TERMINAL_PROMPT=0` 并复用本机 `credential.helper`）：
+
+- `E2E_PRIVATE_REPO=OWNER/REPO`：验证无凭据探针返回 `401` 与 `WWW-Authenticate`，随后完成浅克隆与 `fetch --prune`；未设置 `E2E_PUSH_REPO` 时还会检查推送被只读边界拒绝。
+- `E2E_PUSH_REPO=OWNER/REPO`：验证 `git push`，须与公开测试仓库 `E2E_REPO` 不同（可与 `E2E_PRIVATE_REPO` 指向同一可写私密测试仓库）。脚本会创建临时空提交并推送至 `refs/heads/gitrelay-e2e-<随机后缀>`，拉取确认后自动删除该分支；设置后仅向 `E2E_PUSH_REPO` 发送 `git-receive-pack`。
+
+```sh
+E2E_PRIVATE_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
+E2E_PUSH_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
+```
+
+常见报错排查：
+
+| 现象或状态码 | 原因 | 处理方式 |
+|---|---|---|
+| `Empty reply from server` 或 HTTP/2 `INTERNAL_ERROR` / reset | 当前机器公网出口 IP 未在反代白名单 | 用 `curl -s https://ifconfig.me` 核对出口 IP，联系服务端加入白名单 |
+| `401` 且报 `terminal prompts disabled` | 未给 `relay.example.com` 配置 `credential.helper`，或服务端未开认证透传 | 按第 3 节配置辅助器，用 `printf "protocol=https\nhost=relay.example.com\n\n" \| git credential fill` 自检 |
+| `git push` 返回 `400`（`unsupported GitHub path or HTTP method`） | 服务端处于默认只读模式 | 如需直推，按第 2 节配置 `pushInsteadOf` 或请服务端开启 `ENABLE_PUSH` |
+| 下载 Release / Archive / Raw 返回 `400` | 非 Git Smart HTTP 路径被主动拒绝 | 改用官方渠道下载，不在中继支持范围内 |
+| 请求返回 `413` | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB） | 拆分提交历史后再推送，或按需由服务端调整上限 |
+| 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
+| 请求返回 `502` | 上游断流、超时，或重定向未通过校验（如 `POST` 重定向、跨主机跳转、自环） | 用 `git ls-remote` 检查仓库真实地址，或联系服务端查日志 |
