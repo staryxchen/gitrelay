@@ -6,6 +6,7 @@ relay.example.com {
 	log {
 		level ERROR
 		format filter {
+			wrap json
 			fields {
 				request>headers>Authorization delete
 				request>headers>Cookie delete
