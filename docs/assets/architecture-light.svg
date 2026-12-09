@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 410" width="1040" height="410" role="img" aria-labelledby="title desc">
+  <title id="title">gitrelay 工作原理架构图（浅色主题）</title>
+  <desc id="desc">展示 git client 经由宿主反代与本地回环 gitrelay 流式转发至 github.com:443 的安全隔离边界与越界拦截路径。</desc>
+  <defs>
+    <style>
+      .sans { font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; }
+      .card-title { font-size: 16px; font-weight: 700; fill: #1f2328; }
+      .card-sub { font-size: 12px; fill: #59636e; }
+      .badge-text { font-size: 10.5px; font-weight: 600; letter-spacing: 0.4px; }
+      .edge-top { font-size: 11.5px; font-weight: 600; fill: #0969da; }
+      .edge-bot { font-size: 11px; fill: #59636e; }
+    </style>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0969da"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#1a7f37"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#cf222e"/>
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#6e7781"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="1" y="1" width="1038" height="408" rx="16" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+
+  <!-- Personal VPS Boundary -->
+  <rect x="284" y="30" width="496" height="348" rx="14" fill="#f6f8fa" stroke="#afb8c1" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="304" y="54" class="sans" font-size="13" font-weight="700" fill="#1f2328">Personal VPS</text>
+  <text x="760" y="54" class="mono" font-size="11.5" fill="#59636e" text-anchor="end">stateless · zero disk cache</text>
+
+  <!-- Client Card -->
+  <rect x="24" y="96" width="160" height="140" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+  <rect x="64" y="109" width="80" height="20" rx="10" fill="#eaeef2"/>
+  <text x="104" y="123" class="mono badge-text" fill="#59636e" text-anchor="middle">CLIENT</text>
+  <text x="104" y="153" class="mono card-title" text-anchor="middle">git client</text>
+  <text x="104" y="177" class="mono card-sub" text-anchor="middle">git clone / fetch</text>
+  <text x="104" y="197" class="sans card-sub" text-anchor="middle">git push (可选)</text>
+  <text x="104" y="217" class="sans card-sub" text-anchor="middle">按需透传凭据</text>
+
+  <!-- Edge Proxy Card -->
+  <rect x="304" y="96" width="164" height="140" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+  <rect x="336" y="109" width="100" height="20" rx="10" fill="#eaeef2"/>
+  <text x="386" y="123" class="mono badge-text" fill="#59636e" text-anchor="middle">EDGE PROXY</text>
+  <text x="386" y="153" class="sans card-title" text-anchor="middle">Caddy / Nginx</text>
+  <text x="386" y="177" class="sans card-sub" text-anchor="middle">TLS 终结 (:443)</text>
+  <text x="386" y="197" class="sans card-sub" text-anchor="middle">IP 白名单 / mTLS</text>
+  <text x="386" y="217" class="sans card-sub" text-anchor="middle">公网访问控制</text>
+
+  <!-- gitrelay Primary Card -->
+  <rect x="540" y="76" width="220" height="180" rx="12" fill="#f0f8ff" stroke="#0969da" stroke-width="2"/>
+  <rect x="586" y="89" width="128" height="22" rx="11" fill="#ddf4ff" stroke="#54aeff" stroke-width="1"/>
+  <text x="650" y="104" class="mono badge-text" fill="#0969da" text-anchor="middle">127.0.0.1:8080</text>
+  <text x="650" y="132" class="mono" font-size="18" font-weight="700" fill="#0550ae" text-anchor="middle">gitrelay</text>
+  <text x="650" y="155" class="sans card-sub" text-anchor="middle">Smart HTTP v0/v2 校验</text>
+  <text x="650" y="175" class="sans card-sub" text-anchor="middle">限流 + 并发槽保护</text>
+  <text x="650" y="195" class="sans card-sub" text-anchor="middle">32 KiB 缓冲池流式转发</text>
+  <text x="650" y="215" class="sans card-sub" text-anchor="middle">公网 IP 固定拨号 (防 SSRF)</text>
+  <text x="650" y="236" class="sans" font-size="11.5" font-weight="600" fill="#0969da" text-anchor="middle">零第三方依赖 · 零常驻凭据</text>
+
+  <!-- GitHub Upstream Card -->
+  <rect x="856" y="96" width="160" height="140" rx="10" fill="#ffffff" stroke="#1a7f37" stroke-width="1.5"/>
+  <rect x="891" y="109" width="90" height="20" rx="10" fill="#dafbe1"/>
+  <text x="936" y="123" class="mono badge-text" fill="#1a7f37" text-anchor="middle">UPSTREAM</text>
+  <text x="936" y="153" class="sans card-title" text-anchor="middle">GitHub</text>
+  <text x="936" y="177" class="mono card-sub" text-anchor="middle">github.com:443</text>
+  <text x="936" y="197" class="sans card-sub" text-anchor="middle">Git Smart HTTP</text>
+  <text x="936" y="217" class="sans card-sub" text-anchor="middle">压缩流原样透传</text>
+
+  <!-- Observability Box -->
+  <rect x="304" y="298" width="164" height="60" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5"/>
+  <text x="386" y="324" class="sans" font-size="13" font-weight="700" fill="#1f2328" text-anchor="middle">O(1) 轻量观测</text>
+  <text x="386" y="344" class="mono card-sub" text-anchor="middle">JSON 日志 · /metrics</text>
+
+  <!-- Rejection Box -->
+  <rect x="540" y="298" width="220" height="60" rx="10" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5"/>
+  <text x="650" y="324" class="sans" font-size="13" font-weight="700" fill="#a40e26" text-anchor="middle">400 / 405 / 502 直接拒绝</text>
+  <text x="650" y="344" class="sans" font-size="11.5" fill="#82071e" text-anchor="middle">非 Git 路径 · CONNECT · 私网 IP</text>
+
+  <!-- Primary Flow Arrows -->
+  <line x1="184" y1="166" x2="300" y2="166" stroke="#0969da" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <text x="244" y="156" class="mono edge-top" text-anchor="middle">HTTPS</text>
+  <text x="244" y="184" class="mono edge-bot" text-anchor="middle">relay.example.com</text>
+
+  <line x1="468" y1="166" x2="536" y2="166" stroke="#0969da" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <text x="504" y="156" class="mono edge-top" text-anchor="middle">HTTP</text>
+  <text x="504" y="184" class="mono edge-bot" text-anchor="middle">loopback</text>
+
+  <line x1="760" y1="166" x2="852" y2="166" stroke="#1a7f37" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <text x="808" y="156" class="mono" font-size="11.5" font-weight="600" fill="#1a7f37" text-anchor="middle">HTTPS</text>
+  <text x="808" y="184" class="sans edge-bot" text-anchor="middle">流式透传</text>
+
+  <!-- Rejection Dashed Arrow -->
+  <line x1="650" y1="256" x2="650" y2="294" stroke="#cf222e" stroke-width="1.75" stroke-dasharray="4 3" marker-end="url(#arrow-red)"/>
+  <text x="660" y="281" class="sans" font-size="11.5" font-weight="600" fill="#cf222e">越界拦截</text>
+
+  <!-- Observability Dashed Orthogonal Elbow -->
+  <polyline points="590,256 590,277 386,277 386,294" fill="none" stroke="#6e7781" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-muted)"/>
+</svg>
