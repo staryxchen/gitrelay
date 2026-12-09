@@ -19,9 +19,11 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 
 ## 工作原理
 
-```text
-git client --HTTPS--> Caddy / Nginx (TLS + 访问控制) --HTTP (127.0.0.1:8080)--> gitrelay --HTTPS--> github.com:443
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+  <img alt="gitrelay 工作原理架构图" src="docs/assets/architecture-light.svg" width="100%">
+</picture>
 
 ## 不支持
 
