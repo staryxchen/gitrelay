@@ -147,13 +147,16 @@ find_previous_release_tag() {
   local include_prerelease="$3"
   local jq_expr
   if [[ "$include_prerelease" == true ]]; then
-    jq_expr='[.[][] | select(.draft == false and (.tag_name | test("^v[0-9]")))] | sort_by(.published_at) | reverse | .[].tag_name'
+    jq_expr='.[] | select(.draft == false and (.tag_name | test("^v[0-9]"))) | "\(.published_at // "")\t\(.tag_name)"'
   else
-    jq_expr='[.[][] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]")))] | sort_by(.published_at) | reverse | .[].tag_name'
+    jq_expr='.[] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]"))) | "\(.published_at // "")\t\(.tag_name)"'
   fi
 
+  local raw_candidates
+  raw_candidates="$(gh api --paginate "/repos/${repo_slug}/releases?per_page=100" --jq "$jq_expr")" || return 1
+
   local candidates
-  candidates="$(gh api --paginate --slurp "/repos/${repo_slug}/releases?per_page=100" --jq "$jq_expr")"
+  candidates="$(printf '%s\n' "$raw_candidates" | LC_ALL=C sort -r | cut -f2)" || return 1
 
   local candidate
   while IFS= read -r candidate; do
