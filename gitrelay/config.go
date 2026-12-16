@@ -11,14 +11,15 @@ import (
 )
 
 type config struct {
-	Listen          string
-	Concurrency     int
-	RequestsPerSec  int
-	Burst           int
-	GitRequestBytes int64
-	GitPushBytes    int64
-	AuthPassthrough bool
-	EnablePush      bool
+	Listen                string
+	Concurrency           int
+	RequestsPerSec        int
+	Burst                 int
+	GitRequestBytes       int64
+	GitPushBytes          int64
+	AuthPassthrough       bool
+	EnablePush            bool
+	EnableReleaseDownload bool
 }
 
 func loadConfig() (config, error) {
@@ -59,19 +60,21 @@ func loadConfig() (config, error) {
 			*dest = n
 		}
 	}
-	if value, ok := os.LookupEnv("ENABLE_AUTH_PASSTHROUGH"); ok {
-		enabled, err := strconv.ParseBool(value)
-		if err != nil {
-			return c, errors.New("ENABLE_AUTH_PASSTHROUGH must be a boolean (true or false)")
+	for _, b := range []struct {
+		name string
+		dest *bool
+	}{
+		{"ENABLE_AUTH_PASSTHROUGH", &c.AuthPassthrough},
+		{"ENABLE_PUSH", &c.EnablePush},
+		{"ENABLE_RELEASE_DOWNLOAD", &c.EnableReleaseDownload},
+	} {
+		if value, ok := os.LookupEnv(b.name); ok {
+			enabled, err := strconv.ParseBool(value)
+			if err != nil {
+				return c, fmt.Errorf("%s must be a boolean (true or false)", b.name)
+			}
+			*b.dest = enabled
 		}
-		c.AuthPassthrough = enabled
-	}
-	if value, ok := os.LookupEnv("ENABLE_PUSH"); ok {
-		enabled, err := strconv.ParseBool(value)
-		if err != nil {
-			return c, errors.New("ENABLE_PUSH must be a boolean (true or false)")
-		}
-		c.EnablePush = enabled
 	}
 	host, portStr, err := net.SplitHostPort(c.Listen)
 	if err != nil {

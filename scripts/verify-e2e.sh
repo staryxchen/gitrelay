@@ -16,6 +16,7 @@ Environment overrides:
   E2E_LARGE_REPO    Public GitHub OWNER/REPO for shallow streaming check (default: golang/example)
   E2E_PRIVATE_REPO  Optional private GitHub OWNER/REPO for 401 probe, clone, and fetch via existing credential.helper
   E2E_PUSH_REPO     Optional writable GitHub OWNER/REPO (must differ from E2E_REPO) for ephemeral branch push/fetch/delete
+  E2E_RELEASE_URL   Optional public GitHub Release asset URL (https://github.com/OWNER/REPO/releases/...) for HEAD and Range checks
   E2E_TIMEOUT       Per-request curl timeout in seconds (default: 15)
 EOF
 }
@@ -31,6 +32,33 @@ validate_repo() {
     echo "error: ${var_name} must be OWNER/REPO without .git suffix" >&2
     exit 1
   fi
+}
+
+validate_release_url() {
+  local var_name="$1"
+  local value="$2"
+  local LC_ALL=C
+  local seg='([^[:space:]/?#\\%]|%[0-9A-Fa-f]{2})+'
+
+  if [[ ! "$value" =~ ^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}/releases/(download/${seg}|latest/download)/${seg}$ ]] \
+    || [[ "$value" == *"/.git/"* ]] \
+    || [[ "$value" == *".git/releases/"* ]] \
+    || [[ "$value" =~ %([0][0]|2[Ff5]|5[Cc]) ]]; then
+    echo "error: ${var_name} must be a public https://github.com/OWNER/REPO/releases/(download/TAG|latest/download)/ASSET URL without query" >&2
+    exit 1
+  fi
+  local tail="${value#https://github.com/*/*/releases/}"
+  local part norm
+  local -a rel_parts=()
+  IFS='/' read -r -a rel_parts <<<"$tail"
+  for part in "${rel_parts[@]}"; do
+    norm="${part//%2e/.}"
+    norm="${norm//%2E/.}"
+    if [[ "$norm" == "." || "$norm" == ".." ]]; then
+      echo "error: ${var_name} must not contain dot traversal segments" >&2
+      exit 1
+    fi
+  done
 }
 
 lower_ascii() {
@@ -127,6 +155,7 @@ repo="${E2E_REPO:-staryxchen/gitrelay}"
 large_repo="${E2E_LARGE_REPO:-golang/example}"
 private_repo="${E2E_PRIVATE_REPO:-}"
 push_repo="${E2E_PUSH_REPO:-}"
+release_url="${E2E_RELEASE_URL:-}"
 
 validate_repo "E2E_REPO" "$repo"
 validate_repo "E2E_LARGE_REPO" "$large_repo"
@@ -139,6 +168,9 @@ if [[ -n "$push_repo" ]]; then
     echo "error: E2E_PUSH_REPO must differ from E2E_REPO (${repo})" >&2
     exit 1
   fi
+fi
+if [[ -n "$release_url" ]]; then
+  validate_release_url "E2E_RELEASE_URL" "$release_url"
 fi
 
 export GIT_TERMINAL_PROMPT=0
@@ -318,12 +350,20 @@ else
   fail "HTTP CONNECT unexpected result: code=${connect_code} rc=${connect_rc} err=$(read_err "$connect_out")"
 fi
 
-# 6. Reject non-Git archive download path
+# 6. Reject non-Git archive download path (and default-disabled release path when E2E_RELEASE_URL is unset)
 archive_code="$(http_status "${relay_url}/https://github.com/${repo}/archive/refs/heads/main.tar.gz")"
 if [[ "$archive_code" == "400" ]]; then
   pass "non-Git archive path rejected (HTTP 400)"
 else
   fail "expected HTTP 400 for archive path, got ${archive_code}"
+fi
+if [[ -z "$release_url" ]]; then
+  release_def_code="$(http_status "${relay_url}/https://github.com/${repo}/releases/latest/download/SHA256SUMS")"
+  if [[ "$release_def_code" == "400" ]]; then
+    pass "release download disabled by default (HTTP 400)"
+  else
+    fail "expected HTTP 400 for release path when E2E_RELEASE_URL is unset, got ${release_def_code}"
+  fi
 fi
 
 # 7. Read-only boundary (git push rejected) when E2E_PUSH_REPO is unset
@@ -432,6 +472,55 @@ if [[ -n "$push_repo" ]]; then
         fail "delete ephemeral branch (${push_repo}): ${push_branch} failed: $(read_err "$push_del_out")"
       fi
     fi
+  fi
+fi
+
+# 10. Optional public release asset download check (server-side redirect, HEAD, Range 206, query rejection)
+if [[ -n "$release_url" ]]; then
+  rel_target="${relay_url}/${release_url}"
+  rel_head_hdr="${tmp_dir}/release-head.hdr"
+  rel_head_err="${tmp_dir}/release-head.err"
+  t0="$(now_ms)"
+  set +e
+  rel_head_code="$(curl -q -sS --max-time "$curl_timeout" -I -D "$rel_head_hdr" -o /dev/null -w '%{http_code}' "$rel_target" 2>"$rel_head_err")"
+  rel_head_rc=$?
+  set -e
+  if [[ -z "$rel_head_code" ]]; then
+    rel_head_code="000"
+  fi
+  rel_cl="$(tr -d '\r' <"$rel_head_hdr" 2>/dev/null | awk 'tolower($1)=="content-length:" { print $2; exit }' || true)"
+  if [[ "$rel_head_code" == "200" ]] && (( rel_head_rc == 0 )) && [[ "$rel_cl" =~ ^[0-9]+$ ]] && (( rel_cl > 0 )); then
+    dt=$(( $(now_ms) - t0 ))
+    pass "release HEAD (server-side redirect): HTTP 200, Content-Length=${rel_cl} (${dt}ms)"
+  else
+    fail "release HEAD failed: expected HTTP 200 with Content-Length > 0, got HTTP ${rel_head_code} (rc=${rel_head_rc}, cl=${rel_cl:-none}) $(read_err "$rel_head_err")"
+  fi
+
+  rel_range_hdr="${tmp_dir}/release-range.hdr"
+  rel_range_body="${tmp_dir}/release-range.bin"
+  rel_range_err="${tmp_dir}/release-range.err"
+  t0="$(now_ms)"
+  set +e
+  rel_range_code="$(curl -q -sS --max-time "$curl_timeout" -H 'Range: bytes=0-63' -D "$rel_range_hdr" -o "$rel_range_body" -w '%{http_code}' "$rel_target" 2>"$rel_range_err")"
+  rel_range_rc=$?
+  set -e
+  if [[ -z "$rel_range_code" ]]; then
+    rel_range_code="000"
+  fi
+  rel_range_bytes="$(wc -c <"$rel_range_body" 2>/dev/null | tr -d ' ' || echo 0)"
+  if [[ "$rel_range_code" == "206" ]] && (( rel_range_rc == 0 )) && (( rel_range_bytes > 0 && rel_range_bytes <= 64 )) \
+    && tr -d '\r' <"$rel_range_hdr" | grep -qiE '^content-range:[[:space:]]*bytes[[:space:]]+0-'; then
+    dt=$(( $(now_ms) - t0 ))
+    pass "release Range GET: HTTP 206, ${rel_range_bytes} bytes (${dt}ms)"
+  else
+    fail "release Range GET failed: expected HTTP 206 with Content-Range, got HTTP ${rel_range_code} (rc=${rel_range_rc}, bytes=${rel_range_bytes}) $(read_err "$rel_range_err")"
+  fi
+
+  rel_query_code="$(http_status "${rel_target}?extra=1")"
+  if [[ "$rel_query_code" == "400" ]]; then
+    pass "release query parameter rejected (HTTP 400)"
+  else
+    fail "expected HTTP 400 for release URL with query, got ${rel_query_code}"
   fi
 fi
 

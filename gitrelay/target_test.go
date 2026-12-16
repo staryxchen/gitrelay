@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 )
 
@@ -15,88 +16,155 @@ func TestParseTargetBoundaries(t *testing.T) {
 		owner, repo  string
 		wantURL      string
 		allowPush    bool
+		allowRelease bool
 	}{
 		{
 			"GET", "/https://github.com/o/r.git/info/refs?service=git-upload-pack",
 			true, actionUploadPackRefs, "o", "r",
-			"https://github.com/o/r.git/info/refs?service=git-upload-pack", false,
+			"https://github.com/o/r.git/info/refs?service=git-upload-pack", false, false,
 		},
 		{
 			"GET", "/https://github.com/o/r/info/refs?service=git-upload-pack",
 			true, actionUploadPackRefs, "o", "r",
-			"https://github.com/o/r.git/info/refs?service=git-upload-pack", false,
+			"https://github.com/o/r.git/info/refs?service=git-upload-pack", false, false,
 		},
 		{
 			"GET", "/https:/github.com/o/my.repo/info/refs?service=git-upload-pack",
 			true, actionUploadPackRefs, "o", "my.repo",
-			"https://github.com/o/my.repo.git/info/refs?service=git-upload-pack", false,
+			"https://github.com/o/my.repo.git/info/refs?service=git-upload-pack", false, false,
+		},
+		{
+			"GET", "/https://github.com/o/my%2Erepo.git/info/refs?service=git-upload-pack",
+			true, actionUploadPackRefs, "o", "my.repo",
+			"https://github.com/o/my.repo.git/info/refs?service=git-upload-pack", false, false,
 		},
 		{
 			"POST", "/https://github.com/o/r.git/git-upload-pack",
 			true, actionUploadPack, "o", "r",
-			"https://github.com/o/r.git/git-upload-pack", false,
+			"https://github.com/o/r.git/git-upload-pack", false, false,
 		},
 		{
 			"POST", "/https://github.com/o/r/git-upload-pack",
 			true, actionUploadPack, "o", "r",
-			"https://github.com/o/r.git/git-upload-pack", false,
+			"https://github.com/o/r.git/git-upload-pack", false, false,
 		},
-		{"GET", "/https://github.com/o/.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https://github.com/o/%2e.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https://github.com/o/%2e%2e.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https://github.com/o/r.git.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https:///github.com/o/r/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https:/evil.test/o/r/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https://github.com/o/r/releases/download/v1/a.zip", false, 0, "", "", "", false},
-		{"HEAD", "/https://github.com/o/r/archive/refs/heads/main.tar.gz", false, 0, "", "", "", false},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/a.txt", false, 0, "", "", "", false},
-		{"GET", "/https://github.com/o/r.git/info/refs?service=git-receive-pack", false, 0, "", "", "", false},
-		{"POST", "/https://github.com/o/r.git/git-receive-pack", false, 0, "", "", "", false},
-		{"GET", "/https://github.com/o/r", false, 0, "", "", "", false},
-		{"GET", "/https://api.github.com/repos/o/r", false, 0, "", "", "", false},
-		{"GET", "/https://github.com.evil.test/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https://github.com:443/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https://u:p@github.com/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/http://github.com/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https://127.0.0.1/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https://github.com/o/r.git/info/%2e%2e/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https://github.com/o/r%5c.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"GET", "/https://codeload.github.com/o/r/zip/main", false, 0, "", "", "", false},
-		{"POST", "/https://github.com/o/r.git/git-upload-pack?extra=1", false, 0, "", "", "", false},
-		{"HEAD", "/https://github.com/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false},
-		{"DELETE", "/https://github.com/o/r.git/git-upload-pack", false, 0, "", "", "", false},
+		{"GET", "/https://github.com/o/.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com/o/%2e.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com/o/%2e%2e.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com/o/r.git.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https:///github.com/o/r/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https:/evil.test/o/r/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com/o/r/releases/download/v1/a.zip", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com/o/r/releases/latest/download/a.zip", false, 0, "", "", "", false, false},
+		{"HEAD", "/https://github.com/o/r/archive/refs/heads/main.tar.gz", false, 0, "", "", "", false, false},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/a.txt", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com/o/r.git/info/refs?service=git-receive-pack", false, 0, "", "", "", false, false},
+		{"POST", "/https://github.com/o/r.git/git-receive-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com/o/r", false, 0, "", "", "", false, false},
+		{"GET", "/https://api.github.com/repos/o/r", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com.evil.test/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com:443/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://u:p@github.com/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/http://github.com/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://127.0.0.1/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com/o/r.git/info/%2e%2e/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://github.com/o/r%5c.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/https://codeload.github.com/o/r/zip/main", false, 0, "", "", "", false, false},
+		{"POST", "/https://github.com/o/r.git/git-upload-pack?extra=1", false, 0, "", "", "", false, false},
+		{"HEAD", "/https://github.com/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"DELETE", "/https://github.com/o/r.git/git-upload-pack", false, 0, "", "", "", false, false},
 		{
 			"GET", "/https://github.com/o/r.git/info/refs?service=git-receive-pack",
 			true, actionReceivePackRefs, "o", "r",
-			"https://github.com/o/r.git/info/refs?service=git-receive-pack", true,
+			"https://github.com/o/r.git/info/refs?service=git-receive-pack", true, false,
 		},
 		{
 			"POST", "/https://github.com/o/r.git/git-receive-pack",
 			true, actionReceivePack, "o", "r",
-			"https://github.com/o/r.git/git-receive-pack", true,
+			"https://github.com/o/r.git/git-receive-pack", true, false,
 		},
 		{
 			"GET", "/https:/github.com/o/my.repo/info/refs?service=git-receive-pack",
 			true, actionReceivePackRefs, "o", "my.repo",
-			"https://github.com/o/my.repo.git/info/refs?service=git-receive-pack", true,
+			"https://github.com/o/my.repo.git/info/refs?service=git-receive-pack", true, false,
 		},
-		{"POST", "/https://github.com/o/r.git/info/refs?service=git-receive-pack", false, 0, "", "", "", true},
-		{"GET", "/https://github.com/o/r.git/git-receive-pack", false, 0, "", "", "", true},
-		{"HEAD", "/https://github.com/o/r.git/info/refs?service=git-receive-pack", false, 0, "", "", "", true},
-		{"POST", "/https://github.com/o/r.git/git-receive-pack?extra=1", false, 0, "", "", "", true},
-		{"GET", "/https://github.com/o/r.git/info/refs?service=git-receive-pack&extra=1", false, 0, "", "", "", true},
-		{"GET", "/https://github.com/o/r.git/info/refs/?service=git-upload-pack", false, 0, "", "", "", false},
+		{"POST", "/https://github.com/o/r.git/info/refs?service=git-receive-pack", false, 0, "", "", "", true, false},
+		{"GET", "/https://github.com/o/r.git/git-receive-pack", false, 0, "", "", "", true, false},
+		{"HEAD", "/https://github.com/o/r.git/info/refs?service=git-receive-pack", false, 0, "", "", "", true, false},
+		{"POST", "/https://github.com/o/r.git/git-receive-pack?extra=1", false, 0, "", "", "", true, false},
+		{"GET", "/https://github.com/o/r.git/info/refs?service=git-receive-pack&extra=1", false, 0, "", "", "", true, false},
+		{"GET", "/https://github.com/o/r.git/info/refs/?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{
+			"GET", "/https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz",
+			true, actionReleaseDownload, "boostorg", "boost",
+			"https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz", false, true,
+		},
+		{
+			"HEAD", "/https:/github.com/o/r/releases/download/v1.0+build.1/tool_linux_amd64.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/download/v1.0+build.1/tool_linux_amd64.tar.gz", false, true,
+		},
+		{
+			"GET", "/https://github.com/o/r/releases/download/v1%2Bbuild/app%401.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/download/v1+build/app@1.tar.gz", false, true,
+		},
+		{
+			"GET", "/https://github.com/o/r/releases/latest/download/app%2B1.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/latest/download/app+1.tar.gz", false, true,
+		},
+		{
+			"GET", "/https://github.com/o/r/releases/download/v1.0-%E4%B8%AD%E6%96%87/my%20app%20(1).tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/download/v1.0-%E4%B8%AD%E6%96%87/my%20app%20%281%29.tar.gz", false, true,
+		},
+		{
+			"GET", "/https://github.com/o/r/releases/download/v1%23build/app%3F1.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/download/v1%23build/app%3F1.tar.gz", false, true,
+		},
+		{
+			"GET", "/https://github.com/o/r/releases/latest/download/app.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/latest/download/app.tar.gz", false, true,
+		},
+		{
+			"HEAD", "/https://github.com/o/r/releases/latest/download/app.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/latest/download/app.tar.gz", false, true,
+		},
+		{"POST", "/https://github.com/o/r/releases/download/v1/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1/a.zip?token=secret", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/latest/download/a.zip?foo=1", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r.git/releases/download/v1/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/../a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1/..", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1/.", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1%2f../a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1%5c/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/%252e%252e/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/%ff/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1%7f/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/latest/download/%2e%2e", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/tag/v1", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1/sub/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/archive/refs/tags/v1.tar.gz", false, 0, "", "", "", false, true},
+		{"HEAD", "/https://github.com/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, true},
 	}
 	for _, tt := range tests {
 		name := tt.method + " " + tt.path
 		if tt.allowPush {
 			name = "push " + name
 		}
+		if tt.allowRelease {
+			name = "release " + name
+		}
 		t.Run(name, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush, tt.allowRelease)
 			if (err == nil) != tt.ok {
-				t.Fatalf("push=%v target=%+v err=%v", tt.allowPush, got, err)
+				t.Fatalf("push=%v release=%v target=%+v err=%v", tt.allowPush, tt.allowRelease, got, err)
 			}
 			if tt.path == "/https://github.com/o/r.git/info/refs/?service=git-upload-pack" && (err == nil || err.Error() != "empty upstream path component") {
 				t.Fatalf("err=%v", err)
@@ -107,16 +175,19 @@ func TestParseTargetBoundaries(t *testing.T) {
 			}
 		})
 	}
-	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false)
+	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false)
 	if err == nil || err.Error() != "invalid upstream URL" {
 		t.Fatalf("newline path err=%v", err)
+	}
+	if _, ok := decodeReleaseSegment("%zz"); ok {
+		t.Fatal("invalid percent escape accepted")
 	}
 }
 
 func mustTarget(t *testing.T, allowPush bool, method, path string) target {
 	t.Helper()
 	r := httptest.NewRequest(method, path, nil)
-	got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, allowPush)
+	got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, allowPush, false)
 	if err != nil {
 		t.Fatalf("parse %s %s: %v", method, path, err)
 	}
@@ -209,6 +280,77 @@ func TestParseRedirectTargetBoundaries(t *testing.T) {
 			}
 			if tt.name == "invalid_percent" && err.Error() != "unsupported upstream redirect" {
 				t.Fatalf("err=%v", err)
+			}
+		})
+	}
+}
+
+func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
+	current, _ := url.Parse("https://github.com/o/r/releases/latest/download/a.tar.xz")
+	assetURL := "https://release-assets.githubusercontent.com/github-production-release-asset/1/uuid?sig=abc&se=123"
+	objectsURL := "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/uuid?sig=xyz"
+	tagURL := "https://github.com/o/r/releases/download/v1.0.0/a.tar.xz"
+
+	for _, tt := range []struct {
+		name string
+		code int
+		loc  string
+		want string
+	}{
+		{"302_release_assets", 302, assetURL, assetURL},
+		{"302_objects", 302, objectsURL, objectsURL},
+		{"301_github_tag", 301, tagURL, tagURL},
+		{"307_relative_github", 307, "/o/r/releases/download/v1.0.0/a.tar.xz", tagURL},
+		{"308_release_assets", 308, assetURL, assetURL},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseReleaseRedirectTarget(current, tt.code, []string{tt.loc})
+			if err != nil || got.String() != tt.want {
+				t.Fatalf("loc=%q got=%v err=%v", tt.loc, got, err)
+			}
+		})
+	}
+
+	for _, tt := range []struct {
+		name string
+		code int
+		locs []string
+		loop bool
+	}{
+		{"status_303", 303, []string{assetURL}, false},
+		{"missing", 302, nil, false},
+		{"duplicate", 302, []string{assetURL, objectsURL}, false},
+		{"empty", 302, []string{""}, false},
+		{"whitespace", 302, []string{" " + assetURL}, false},
+		{"control_char", 302, []string{assetURL + "\r"}, false},
+		{"fragment", 302, []string{assetURL + "#frag"}, false},
+		{"http", 302, []string{"http://release-assets.githubusercontent.com/a/b"}, false},
+		{"scheme_relative", 302, []string{"//release-assets.githubusercontent.com/a/b"}, false},
+		{"userinfo", 302, []string{"https://u:p@release-assets.githubusercontent.com/a/b"}, false},
+		{"explicit_port", 302, []string{"https://release-assets.githubusercontent.com:443/a/b"}, false},
+		{"invalid_percent", 302, []string{"https://release-assets.githubusercontent.com/%zz"}, false},
+		{"cross_host", 302, []string{"https://evil.test/a/b"}, false},
+		{"github_non_release", 302, []string{"https://github.com/o/r/archive/refs/tags/v1.tar.gz"}, false},
+		{"github_info_refs", 302, []string{"https://github.com/o/r.git/info/refs?service=git-upload-pack"}, false},
+		{"asset_empty_path", 302, []string{"https://release-assets.githubusercontent.com"}, false},
+		{"asset_root_path", 302, []string{"https://release-assets.githubusercontent.com/"}, false},
+		{"asset_dotdot", 302, []string{"https://release-assets.githubusercontent.com/a/../b"}, false},
+		{"asset_encoded_dotdot", 302, []string{"https://release-assets.githubusercontent.com/a/%2e%2e/b"}, false},
+		{"asset_double_encoded_dotdot", 302, []string{"https://release-assets.githubusercontent.com/a/%252e%252e/b"}, false},
+		{"asset_double_encoded_slash", 302, []string{"https://release-assets.githubusercontent.com/a/%252fb"}, false},
+		{"asset_double_encoded_invalid_escape", 302, []string{"https://release-assets.githubusercontent.com/a/%25zz/b"}, false},
+		{"self_loop", 302, []string{current.String()}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseReleaseRedirectTarget(current, tt.code, tt.locs)
+			if tt.loop {
+				if !errors.Is(err, errRedirectLoop) {
+					t.Fatalf("got=%v err=%v", got, err)
+				}
+				return
+			}
+			if !errors.Is(err, errUnsupportedRedirect) {
+				t.Fatalf("got=%v err=%v", got, err)
 			}
 		})
 	}

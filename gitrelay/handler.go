@@ -33,6 +33,7 @@ type counters struct {
 	infoRefs            atomic.Int64
 	uploadPack          atomic.Int64
 	receivePack         atomic.Int64
+	releaseDownloads    atomic.Int64
 	reqBytes            atomic.Int64
 	respBytes           atomic.Int64
 	upstreamErrors      atomic.Int64
@@ -174,10 +175,10 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "private, no-store")
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+	if allow, rejected := h.checkMethod(r); rejected {
 		h.stats.rejectedMethod.Add(1)
 		errorKind = "method_not_allowed"
-		w.Header().Set("Allow", "GET, POST")
+		w.Header().Set("Allow", allow)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -207,7 +208,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.metrics(w)
 		return
 	}
-	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush)
+	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload)
 	if err != nil {
 		errorKind = "invalid_target"
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -222,6 +223,8 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.stats.uploadPack.Add(1)
 	case actionReceivePack:
 		h.stats.receivePack.Add(1)
+	case actionReleaseDownload:
+		h.stats.releaseDownloads.Add(1)
 	}
 	if !target.Action.hasRequestBody() && (r.ContentLength > 0 || len(r.TransferEncoding) > 0) {
 		errorKind = "unexpected_body"
@@ -246,15 +249,33 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, limit)}
 		body = reqCounter
 	}
-	up := mustUpstreamRequest(r.Context(), r.Method, target.UpstreamURL.String(), body)
-	up.Header = forwardHeaders(r.Header, target.Action, target.UpstreamURL, h.cfg.AuthPassthrough)
-	if target.Action.hasRequestBody() {
-		up.ContentLength = r.ContentLength
+	var resp *http.Response
+	if target.Action.isRelease() {
+		resp, err = h.doReleaseRequest(r, target, &upstreamMS)
+	} else {
+		up := mustUpstreamRequest(r.Context(), r.Method, target.UpstreamURL.String(), body)
+		up.Header = forwardHeaders(r.Header, target.Action, target.UpstreamURL, h.cfg.AuthPassthrough)
+		if target.Action.hasRequestBody() {
+			up.ContentLength = r.ContentLength
+		}
+		upstreamStart := h.now()
+		resp, err = h.client.Do(up)
+		upstreamMS = h.now().Sub(upstreamStart).Milliseconds()
 	}
-	upstreamStart := h.now()
-	resp, err := h.client.Do(up)
-	upstreamMS = h.now().Sub(upstreamStart).Milliseconds()
 	if err != nil {
+		if errors.Is(err, errUnsupportedRedirect) || errors.Is(err, errRedirectLoop) || errors.Is(err, errRedirectLimit) {
+			h.stats.upstreamErrors.Add(1)
+			switch {
+			case errors.Is(err, errRedirectLoop):
+				errorKind = "upstream_redirect_loop"
+			case errors.Is(err, errRedirectLimit):
+				errorKind = "upstream_redirect_limit"
+			default:
+				errorKind = "upstream_redirect"
+			}
+			http.Error(w, "unsupported upstream redirect", http.StatusBadGateway)
+			return
+		}
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			errorKind = "body_too_large"
@@ -299,9 +320,12 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
-	copyResponseHeaders(w.Header(), resp.Header, resp.StatusCode, h.cfg.AuthPassthrough)
+	copyResponseHeaders(w.Header(), resp.Header, resp.StatusCode, target.Action, h.cfg.AuthPassthrough)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(resp.StatusCode)
+	if r.Method == http.MethodHead {
+		return
+	}
 	bufp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufp)
 	writer := &flushWriter{dst: w, rc: http.NewResponseController(w)}
@@ -336,6 +360,64 @@ func (w *flushWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func isReleaseRoute(escapedPath string) bool {
+	raw := strings.TrimPrefix(escapedPath, "/")
+	if strings.HasPrefix(raw, "https:/") && !strings.HasPrefix(raw, "https://") {
+		raw = "https://" + strings.TrimPrefix(raw, "https:/")
+	}
+	rest, ok := strings.CutPrefix(raw, "https://"+allowedUpstreamHost+"/")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	return len(parts) >= 3 && parts[2] == "releases"
+}
+
+func (h *handler) checkMethod(r *http.Request) (string, bool) {
+	if r.Method == http.MethodGet || r.Method == http.MethodPost {
+		return "", false
+	}
+	if !h.cfg.EnableReleaseDownload {
+		return "GET, POST", true
+	}
+	if r.Method != http.MethodHead {
+		return "GET, HEAD, POST", true
+	}
+	if isReleaseRoute(r.URL.EscapedPath()) {
+		return "", false
+	}
+	if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
+		return "GET", true
+	}
+	return "GET, POST", true
+}
+
+func (h *handler) doReleaseRequest(r *http.Request, t target, upstreamMS *int64) (*http.Response, error) {
+	current := t.UpstreamURL
+	for hops := 0; ; hops++ {
+		up := mustUpstreamRequest(r.Context(), r.Method, current.String(), nil)
+		up.Header = forwardHeaders(r.Header, t.Action, current, false)
+		hopStart := h.now()
+		resp, err := h.client.Do(up)
+		*upstreamMS += h.now().Sub(hopStart).Milliseconds()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+			return resp, nil
+		}
+		_ = resp.Body.Close()
+		if hops >= maxReleaseRedirects {
+			return nil, errRedirectLimit
+		}
+		next, redirErr := parseReleaseRedirectTarget(current, resp.StatusCode, resp.Header.Values("Location"))
+		if redirErr != nil {
+			return nil, redirErr
+		}
+		current = next
+	}
+}
+
 func forwardHeaders(src http.Header, action gitAction, upstream *url.URL, allowAuth bool) http.Header {
 	h := make(http.Header)
 	copyHeader := func(name string) {
@@ -343,21 +425,27 @@ func forwardHeaders(src http.Header, action gitAction, upstream *url.URL, allowA
 			h.Add(name, v)
 		}
 	}
-	for _, name := range [...]string{"Content-Type", "Git-Protocol", "Accept", "Accept-Encoding", "Cache-Control", "Pragma"} {
-		copyHeader(name)
-	}
-	if action.hasRequestBody() {
-		copyHeader("Content-Encoding")
-	}
-	if allowAuth && upstream != nil && upstream.Scheme == "https" && upstream.Host == allowedUpstreamHost {
-		copyHeader("Authorization")
+	if action.isRelease() {
+		for _, name := range [...]string{"Accept", "Accept-Encoding", "Cache-Control", "Pragma", "Range", "If-Range"} {
+			copyHeader(name)
+		}
+	} else {
+		for _, name := range [...]string{"Content-Type", "Git-Protocol", "Accept", "Accept-Encoding", "Cache-Control", "Pragma"} {
+			copyHeader(name)
+		}
+		if action.hasRequestBody() {
+			copyHeader("Content-Encoding")
+		}
+		if allowAuth && upstream != nil && upstream.Scheme == "https" && upstream.Host == allowedUpstreamHost {
+			copyHeader("Authorization")
+		}
 	}
 	stripHopHeaders(h, src)
 	h.Set("User-Agent", "gitrelay/1")
 	return h
 }
 
-func copyResponseHeaders(dst, src http.Header, statusCode int, allowAuth bool) {
+func copyResponseHeaders(dst, src http.Header, statusCode int, action gitAction, allowAuth bool) {
 	copyHeader := func(name string) {
 		key := http.CanonicalHeaderKey(name)
 		if values, ok := src[key]; ok {
@@ -367,7 +455,11 @@ func copyResponseHeaders(dst, src http.Header, statusCode int, allowAuth bool) {
 	for _, name := range [...]string{"Content-Type", "Content-Length", "Content-Encoding"} {
 		copyHeader(name)
 	}
-	if allowAuth && statusCode == http.StatusUnauthorized {
+	if action.isRelease() {
+		for _, name := range [...]string{"Accept-Ranges", "Content-Range", "Content-Disposition", "ETag", "Last-Modified"} {
+			copyHeader(name)
+		}
+	} else if allowAuth && statusCode == http.StatusUnauthorized {
 		copyHeader("WWW-Authenticate")
 	}
 	stripHopHeaders(dst, src)
@@ -399,6 +491,7 @@ func (h *handler) metrics(w http.ResponseWriter) {
 		{"info_refs_total", "counter", h.stats.infoRefs.Load()},
 		{"upload_pack_total", "counter", h.stats.uploadPack.Load()},
 		{"receive_pack_total", "counter", h.stats.receivePack.Load()},
+		{"release_downloads_total", "counter", h.stats.releaseDownloads.Load()},
 		{"active_requests", "gauge", int64(len(h.slots))},
 		{"request_bytes_total", "counter", h.stats.reqBytes.Load()},
 		{"response_bytes_total", "counter", h.stats.respBytes.Load()},
