@@ -13,7 +13,10 @@ const (
 	allowedUpstreamHost       = "github.com"
 	releaseAssetsUpstreamHost = "release-assets.githubusercontent.com"
 	objectsUpstreamHost       = "objects.githubusercontent.com"
-	maxReleaseRedirects       = 2
+	codeloadUpstreamHost      = "codeload.github.com"
+	maxDownloadRedirects      = 2
+	maxArchivePathSegments    = 16
+	maxArchivePathBytes       = 512
 )
 
 var (
@@ -33,6 +36,7 @@ const (
 	actionReceivePackRefs
 	actionReceivePack
 	actionReleaseDownload
+	actionArchiveDownload
 )
 
 func (a gitAction) hasRequestBody() bool {
@@ -60,8 +64,8 @@ func (a gitAction) maxRequestBytes(cfg config) int64 {
 	return cfg.GitRequestBytes
 }
 
-func (a gitAction) isRelease() bool {
-	return a == actionReleaseDownload
+func (a gitAction) isPublicDownload() bool {
+	return a == actionReleaseDownload || a == actionArchiveDownload
 }
 
 func (a gitAction) logName() string {
@@ -72,6 +76,8 @@ func (a gitAction) logName() string {
 		return "receive_pack"
 	case actionReleaseDownload:
 		return "release_download"
+	case actionArchiveDownload:
+		return "archive_download"
 	default:
 		return "info_refs"
 	}
@@ -88,7 +94,7 @@ func (t target) RelayPath() string {
 	return "/" + t.UpstreamURL.String()
 }
 
-func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease bool) (target, error) {
+func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive bool) (target, error) {
 	raw := strings.TrimPrefix(escapedPath, "/")
 	if strings.HasPrefix(raw, "https:/") && !strings.HasPrefix(raw, "https://") {
 		raw = "https://" + strings.TrimPrefix(raw, "https:/")
@@ -100,10 +106,10 @@ func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease b
 	if err != nil {
 		return target{}, errors.New("invalid upstream URL")
 	}
-	return parseUpstreamURL(method, u, allowPush, allowRelease)
+	return parseUpstreamURL(method, u, allowPush, allowRelease, allowArchive)
 }
 
-func decodeReleaseSegment(escaped string) (string, bool) {
+func decodePathSegment(escaped string) (string, bool) {
 	decoded, err := url.PathUnescape(escaped)
 	if err != nil || decoded == "" || len(decoded) > 255 ||
 		decoded == "." || decoded == ".." || !utf8.ValidString(decoded) {
@@ -123,20 +129,53 @@ func parseReleasePath(owner, repo, rawRepo string, escapedParts []string) (strin
 	}
 	switch {
 	case escapedParts[3] == "download":
-		tag, okTag := decodeReleaseSegment(escapedParts[4])
-		asset, okAsset := decodeReleaseSegment(escapedParts[5])
+		tag, okTag := decodePathSegment(escapedParts[4])
+		asset, okAsset := decodePathSegment(escapedParts[5])
 		if okTag && okAsset {
 			return "/" + owner + "/" + repo + "/releases/download/" + tag + "/" + asset, true
 		}
 	case escapedParts[3] == "latest" && escapedParts[4] == "download":
-		if asset, ok := decodeReleaseSegment(escapedParts[5]); ok {
+		if asset, ok := decodePathSegment(escapedParts[5]); ok {
 			return "/" + owner + "/" + repo + "/releases/latest/download/" + asset, true
 		}
 	}
 	return "", false
 }
 
-func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease bool) (target, error) {
+func parseArchivePath(owner, repo, rawRepo string, escapedParts []string) (string, bool) {
+	if len(escapedParts) < 4 || len(escapedParts) > maxArchivePathSegments ||
+		strings.HasSuffix(rawRepo, ".git") || escapedParts[2] != "archive" {
+		return "", false
+	}
+	segs := make([]string, 0, len(escapedParts)-3)
+	for _, raw := range escapedParts[3:] {
+		seg, ok := decodePathSegment(raw)
+		if !ok {
+			return "", false
+		}
+		segs = append(segs, seg)
+	}
+	last := segs[len(segs)-1]
+	var stem string
+	switch {
+	case strings.HasSuffix(last, ".tar.gz"):
+		stem = strings.TrimSuffix(last, ".tar.gz")
+	case strings.HasSuffix(last, ".zip"):
+		stem = strings.TrimSuffix(last, ".zip")
+	default:
+		return "", false
+	}
+	if stem == "" || stem == "." || stem == ".." {
+		return "", false
+	}
+	path := "/" + owner + "/" + repo + "/archive/" + strings.Join(segs, "/")
+	if len(path) > maxArchivePathBytes {
+		return "", false
+	}
+	return path, true
+}
+
+func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive bool) (target, error) {
 	if u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
 		u.Fragment != "" || u.Host != allowedUpstreamHost ||
 		strings.ContainsAny(u.Path, "\\\x00\r\n") {
@@ -159,9 +198,10 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease bool) (
 	canonicalRepo := "/" + owner + "/" + repo + ".git"
 	refs := len(parts) == 4 && parts[2] == "info" && parts[3] == "refs" && method == http.MethodGet
 	pack := len(parts) == 3 && method == http.MethodPost && u.RawQuery == ""
-	releaseMethod := method == http.MethodGet || method == http.MethodHead
+	downloadMethod := method == http.MethodGet || method == http.MethodHead
 	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
 	releasePath, okRelease := parseReleasePath(owner, repo, parts[1], escapedParts)
+	archivePath, okArchive := parseArchivePath(owner, repo, parts[1], escapedParts)
 	switch {
 	case refs && u.RawQuery == "service=git-upload-pack":
 		return smartTarget(owner, repo, canonicalRepo+"/info/refs", "service=git-upload-pack", actionUploadPackRefs), nil
@@ -171,8 +211,10 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease bool) (
 		return smartTarget(owner, repo, canonicalRepo+"/info/refs", "service=git-receive-pack", actionReceivePackRefs), nil
 	case allowPush && pack && parts[2] == "git-receive-pack":
 		return smartTarget(owner, repo, canonicalRepo+"/git-receive-pack", "", actionReceivePack), nil
-	case allowRelease && releaseMethod && u.RawQuery == "" && okRelease:
+	case allowRelease && downloadMethod && u.RawQuery == "" && okRelease:
 		return smartTarget(owner, repo, releasePath, "", actionReleaseDownload), nil
+	case allowArchive && downloadMethod && u.RawQuery == "" && okArchive:
+		return smartTarget(owner, repo, archivePath, "", actionArchiveDownload), nil
 	default:
 		return target{}, errors.New("unsupported GitHub path or HTTP method")
 	}
@@ -215,7 +257,7 @@ func parseRedirectTarget(current target, statusCode int, locations []string) (ta
 	if err != nil {
 		return target{}, errors.New("unsupported upstream redirect")
 	}
-	next, err := parseUpstreamURL(http.MethodGet, u, false, false)
+	next, err := parseUpstreamURL(http.MethodGet, u, false, false, false)
 	if err != nil {
 		return target{}, err
 	}
@@ -255,7 +297,7 @@ func hasSafeAssetPath(u *url.URL) bool {
 	return true
 }
 
-func parseReleaseRedirectTarget(current *url.URL, statusCode int, locations []string) (*url.URL, error) {
+func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode int, locations []string) (*url.URL, error) {
 	switch statusCode {
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 	default:
@@ -282,13 +324,18 @@ func parseReleaseRedirectTarget(current *url.URL, statusCode int, locations []st
 	var nextURL *url.URL
 	switch {
 	case u.Host == allowedUpstreamHost:
-		next, err := parseUpstreamURL(http.MethodGet, u, false, true)
-		if err != nil || next.Action != actionReleaseDownload {
+		next, err := parseUpstreamURL(http.MethodGet, u, false, action == actionReleaseDownload, action == actionArchiveDownload)
+		if err != nil || next.Action != action {
 			return nil, errUnsupportedRedirect
 		}
 		nextURL = next.UpstreamURL
-	case isReleaseAssetHost(u.Host):
+	case action == actionReleaseDownload && isReleaseAssetHost(u.Host):
 		if !hasSafeAssetPath(u) {
+			return nil, errUnsupportedRedirect
+		}
+		nextURL = u
+	case action == actionArchiveDownload && u.Host == codeloadUpstreamHost:
+		if u.RawQuery != "" || !hasSafeAssetPath(u) {
 			return nil, errUnsupportedRedirect
 		}
 		nextURL = u

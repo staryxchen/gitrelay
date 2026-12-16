@@ -20,6 +20,7 @@ type config struct {
 	AuthPassthrough       bool
 	EnablePush            bool
 	EnableReleaseDownload bool
+	EnableArchiveDownload bool
 }
 
 func loadConfig() (config, error) {
@@ -67,6 +68,7 @@ func loadConfig() (config, error) {
 		{"ENABLE_AUTH_PASSTHROUGH", &c.AuthPassthrough},
 		{"ENABLE_PUSH", &c.EnablePush},
 		{"ENABLE_RELEASE_DOWNLOAD", &c.EnableReleaseDownload},
+		{"ENABLE_ARCHIVE_DOWNLOAD", &c.EnableArchiveDownload},
 	} {
 		if value, ok := os.LookupEnv(b.name); ok {
 			enabled, err := strconv.ParseBool(value)

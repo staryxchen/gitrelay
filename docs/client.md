@@ -92,7 +92,16 @@ curl -fI \
   https://relay.example.com/https://github.com/OWNER/REPO/releases/latest/download/asset.tar.xz
 ```
 
-- **边界提醒**：`gitrelay` 默认仅代理 Git Smart HTTP，不代理源码 Archive、`raw.githubusercontent.com` 与 Git LFS；公开 Release 资产下载需服务端显式开启 `ENABLE_RELEASE_DOWNLOAD=true`。使用前确认目标仓库不依赖 LFS 大文件下载。
+- **公开 GitHub Archive 源码包流式下载（需服务端开启 `ENABLE_ARCHIVE_DOWNLOAD=true`）**：直接在中继域名后拼接公开仓库的 `/archive/...` 地址（后缀支持 `.tar.gz` 与 `.zip`，支持分支、标签、多级分支名及 commit SHA；仅限公开仓库，由 `codeload.github.com` 实时打包，不支持断点续传）：
+
+```sh
+curl -f -o source.tar.gz \
+  https://relay.example.com/https://github.com/OWNER/REPO/archive/refs/tags/TAG.tar.gz
+curl -f -o commit.zip \
+  https://relay.example.com/https://github.com/OWNER/REPO/archive/COMMIT_SHA.zip
+```
+
+- **边界提醒**：`gitrelay` 默认仅代理 Git Smart HTTP，不代理 `raw.githubusercontent.com` 与 Git LFS；公开 Release 资产下载与公开 Archive 源码包下载需服务端分别显式开启 `ENABLE_RELEASE_DOWNLOAD=true` 与 `ENABLE_ARCHIVE_DOWNLOAD=true`。使用前确认目标仓库不依赖 LFS 大文件下载。
 
 ## 5. 端到端自检与常见报错排查
 
@@ -107,11 +116,13 @@ curl -fI \
 - `E2E_PRIVATE_REPO=OWNER/REPO`：验证无凭据探针返回 `401` 与 `WWW-Authenticate`，随后完成浅克隆与 `fetch --prune`；未设置 `E2E_PUSH_REPO` 时还会检查推送被只读边界拒绝。
 - `E2E_PUSH_REPO=OWNER/REPO`：验证 `git push`，须与公开测试仓库 `E2E_REPO` 不同（可与 `E2E_PRIVATE_REPO` 指向同一可写私密测试仓库）。脚本会创建临时空提交并推送至 `refs/heads/gitrelay-e2e-<随机后缀>`，拉取确认后自动删除该分支；设置后仅向 `E2E_PUSH_REPO` 发送 `git-receive-pack`。
 - `E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/...`：验证开启 `ENABLE_RELEASE_DOWNLOAD=true` 后的公开 Release 资产流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`Range: bytes=0-63` 的 `206` 断点续传与携带查询参数返回 `400`）；未设置时会检查默认关闭返回 `400`。
+- `E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/...`：验证开启 `ENABLE_ARCHIVE_DOWNLOAD=true` 后的公开 Archive 源码包流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`GET 200` 非空流与携带查询参数返回 `400`）；未设置时会检查默认关闭返回 `400`。
 
 ```sh
 E2E_PRIVATE_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
 E2E_PUSH_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
 E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUMS ./scripts/verify-e2e.sh https://relay.example.com
+E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz ./scripts/verify-e2e.sh https://relay.example.com
 ```
 
 常见报错排查：
@@ -121,7 +132,7 @@ E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUM
 | `Empty reply from server` 或 HTTP/2 `INTERNAL_ERROR` / reset | 当前机器公网出口 IP 未在反代白名单 | 用 `curl -s https://ifconfig.me` 核对出口 IP，联系服务端加入白名单 |
 | `401` 且报 `terminal prompts disabled` | 未给 `relay.example.com` 配置 `credential.helper`，或服务端未开认证透传 | 按第 3 节配置辅助器，用 `printf "protocol=https\nhost=relay.example.com\n\n" \| git credential fill` 自检 |
 | `git push` 返回 `400`（`unsupported GitHub path or HTTP method`） | 服务端处于默认只读模式 | 如需直推，按第 2 节配置 `pushInsteadOf` 或请服务端开启 `ENABLE_PUSH` |
-| 下载 Release / Archive / Raw 返回 `400` | 非 Git Smart HTTP 路径被主动拒绝（或服务端未开启 `ENABLE_RELEASE_DOWNLOAD`） | 公开 Release 资产可联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true`；Archive / Raw 不在中继支持范围内 |
+| 下载 Release / Archive / Raw 返回 `400` | 非 Git Smart HTTP 路径被主动拒绝（或服务端未开启对应开关） | 公开 Release / Archive 可联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true` / `ENABLE_ARCHIVE_DOWNLOAD=true`；Raw 不在中继支持范围内 |
 | 请求返回 `413` | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB） | 拆分提交历史后再推送，或按需由服务端调整上限 |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
 | 请求返回 `502` | 上游断流、超时，或重定向未通过校验（如 `POST` 重定向、跨主机跳转、自环） | 用 `git ls-remote` 检查仓库真实地址，或联系服务端查日志 |

@@ -17,6 +17,7 @@ Environment overrides:
   E2E_PRIVATE_REPO  Optional private GitHub OWNER/REPO for 401 probe, clone, and fetch via existing credential.helper
   E2E_PUSH_REPO     Optional writable GitHub OWNER/REPO (must differ from E2E_REPO) for ephemeral branch push/fetch/delete
   E2E_RELEASE_URL   Optional public GitHub Release asset URL (https://github.com/OWNER/REPO/releases/...) for HEAD and Range checks
+  E2E_ARCHIVE_URL   Optional public GitHub Archive URL (https://github.com/OWNER/REPO/archive/...[.tar.gz|.zip]) for HEAD and GET checks
   E2E_TIMEOUT       Per-request curl timeout in seconds (default: 15)
 EOF
 }
@@ -59,6 +60,52 @@ validate_release_url() {
       exit 1
     fi
   done
+}
+
+validate_archive_url() {
+  local var_name="$1"
+  local value="$2"
+  local LC_ALL=C
+  local seg='([^[:space:]/?#\\%]|%[0-9A-Fa-f]{2})+'
+
+  if [[ ! "$value" =~ ^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}/archive/(${seg}/)*${seg}\.(tar\.gz|zip)$ ]] \
+    || [[ "$value" == *"/.git/"* ]] \
+    || [[ "$value" == *".git/archive/"* ]] \
+    || [[ "$value" =~ %([0][0]|2[Ff5]|5[Cc]) ]]; then
+    echo "error: ${var_name} must be a public https://github.com/OWNER/REPO/archive/...(.tar.gz|.zip) URL without query" >&2
+    exit 1
+  fi
+  local path_part="${value#https://github.com}"
+  local prefix="${path_part%%/archive/*}/archive"
+  local tail="${path_part#*/archive/}"
+  local part norm stripped esc_count dec_len
+  local total_len=${#prefix}
+  local -a arc_parts=()
+  IFS='/' read -r -a arc_parts <<<"$tail"
+  if (( ${#arc_parts[@]} > 13 )); then
+    echo "error: ${var_name} has too many path segments" >&2
+    exit 1
+  fi
+  for part in "${arc_parts[@]}"; do
+    norm="${part//%2e/.}"
+    norm="${norm//%2E/.}"
+    if [[ "$norm" == "." || "$norm" == ".." ]]; then
+      echo "error: ${var_name} must not contain dot traversal segments" >&2
+      exit 1
+    fi
+    stripped="${part//%/}"
+    esc_count=$(( ${#part} - ${#stripped} ))
+    dec_len=$(( ${#part} - 2 * esc_count ))
+    if (( dec_len <= 0 || dec_len > 255 )); then
+      echo "error: ${var_name} segment exceeds 255 bytes" >&2
+      exit 1
+    fi
+    total_len=$(( total_len + 1 + dec_len ))
+  done
+  if (( total_len > 512 )); then
+    echo "error: ${var_name} path exceeds 512 bytes" >&2
+    exit 1
+  fi
 }
 
 lower_ascii() {
@@ -156,6 +203,7 @@ large_repo="${E2E_LARGE_REPO:-golang/example}"
 private_repo="${E2E_PRIVATE_REPO:-}"
 push_repo="${E2E_PUSH_REPO:-}"
 release_url="${E2E_RELEASE_URL:-}"
+archive_url="${E2E_ARCHIVE_URL:-}"
 
 validate_repo "E2E_REPO" "$repo"
 validate_repo "E2E_LARGE_REPO" "$large_repo"
@@ -171,6 +219,9 @@ if [[ -n "$push_repo" ]]; then
 fi
 if [[ -n "$release_url" ]]; then
   validate_release_url "E2E_RELEASE_URL" "$release_url"
+fi
+if [[ -n "$archive_url" ]]; then
+  validate_archive_url "E2E_ARCHIVE_URL" "$archive_url"
 fi
 
 export GIT_TERMINAL_PROMPT=0
@@ -350,12 +401,14 @@ else
   fail "HTTP CONNECT unexpected result: code=${connect_code} rc=${connect_rc} err=$(read_err "$connect_out")"
 fi
 
-# 6. Reject non-Git archive download path (and default-disabled release path when E2E_RELEASE_URL is unset)
-archive_code="$(http_status "${relay_url}/https://github.com/${repo}/archive/refs/heads/main.tar.gz")"
-if [[ "$archive_code" == "400" ]]; then
-  pass "non-Git archive path rejected (HTTP 400)"
-else
-  fail "expected HTTP 400 for archive path, got ${archive_code}"
+# 6. Reject default-disabled archive and release paths when corresponding E2E_*_URL is unset
+if [[ -z "$archive_url" ]]; then
+  archive_code="$(http_status "${relay_url}/https://github.com/${repo}/archive/refs/heads/main.tar.gz")"
+  if [[ "$archive_code" == "400" ]]; then
+    pass "archive download disabled by default (HTTP 400)"
+  else
+    fail "expected HTTP 400 for archive path when E2E_ARCHIVE_URL is unset, got ${archive_code}"
+  fi
 fi
 if [[ -z "$release_url" ]]; then
   release_def_code="$(http_status "${relay_url}/https://github.com/${repo}/releases/latest/download/SHA256SUMS")"
@@ -521,6 +574,52 @@ if [[ -n "$release_url" ]]; then
     pass "release query parameter rejected (HTTP 400)"
   else
     fail "expected HTTP 400 for release URL with query, got ${rel_query_code}"
+  fi
+fi
+
+# 11. Optional public archive download check (server-side redirect, HEAD, streamed GET, query rejection)
+if [[ -n "$archive_url" ]]; then
+  arc_target="${relay_url}/${archive_url}"
+  arc_head_hdr="${tmp_dir}/archive-head.hdr"
+  arc_head_err="${tmp_dir}/archive-head.err"
+  t0="$(now_ms)"
+  set +e
+  arc_head_code="$(curl -q -sS --max-time "$curl_timeout" -I -D "$arc_head_hdr" -o /dev/null -w '%{http_code}' "$arc_target" 2>"$arc_head_err")"
+  arc_head_rc=$?
+  set -e
+  if [[ -z "$arc_head_code" ]]; then
+    arc_head_code="000"
+  fi
+  if [[ "$arc_head_code" == "200" ]] && (( arc_head_rc == 0 )) && tr -d '\r' <"$arc_head_hdr" | grep -qiE '^content-disposition:[[:space:]]*attachment'; then
+    dt=$(( $(now_ms) - t0 ))
+    pass "archive HEAD (server-side redirect): HTTP 200 (${dt}ms)"
+  else
+    fail "archive HEAD failed: expected HTTP 200 with Content-Disposition, got HTTP ${arc_head_code} (rc=${arc_head_rc}) $(read_err "$arc_head_err")"
+  fi
+
+  arc_body="${tmp_dir}/archive.bin"
+  arc_get_err="${tmp_dir}/archive-get.err"
+  t0="$(now_ms)"
+  set +e
+  arc_get_code="$(curl -q -sS --max-time "$curl_timeout" -o "$arc_body" -w '%{http_code}' "$arc_target" 2>"$arc_get_err")"
+  arc_get_rc=$?
+  set -e
+  if [[ -z "$arc_get_code" ]]; then
+    arc_get_code="000"
+  fi
+  arc_bytes="$(wc -c <"$arc_body" 2>/dev/null | tr -d ' ' || echo 0)"
+  if [[ "$arc_get_code" == "200" ]] && (( arc_get_rc == 0 )) && (( arc_bytes > 0 )); then
+    dt=$(( $(now_ms) - t0 ))
+    pass "archive GET (server-side redirect): HTTP 200, ${arc_bytes} bytes (${dt}ms)"
+  else
+    fail "archive GET failed: expected HTTP 200 with non-empty body, got HTTP ${arc_get_code} (rc=${arc_get_rc}, bytes=${arc_bytes}) $(read_err "$arc_get_err")"
+  fi
+
+  arc_query_code="$(http_status "${arc_target}?extra=1")"
+  if [[ "$arc_query_code" == "400" ]]; then
+    pass "archive query parameter rejected (HTTP 400)"
+  else
+    fail "expected HTTP 400 for archive URL with query, got ${arc_query_code}"
   fi
 fi
 

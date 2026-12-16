@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -162,7 +163,7 @@ func TestParseTargetBoundaries(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush, tt.allowRelease)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush, tt.allowRelease, false)
 			if (err == nil) != tt.ok {
 				t.Fatalf("push=%v release=%v target=%+v err=%v", tt.allowPush, tt.allowRelease, got, err)
 			}
@@ -175,19 +176,64 @@ func TestParseTargetBoundaries(t *testing.T) {
 			}
 		})
 	}
-	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false)
+	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false, false)
 	if err == nil || err.Error() != "invalid upstream URL" {
 		t.Fatalf("newline path err=%v", err)
 	}
-	if _, ok := decodeReleaseSegment("%zz"); ok {
+	if _, ok := decodePathSegment("%zz"); ok {
 		t.Fatal("invalid percent escape accepted")
+	}
+}
+
+func TestParseArchiveTargetBoundaries(t *testing.T) {
+	tooManySegs := "/https://github.com/o/r/archive" + strings.Repeat("/a", maxArchivePathSegments) + ".tar.gz"
+	tooLongPath := "/https://github.com/o/r/archive/" + strings.Repeat("a", 200) + "/" + strings.Repeat("b", 200) + "/" + strings.Repeat("c", 150) + ".tar.gz"
+	tests := []struct {
+		method, path string
+		ok           bool
+		wantURL      string
+		allowArchive bool
+	}{
+		{"GET", "/https://github.com/o/r/archive/refs/heads/main.tar.gz", false, "", false},
+		{"GET", "/https://github.com/o/r/archive/refs/heads/main.tar.gz", true, "https://github.com/o/r/archive/refs/heads/main.tar.gz", true},
+		{"HEAD", "/https:/github.com/o/r/archive/refs/tags/v1.0.0.zip", true, "https://github.com/o/r/archive/refs/tags/v1.0.0.zip", true},
+		{"GET", "/https://github.com/o/r/archive/refs/heads/feat/sub-branch.tar.gz", true, "https://github.com/o/r/archive/refs/heads/feat/sub-branch.tar.gz", true},
+		{"GET", "/https://github.com/o/r/archive/a52073a.tar.gz", true, "https://github.com/o/r/archive/a52073a.tar.gz", true},
+		{"GET", "/https://github.com/o/r/archive/a52073a.zip", true, "https://github.com/o/r/archive/a52073a.zip", true},
+		{"GET", "/https://github.com/o/r/archive/refs/tags/v1%2Bbuild.tar.gz", true, "https://github.com/o/r/archive/refs/tags/v1+build.tar.gz", true},
+		{"POST", "/https://github.com/o/r/archive/refs/heads/main.tar.gz", false, "", true},
+		{"GET", "/https://github.com/o/r/archive/refs/heads/main.tar.gz?token=1", false, "", true},
+		{"GET", "/https://github.com/o/r.git/archive/refs/heads/main.tar.gz", false, "", true},
+		{"GET", "/https://github.com/o/r/archive/refs/heads/main.tgz", false, "", true},
+		{"GET", "/https://github.com/o/r/archive/.tar.gz", false, "", true},
+		{"GET", "/https://github.com/o/r/archive/..tar.gz", false, "", true},
+		{"GET", "/https://github.com/o/r/archive/...zip", false, "", true},
+		{"GET", "/https://github.com/o/r/archive/refs/../main.tar.gz", false, "", true},
+		{"GET", "/https://github.com/o/r/archive/refs/%2e%2e/main.tar.gz", false, "", true},
+		{"GET", "/https://github.com/o/r/archive/refs/v1%2f../main.tar.gz", false, "", true},
+		{"GET", "/https://github.com/o/r/archive/%252e%252e/main.tar.gz", false, "", true},
+		{"GET", tooManySegs, false, "", true},
+		{"GET", tooLongPath, false, "", true},
+		{"GET", "/https://codeload.github.com/o/r/tar.gz/refs/heads/main", false, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.path, nil)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, tt.allowArchive)
+			if (err == nil) != tt.ok {
+				t.Fatalf("allowArchive=%v got=%+v err=%v", tt.allowArchive, got, err)
+			}
+			if tt.ok && (got.Action != actionArchiveDownload || got.UpstreamURL.String() != tt.wantURL) {
+				t.Fatalf("got=%+v url=%q want=%q", got, got.UpstreamURL.String(), tt.wantURL)
+			}
+		})
 	}
 }
 
 func mustTarget(t *testing.T, allowPush bool, method, path string) target {
 	t.Helper()
 	r := httptest.NewRequest(method, path, nil)
-	got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, allowPush, false)
+	got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, allowPush, false, false)
 	if err != nil {
 		t.Fatalf("parse %s %s: %v", method, path, err)
 	}
@@ -304,7 +350,7 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		{"308_release_assets", 308, assetURL, assetURL},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseReleaseRedirectTarget(current, tt.code, []string{tt.loc})
+			got, err := parseDownloadRedirectTarget(actionReleaseDownload, current, tt.code, []string{tt.loc})
 			if err != nil || got.String() != tt.want {
 				t.Fatalf("loc=%q got=%v err=%v", tt.loc, got, err)
 			}
@@ -330,6 +376,7 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		{"explicit_port", 302, []string{"https://release-assets.githubusercontent.com:443/a/b"}, false},
 		{"invalid_percent", 302, []string{"https://release-assets.githubusercontent.com/%zz"}, false},
 		{"cross_host", 302, []string{"https://evil.test/a/b"}, false},
+		{"codeload_rejected_for_release", 302, []string{"https://codeload.github.com/o/r/tar.gz/refs/heads/main"}, false},
 		{"github_non_release", 302, []string{"https://github.com/o/r/archive/refs/tags/v1.tar.gz"}, false},
 		{"github_info_refs", 302, []string{"https://github.com/o/r.git/info/refs?service=git-upload-pack"}, false},
 		{"asset_empty_path", 302, []string{"https://release-assets.githubusercontent.com"}, false},
@@ -342,7 +389,7 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		{"self_loop", 302, []string{current.String()}, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseReleaseRedirectTarget(current, tt.code, tt.locs)
+			got, err := parseDownloadRedirectTarget(actionReleaseDownload, current, tt.code, tt.locs)
 			if tt.loop {
 				if !errors.Is(err, errRedirectLoop) {
 					t.Fatalf("got=%v err=%v", got, err)
@@ -353,5 +400,34 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 				t.Fatalf("got=%v err=%v", got, err)
 			}
 		})
+	}
+
+	archiveCur, _ := url.Parse("https://github.com/o/r/archive/refs/heads/main.tar.gz")
+	codeloadURL := "https://codeload.github.com/o/r/tar.gz/refs/heads/main"
+	renamedArchiveURL := "https://github.com/new/r/archive/refs/heads/main.tar.gz"
+	for _, tt := range []struct {
+		name string
+		loc  string
+		want string
+	}{
+		{"archive_codeload", codeloadURL, codeloadURL},
+		{"archive_github_rename", renamedArchiveURL, renamedArchiveURL},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseDownloadRedirectTarget(actionArchiveDownload, archiveCur, http.StatusFound, []string{tt.loc})
+			if err != nil || got.String() != tt.want {
+				t.Fatalf("loc=%q got=%v err=%v", tt.loc, got, err)
+			}
+		})
+	}
+	for _, loc := range []string{
+		assetURL,
+		codeloadURL + "?extra=1",
+		"https://codeload.github.com/o/r/%252e%252e/main",
+		"https://github.com/o/r/releases/download/v1/a.bin",
+	} {
+		if got, err := parseDownloadRedirectTarget(actionArchiveDownload, archiveCur, http.StatusFound, []string{loc}); !errors.Is(err, errUnsupportedRedirect) {
+			t.Fatalf("archive loc=%q got=%v err=%v", loc, got, err)
+		}
 	}
 }

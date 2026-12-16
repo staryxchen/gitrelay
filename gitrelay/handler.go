@@ -34,6 +34,7 @@ type counters struct {
 	uploadPack          atomic.Int64
 	receivePack         atomic.Int64
 	releaseDownloads    atomic.Int64
+	archiveDownloads    atomic.Int64
 	reqBytes            atomic.Int64
 	respBytes           atomic.Int64
 	upstreamErrors      atomic.Int64
@@ -208,7 +209,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.metrics(w)
 		return
 	}
-	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload)
+	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload)
 	if err != nil {
 		errorKind = "invalid_target"
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -225,6 +226,8 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.stats.receivePack.Add(1)
 	case actionReleaseDownload:
 		h.stats.releaseDownloads.Add(1)
+	case actionArchiveDownload:
+		h.stats.archiveDownloads.Add(1)
 	}
 	if !target.Action.hasRequestBody() && (r.ContentLength > 0 || len(r.TransferEncoding) > 0) {
 		errorKind = "unexpected_body"
@@ -250,8 +253,8 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		body = reqCounter
 	}
 	var resp *http.Response
-	if target.Action.isRelease() {
-		resp, err = h.doReleaseRequest(r, target, &upstreamMS)
+	if target.Action.isPublicDownload() {
+		resp, err = h.doPublicDownloadRequest(r, target, &upstreamMS)
 	} else {
 		up := mustUpstreamRequest(r.Context(), r.Method, target.UpstreamURL.String(), body)
 		up.Header = forwardHeaders(r.Header, target.Action, target.UpstreamURL, h.cfg.AuthPassthrough)
@@ -360,7 +363,7 @@ func (w *flushWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func isReleaseRoute(escapedPath string) bool {
+func isPublicDownloadRoute(escapedPath, segment string) bool {
 	raw := strings.TrimPrefix(escapedPath, "/")
 	if strings.HasPrefix(raw, "https:/") && !strings.HasPrefix(raw, "https://") {
 		raw = "https://" + strings.TrimPrefix(raw, "https:/")
@@ -370,20 +373,21 @@ func isReleaseRoute(escapedPath string) bool {
 		return false
 	}
 	parts := strings.Split(rest, "/")
-	return len(parts) >= 3 && parts[2] == "releases"
+	return len(parts) >= 3 && parts[2] == segment
 }
 
 func (h *handler) checkMethod(r *http.Request) (string, bool) {
 	if r.Method == http.MethodGet || r.Method == http.MethodPost {
 		return "", false
 	}
-	if !h.cfg.EnableReleaseDownload {
+	if !h.cfg.EnableReleaseDownload && !h.cfg.EnableArchiveDownload {
 		return "GET, POST", true
 	}
 	if r.Method != http.MethodHead {
 		return "GET, HEAD, POST", true
 	}
-	if isReleaseRoute(r.URL.EscapedPath()) {
+	if (h.cfg.EnableReleaseDownload && isPublicDownloadRoute(r.URL.EscapedPath(), "releases")) ||
+		(h.cfg.EnableArchiveDownload && isPublicDownloadRoute(r.URL.EscapedPath(), "archive")) {
 		return "", false
 	}
 	if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
@@ -392,7 +396,7 @@ func (h *handler) checkMethod(r *http.Request) (string, bool) {
 	return "GET, POST", true
 }
 
-func (h *handler) doReleaseRequest(r *http.Request, t target, upstreamMS *int64) (*http.Response, error) {
+func (h *handler) doPublicDownloadRequest(r *http.Request, t target, upstreamMS *int64) (*http.Response, error) {
 	current := t.UpstreamURL
 	for hops := 0; ; hops++ {
 		up := mustUpstreamRequest(r.Context(), r.Method, current.String(), nil)
@@ -407,10 +411,10 @@ func (h *handler) doReleaseRequest(r *http.Request, t target, upstreamMS *int64)
 			return resp, nil
 		}
 		_ = resp.Body.Close()
-		if hops >= maxReleaseRedirects {
+		if hops >= maxDownloadRedirects {
 			return nil, errRedirectLimit
 		}
-		next, redirErr := parseReleaseRedirectTarget(current, resp.StatusCode, resp.Header.Values("Location"))
+		next, redirErr := parseDownloadRedirectTarget(t.Action, current, resp.StatusCode, resp.Header.Values("Location"))
 		if redirErr != nil {
 			return nil, redirErr
 		}
@@ -425,7 +429,7 @@ func forwardHeaders(src http.Header, action gitAction, upstream *url.URL, allowA
 			h.Add(name, v)
 		}
 	}
-	if action.isRelease() {
+	if action.isPublicDownload() {
 		for _, name := range [...]string{"Accept", "Accept-Encoding", "Cache-Control", "Pragma", "Range", "If-Range"} {
 			copyHeader(name)
 		}
@@ -455,7 +459,7 @@ func copyResponseHeaders(dst, src http.Header, statusCode int, action gitAction,
 	for _, name := range [...]string{"Content-Type", "Content-Length", "Content-Encoding"} {
 		copyHeader(name)
 	}
-	if action.isRelease() {
+	if action.isPublicDownload() {
 		for _, name := range [...]string{"Accept-Ranges", "Content-Range", "Content-Disposition", "ETag", "Last-Modified"} {
 			copyHeader(name)
 		}
@@ -492,6 +496,7 @@ func (h *handler) metrics(w http.ResponseWriter) {
 		{"upload_pack_total", "counter", h.stats.uploadPack.Load()},
 		{"receive_pack_total", "counter", h.stats.receivePack.Load()},
 		{"release_downloads_total", "counter", h.stats.releaseDownloads.Load()},
+		{"archive_downloads_total", "counter", h.stats.archiveDownloads.Load()},
 		{"active_requests", "gauge", int64(len(h.slots))},
 		{"request_bytes_total", "counter", h.stats.reqBytes.Load()},
 		{"response_bytes_total", "counter", h.stats.respBytes.Load()},

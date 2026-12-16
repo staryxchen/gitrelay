@@ -1238,3 +1238,86 @@ func TestReleaseDownloadRedirectErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestArchiveDownloadStreamingAndGuardrails(t *testing.T) {
+	const (
+		archivePath = "/https://github.com/o/r/archive/refs/heads/feat/sub.tar.gz"
+		archiveBody = "fake-tar-gz-stream-data"
+		secretPAT   = "ghp_ARCHIVE_SECRET_TOKEN"
+	)
+	upstream := http2Upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Errorf("leaked credentials to %s", r.Host)
+		}
+		switch {
+		case r.Host == "github.com" && r.URL.Path == "/o/r/archive/refs/heads/feat/sub.tar.gz":
+			w.Header().Set("Location", "https://codeload.github.com/o/r/tar.gz/refs/heads/feat/sub")
+			w.WriteHeader(http.StatusFound)
+		case r.Host == "codeload.github.com" && r.URL.Path == "/o/r/tar.gz/refs/heads/feat/sub":
+			w.Header().Set("Content-Type", "application/x-gzip")
+			w.Header().Set("Content-Disposition", "attachment; filename=r-feat-sub.tar.gz")
+			w.Header().Set("ETag", `"archive-etag"`)
+			w.Header().Set("Set-Cookie", "sess=strip")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, archiveBody)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// Disabled by default.
+	disabled := newHandler(testConfig(), handlerOptions{Client: upstream})
+	if r := proxyRequest(t, disabled, http.MethodGet, archivePath, nil, ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("disabled archive GET status=%d, want 400", r.Code)
+	}
+
+	cfg := testConfig()
+	cfg.AuthPassthrough = true
+	cfg.EnableArchiveDownload = true
+	var logs bytes.Buffer
+	h := newHandler(cfg, handlerOptions{
+		Client: upstream,
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+
+	// Streamed GET without Content-Length and with credentials stripped.
+	rec := proxyRequest(t, h, http.MethodGet, archivePath, http.Header{
+		"Authorization": {"Bearer " + secretPAT},
+		"Cookie":        {"gh_sess=secret"},
+	}, "")
+	if rec.Code != http.StatusOK || rec.Body.String() != archiveBody {
+		t.Fatalf("archive GET status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Content-Disposition") != "attachment; filename=r-feat-sub.tar.gz" ||
+		rec.Header().Get("ETag") != `"archive-etag"` ||
+		rec.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("unexpected headers: %+v", rec.Header())
+	}
+
+	// HEAD on archive succeeds; malformed archive HEAD returns 400; release HEAD returns 405 when release is disabled.
+	if head := proxyRequest(t, h, http.MethodHead, archivePath, nil, ""); head.Code != http.StatusOK || head.Body.Len() != 0 {
+		t.Fatalf("archive HEAD status=%d len=%d", head.Code, head.Body.Len())
+	}
+	if bad := proxyRequest(t, h, http.MethodHead, archivePath+"?extra=1", nil, ""); bad.Code != http.StatusBadRequest {
+		t.Fatalf("malformed archive HEAD status=%d, want 400", bad.Code)
+	}
+	if rel := proxyRequest(t, h, http.MethodHead, "/https://github.com/o/r/releases/download/v1/a.bin", nil, ""); rel.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("release HEAD when only archive enabled: status=%d, want 405", rel.Code)
+	}
+
+	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+	if !strings.Contains(metrics.Body.String(), "gitrelay_archive_downloads_total 2\n") {
+		t.Fatalf("metrics missing archive_downloads_total 2:\n%s", metrics.Body.String())
+	}
+	logText := logs.String()
+	for _, secret := range []string{secretPAT, "gh_sess", "codeload.github.com", "sub.tar.gz"} {
+		if strings.Contains(logText, secret) {
+			t.Fatalf("log leaked %q:\n%s", secret, logText)
+		}
+	}
+	if !strings.Contains(logText, `"action":"archive_download"`) || !strings.Contains(logText, `"repo":"o/r"`) {
+		t.Fatalf("missing archive log fields:\n%s", logText)
+	}
+}

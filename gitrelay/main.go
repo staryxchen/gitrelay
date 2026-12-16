@@ -194,7 +194,7 @@ func run(log *slog.Logger, info buildInfo) error {
 	if err != nil {
 		return err
 	}
-	client := newUpstreamClient(c.Concurrency, c.EnableReleaseDownload)
+	client := newUpstreamClient(c.Concurrency, c.EnableReleaseDownload, c.EnableArchiveDownload)
 	defer client.CloseIdleConnections()
 	server := &http.Server{
 		Addr:              c.Listen,
@@ -211,7 +211,7 @@ func run(log *slog.Logger, info buildInfo) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	log.Info("service started", "listen", c.Listen, "version", info.Version, "commit", info.Commit, "built", info.BuildTime, "auth_passthrough", c.AuthPassthrough, "push_enabled", c.EnablePush, "release_download_enabled", c.EnableReleaseDownload)
+	log.Info("service started", "listen", c.Listen, "version", info.Version, "commit", info.Commit, "built", info.BuildTime, "auth_passthrough", c.AuthPassthrough, "push_enabled", c.EnablePush, "release_download_enabled", c.EnableReleaseDownload, "archive_download_enabled", c.EnableArchiveDownload)
 	select {
 	case err := <-done:
 		return err

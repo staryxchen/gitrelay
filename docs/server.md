@@ -194,9 +194,9 @@ systemctl restart gitrelay
 systemctl is-active --quiet gitrelay
 ```
 
-## 5. 开启可选能力（私密仓库、git push 与 Release 下载）
+## 5. 开启可选能力（私密仓库、git push、Release 与 Archive 下载）
 
-`gitrelay` 默认剥离所有认证头、拒绝 `git-receive-pack` 且拒绝 Release 路径，也不在服务端保存任何 GitHub PAT（决策取舍见 [ADR-5](design.md#adr-5-零服务端凭据原则与标准-http-认证透传)、[ADR-9](design.md#adr-9-可选打开-git-push-且重定向保持只读) 与 [ADR-10](design.md#adr-10-可选开启公开-github-release-资产流式下载加速)）。客户端配置见 [客户端使用指南](client.md)。
+`gitrelay` 默认剥离所有认证头、拒绝 `git-receive-pack` 且拒绝 Release 与 Archive 路径，也不在服务端保存任何 GitHub PAT（决策取舍见 [ADR-5](design.md#adr-5-零服务端凭据原则与标准-http-认证透传)、[ADR-9](design.md#adr-9-可选打开-git-push-且重定向保持只读)、[ADR-10](design.md#adr-10-可选开启公开-github-release-资产流式下载加速) 与 [ADR-11](design.md#adr-11-可选开启公开-github-archive-源码包流式下载加速)）。客户端配置见 [客户端使用指南](client.md)。
 
 ### 5.1 核查宿主机 Caddy 日志脱敏
 
@@ -268,6 +268,24 @@ journalctl -u gitrelay -n 20 --no-pager | grep '"release_download_enabled":true'
 
 开启后仅放行 `GET` 与 `HEAD` 的公开 Release 下载路径，服务端最多跟随 2 跳并仅允许拨号 `github.com:443`、`release-assets.githubusercontent.com:443` 与 `objects.githubusercontent.com:443`。
 
+### 5.5 开启公开 Archive 源码包流式下载
+
+公开 Archive 下载同样独立于凭据透传（不会向任何上游转发 `Authorization` 或 `Cookie`）。在 `/etc/gitrelay/gitrelay.env` 中启用 `ENABLE_ARCHIVE_DOWNLOAD=true` 并重启服务：
+
+```sh
+mkdir -p /etc/gitrelay
+touch /etc/gitrelay/gitrelay.env
+if grep -q '^ENABLE_ARCHIVE_DOWNLOAD=' /etc/gitrelay/gitrelay.env; then
+  sed -i 's/^ENABLE_ARCHIVE_DOWNLOAD=.*/ENABLE_ARCHIVE_DOWNLOAD=true/' /etc/gitrelay/gitrelay.env
+else
+  echo 'ENABLE_ARCHIVE_DOWNLOAD=true' >> /etc/gitrelay/gitrelay.env
+fi
+systemctl restart gitrelay
+journalctl -u gitrelay -n 20 --no-pager | grep '"archive_download_enabled":true'
+```
+
+开启后仅放行 `GET` 与 `HEAD` 的公开 Archive 路径（`.tar.gz` / `.zip`），服务端最多跟随 2 跳并仅允许拨号 `github.com:443` 与 `codeload.github.com:443`。
+
 ## 6. 配置、日志与 `/metrics` 参考
 
 ### 6.1 环境变量
@@ -285,6 +303,7 @@ journalctl -u gitrelay -n 20 --no-pager | grep '"release_download_enabled":true'
 | `ENABLE_AUTH_PASSTHROUGH` | `false` | 布尔值（Go `strconv.ParseBool`），空值或非法值拒绝启动。开启后仅向 `https://github.com` 透传 `Authorization` 并在 `401` 时返回 `WWW-Authenticate` |
 | `ENABLE_PUSH` | `false` | 布尔值，规则同上。为 `true` 时要求同时 `ENABLE_AUTH_PASSTHROUGH=true` 否则拒绝启动，打开后放行 `git-receive-pack` |
 | `ENABLE_RELEASE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Release 资产流式下载（`GET`/`HEAD`，最多 2 跳白名单域名重定向，零凭据透传） |
+| `ENABLE_ARCHIVE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Archive 源码包流式下载（`GET`/`HEAD`，`.tar.gz`/`.zip`，最多 2 跳至 `codeload.github.com`，零凭据透传） |
 
 ### 6.2 常用排查命令
 
@@ -305,11 +324,11 @@ curl -s http://127.0.0.1:8080/metrics
 
 ### 6.3 日志字段
 
-服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough`、`push_enabled` 和 `release_download_enabled`。
+服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled` 和 `archive_download_enabled`。
 
-每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack` 或 `release_download`）、`repo`（校验后的 `owner/repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
+每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download` 或 `archive_download`）、`repo`（校验后的 `owner/repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
 
-发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release 文件名或重定向 `Location`。其中 `upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 上的 `3xx` 或 Release 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release 2 跳内跟随不设置 `error_kind`。
+发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release/Archive 文件名或重定向 `Location`。其中 `upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 上的 `3xx` 或 Release/Archive 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release/Archive 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release/Archive 2 跳内跟随不设置 `error_kind`。
 
 ### 6.4 `/metrics` 指标
 
@@ -322,6 +341,7 @@ curl -s http://127.0.0.1:8080/metrics
 | `gitrelay_upload_pack_total` | counter | `POST /git-upload-pack` 请求数 |
 | `gitrelay_receive_pack_total` | counter | `POST /git-receive-pack` 请求数。未开启推送时保持 `0` |
 | `gitrelay_release_downloads_total` | counter | 公开 Release 资产流式下载（`GET`/`HEAD`）请求数。未开启 `ENABLE_RELEASE_DOWNLOAD` 时保持 `0` |
+| `gitrelay_archive_downloads_total` | counter | 公开 Archive 源码包流式下载（`GET`/`HEAD`）请求数。未开启 `ENABLE_ARCHIVE_DOWNLOAD` 时保持 `0` |
 | `gitrelay_active_requests` | gauge | 当前正在处理的请求数 |
 | `gitrelay_request_bytes_total` | counter | 上行 `git-upload-pack` 与 `git-receive-pack` 请求体累计字节数 |
 | `gitrelay_response_bytes_total` | counter | 下行响应累计字节数 |
@@ -334,4 +354,4 @@ curl -s http://127.0.0.1:8080/metrics
 
 ## 7. 上线验收
 
-在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若开启可选能力，可附带 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO` 与 `E2E_RELEASE_URL`），确认全部用例通过。同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
+在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若开启可选能力，可附带 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL` 与 `E2E_ARCHIVE_URL`），确认全部用例通过。同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
