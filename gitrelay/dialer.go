@@ -46,19 +46,22 @@ func publicIP(ip netip.Addr) bool {
 type lookupFunc func(context.Context, string, string) ([]netip.Addr, error)
 type dialFunc func(context.Context, string, string) (net.Conn, error)
 
-func isAllowedDialHost(host string, allowRelease bool) bool {
+func isAllowedDialHost(host string, allowRelease, allowArchive bool) bool {
 	if host == allowedUpstreamHost {
 		return true
 	}
-	return allowRelease && isReleaseAssetHost(host)
+	if allowRelease && isReleaseAssetHost(host) {
+		return true
+	}
+	return allowArchive && host == codeloadUpstreamHost
 }
 
-func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease bool) dialFunc {
+func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease, allowArchive bool) dialFunc {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		host, port, err := net.SplitHostPort(address)
-		if err != nil || port != "443" || !isAllowedDialHost(host, allowRelease) {
+		if err != nil || port != "443" || !isAllowedDialHost(host, allowRelease, allowArchive) {
 			return nil, errors.New("invalid upstream dial address")
 		}
 		ips, err := lookup(ctx, "ip", host)
@@ -86,11 +89,11 @@ func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease bool) dialFunc {
 	}
 }
 
-func newUpstreamClient(concurrency int, allowRelease bool) *http.Client {
+func newUpstreamClient(concurrency int, allowRelease, allowArchive bool) *http.Client {
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		Proxy:             nil,
-		DialContext:       guardedDial(net.DefaultResolver.LookupNetIP, dialer.DialContext, allowRelease),
+		DialContext:       guardedDial(net.DefaultResolver.LookupNetIP, dialer.DialContext, allowRelease, allowArchive),
 		ForceAttemptHTTP2: true, DisableCompression: true,
 		TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 60 * time.Second,
 		ExpectContinueTimeout: time.Second, IdleConnTimeout: 90 * time.Second,

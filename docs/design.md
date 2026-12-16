@@ -6,7 +6,7 @@
 
 ## ADR-1 仅做 Git Smart HTTP 中继，不做通用代理与文件镜像
 
-- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开。
+- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开；公开 GitHub Archive 源码包流式下载由 ADR-11 单独打开。
 - **原因与取舍**：支持任意下载或 `CONNECT` 会立刻把个人小服务变成开放代理或高带宽大文件镜像，既放大 SSRF、滥用和滥发流量风险，也容易把低配 VPS 带宽和内存打满。把协议面收窄到 Git Smart HTTP，使目标解析、请求体校验和内容类型约束都可以精确白名单化。
 - **接受的代价**：无法直接用同一服务加速 `curl` 下载 GitHub Release 二进制或 Raw 脚本。
 - **重估条件**：如果未来确实需要代理 Git LFS 等大文件对象存储（见路线图远期调研项），需先单独完成域名白名单、流控和单文件上限的安全边界设计。
@@ -80,3 +80,10 @@
 - **原因与取舍**：在无本地代理客户端、仅靠白名单使用 `gitrelay` 的服务器与容器环境中，`curl` 下载公开 Release 二进制资产是仅次于 `git clone/fetch` 的高频需求。由于 `github.com` 会 `302` 跳转到 `release-assets.githubusercontent.com` 或 `objects.githubusercontent.com`，透传 `302` 无法加速受限网络客户端，因此需要有界（最多 2 跳，覆盖 `latest -> tag -> 对象存储`）且主机白名单锁定的服务端流式跟随。保持单个 `ENABLE_RELEASE_DOWNLOAD` 开关、默认关闭与拨号白名单按开关收敛，使默认部署的攻击面零变化；限制仅公开资产并彻底剥离凭据，避免了跨主机凭据泄漏与 `api.github.com` 复杂度。
 - **接受的代价**：不支持私有仓库 Release 资产下载（不接入 `api.github.com`）；超过 2 跳的重定向（如改名仓库叠加 `latest`）直接返回 `502`；下载流量与 Git Smart HTTP 共享全局 `MAX_CONCURRENT` 槽位。
 - **重估条件**：若多人共用场景下大文件下载持续挤占 Git 并发槽，再评估独立并发子配额；若确需私有 Release 下载，需单独设计 `api.github.com` 凭据隔离边界。
+
+## ADR-11 可选开启公开 GitHub Archive 源码包流式下载加速
+
+- **决策**：默认拒绝所有 GitHub Archive 路径。仅当显式开启 `ENABLE_ARCHIVE_DOWNLOAD=true`（默认 `false`，独立于 `ENABLE_RELEASE_DOWNLOAD` 与 `ENABLE_AUTH_PASSTHROUGH`）时，放行 `GET` 与 `HEAD` 的 `/https://github.com/<owner>/<repo>/archive/...`（后缀仅限 `.tar.gz` 与 `.zip`，拒绝查询参数、`.git` 仓库后缀、空段、`.`、`..`、控制字符、编码分隔符与多重编码穿越，并限制最多 16 段且路径总长不超过 512 字节）；不直接向客户端开放裸 `codeload.github.com` 入口。开启 `ENABLE_RELEASE_DOWNLOAD` 或 `ENABLE_ARCHIVE_DOWNLOAD` 任一开关时，顶层方法白名单扩展为 `GET, HEAD, POST`，但仅对应已开启的公开下载路由放行 `HEAD` 进入路径校验，其余所有路径的 `HEAD` 均在限流和并发槽之前直接返回 `405`。Archive 路径复用服务端最多 2 跳 `301`/`302`/`307`/`308` 循环跟随，但重定向主机白名单与 Release 严格隔离，仅允许 `{github.com, codeload.github.com}`（跳向 `github.com` 时必须仍满足 Archive 路径白名单且无查询参数，跳向 `codeload.github.com` 时要求无查询参数且经反复解码无路径穿越）；拨号器仅在 `ENABLE_ARCHIVE_DOWNLOAD=true` 时额外允许 `codeload.github.com:443`，每跳均走 `guardedDial` 公网 IP 固定拨号。严格零凭据透传（绝不发送 `Authorization` 或 `Cookie`，不转发 `WWW-Authenticate` 或 `Set-Cookie`），复用 32 KiB `sync.Pool` 零落盘流式转发（兼容 `codeload.github.com` 无 `Content-Length` 动态打包流）。日志仅记录 `action="archive_download"` 与 `repo`；`/metrics` 新增固定标量 `gitrelay_archive_downloads_total`。
+- **原因与取舍**：CMake FetchContent、Bazel、Homebrew 与容器构建脚本高频拉取 `/archive/refs/tags/<tag>.tar.gz`、`/archive/refs/heads/<branch>.tar.gz` 与 `/archive/<sha>.tar.gz`，其 1 跳 `302` 指向 `codeload.github.com`。与 `ENABLE_RELEASE_DOWNLOAD` 拆分为独立开关并隔离各自重定向/拨号白名单，确保最小权限与默认零攻击面变化。
+- **接受的代价**：不支持私有仓库 Archive 下载；`codeload.github.com` 实时打包无 `Content-Length` 且不支持 `Range` 断点续传；超大仓库实时打包首包耗时受现有 `ResponseHeaderTimeout`（60s）约束，下载期间共享全局 `MAX_CONCURRENT` 槽位。
+- **重估条件**：若高频拉取超大仓库 Archive 导致 `codeload` 首包超时或挤占 Git 槽位，再评估独立并发子槽或超时配置。
