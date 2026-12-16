@@ -992,3 +992,249 @@ func TestFlushErrorAbortsStream(t *testing.T) {
 		t.Fatal(metrics.Body.String())
 	}
 }
+
+func TestReleaseDownloadDisabledByDefault(t *testing.T) {
+	h := newHandler(testConfig(), handlerOptions{
+		Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			t.Fatal("upstream called when release download disabled")
+		}),
+	})
+	rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz", nil, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET status=%d, want 400", rec.Code)
+	}
+	head := proxyRequest(t, h, http.MethodHead, "/https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz", nil, "")
+	if head.Code != http.StatusMethodNotAllowed || head.Header().Get("Allow") != "GET, POST" {
+		t.Fatalf("HEAD status=%d allow=%q", head.Code, head.Header().Get("Allow"))
+	}
+}
+
+func TestReleaseDownloadStreamingAndGuardrails(t *testing.T) {
+	const (
+		tagPath    = "/https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz"
+		latestPath = "/https://github.com/boostorg/boost/releases/latest/download/boost-1.92.0-b2-nodocs.tar.xz"
+		assetBody  = "0123456789abcdef"
+		secretPAT  = "ghp_SUPER_SECRET_RELEASE_TOKEN"
+		secretSig  = "SECRET_SAS_SIGNATURE_123"
+	)
+	var (
+		mu   sync.Mutex
+		hops []string
+	)
+	upstream := http2Upstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+			t.Errorf("leaked credentials to %s: auth=%q cookie=%q", r.Host, r.Header.Get("Authorization"), r.Header.Get("Cookie"))
+		}
+		mu.Lock()
+		hops = append(hops, r.Method+" "+r.Host+r.URL.RequestURI())
+		mu.Unlock()
+		switch {
+		case r.Host == "github.com" && r.URL.Path == "/boostorg/boost/releases/latest/download/boost-1.92.0-b2-nodocs.tar.xz":
+			w.Header().Set("Location", "/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz")
+			w.WriteHeader(http.StatusFound)
+		case r.Host == "github.com" && r.URL.Path == "/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz":
+			w.Header().Set("Location", "https://release-assets.githubusercontent.com/github-production-release-asset/7590028/uuid?sig="+secretSig)
+			w.WriteHeader(http.StatusFound)
+		case r.Host == "release-assets.githubusercontent.com":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Disposition", "attachment; filename=boost-1.92.0-b2-nodocs.tar.xz")
+			w.Header().Set("ETag", `"etag-1"`)
+			w.Header().Set("Last-Modified", "Wed, 12 Aug 2026 12:43:06 GMT")
+			w.Header().Set("Set-Cookie", "session=should-strip")
+			if r.Header.Get("Range") == "bytes=4-7" && r.Header.Get("If-Range") == `"etag-1"` {
+				w.Header().Set("Content-Range", "bytes 4-7/16")
+				w.Header().Set("Content-Length", "4")
+				w.WriteHeader(http.StatusPartialContent)
+				if r.Method != http.MethodHead {
+					_, _ = io.WriteString(w, assetBody[4:8])
+				}
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(assetBody)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, assetBody)
+			}
+		case r.Host == "github.com" && r.URL.Path == "/o/private/releases/download/v1/priv.bin":
+			w.Header().Set("WWW-Authenticate", `Basic realm="github"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	cfg := testConfig()
+	cfg.AuthPassthrough = true
+	cfg.EnableReleaseDownload = true
+	var logs bytes.Buffer
+	h := newHandler(cfg, handlerOptions{
+		Client: upstream,
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+
+	// 1-hop GET with Range/If-Range and credentials that must be stripped.
+	reqHeaders := http.Header{
+		"Authorization": {"Bearer " + secretPAT},
+		"Cookie":        {"gh_sess=secret"},
+		"Range":         {"bytes=4-7"},
+		"If-Range":      {`"etag-1"`},
+	}
+	rec := proxyRequest(t, h, http.MethodGet, tagPath, reqHeaders, "")
+	if rec.Code != http.StatusPartialContent || rec.Body.String() != "4567" {
+		t.Fatalf("range GET status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Accept-Ranges") != "bytes" ||
+		rec.Header().Get("Content-Range") != "bytes 4-7/16" ||
+		rec.Header().Get("Content-Disposition") != "attachment; filename=boost-1.92.0-b2-nodocs.tar.xz" ||
+		rec.Header().Get("ETag") != `"etag-1"` ||
+		rec.Header().Get("Last-Modified") != "Wed, 12 Aug 2026 12:43:06 GMT" ||
+		rec.Header().Get("Set-Cookie") != "" ||
+		rec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("unexpected headers: %+v", rec.Header())
+	}
+
+	// 2-hop latest GET.
+	rec2 := proxyRequest(t, h, http.MethodGet, latestPath, http.Header{"Authorization": {"Bearer " + secretPAT}}, "")
+	if rec2.Code != http.StatusOK || rec2.Body.String() != assetBody {
+		t.Fatalf("2-hop GET status=%d body=%q", rec2.Code, rec2.Body.String())
+	}
+
+	// HEAD request must return Content-Length without triggering stream_interrupted.
+	head := proxyRequest(t, h, http.MethodHead, tagPath, nil, "")
+	if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("Content-Length") != "16" {
+		t.Fatalf("HEAD status=%d len=%d cl=%q", head.Code, head.Body.Len(), head.Header().Get("Content-Length"))
+	}
+
+	// 401 on release must NOT forward WWW-Authenticate even when AuthPassthrough is true.
+	unauth := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/private/releases/download/v1/priv.bin", nil, "")
+	if unauth.Code != http.StatusUnauthorized || unauth.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("401 status=%d www-auth=%q", unauth.Code, unauth.Header().Get("WWW-Authenticate"))
+	}
+
+	// Disallowed method returns 405 with GET, HEAD, POST.
+	badMethod := proxyRequest(t, h, http.MethodPut, tagPath, nil, "")
+	if badMethod.Code != http.StatusMethodNotAllowed || badMethod.Header().Get("Allow") != "GET, HEAD, POST" {
+		t.Fatalf("PUT status=%d allow=%q", badMethod.Code, badMethod.Header().Get("Allow"))
+	}
+
+	// HEAD on non-release paths returns 405 before rate-limit/concurrency accounting.
+	for _, tc := range []struct {
+		path  string
+		allow string
+	}{
+		{"/healthz", "GET"},
+		{"/metrics", "GET"},
+		{infoRefsPath, "GET, POST"},
+		{uploadPackPath, "GET, POST"},
+		{"/https://github.com/o/r/archive/refs/heads/main.tar.gz", "GET, POST"},
+		{"/https://github.com/o/r.git/info/refs", "GET, POST"},
+	} {
+		if r := proxyRequest(t, h, http.MethodHead, tc.path, nil, ""); r.Code != http.StatusMethodNotAllowed || r.Header().Get("Allow") != tc.allow {
+			t.Fatalf("HEAD %s status=%d allow=%q, want 405 %q", tc.path, r.Code, r.Header().Get("Allow"), tc.allow)
+		}
+	}
+	// Malformed release HEAD still returns 400 (also exercises collapsed https:/ prefix).
+	if r := proxyRequest(t, h, http.MethodHead, "/https:/github.com/boostorg/boost/releases/download/v1/a.bin?extra=1", nil, ""); r.Code != http.StatusBadRequest {
+		t.Fatalf("malformed release HEAD status=%d, want 400", r.Code)
+	}
+	// Verify unrecognized HEAD bypasses rate limiting (returns 405, not 429).
+	limitedCfg := testConfig()
+	limitedCfg.EnableReleaseDownload = true
+	limitedCfg.RequestsPerSec = 1
+	limitedCfg.Burst = 1
+	limited := newHandler(limitedCfg, handlerOptions{Client: upstream})
+	_ = proxyRequest(t, limited, http.MethodGet, "/metrics", nil, "") // exhaust burst
+	if r := proxyRequest(t, limited, http.MethodHead, "/https://github.com/o/r/archive/refs/heads/main.tar.gz", nil, ""); r.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("rate-exhausted HEAD archive status=%d, want 405", r.Code)
+	}
+
+	// Verify metrics and zero secret leakage in logs.
+	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+	if !strings.Contains(metrics.Body.String(), "gitrelay_release_downloads_total 4\n") {
+		t.Fatalf("metrics missing release_downloads_total 4:\n%s", metrics.Body.String())
+	}
+	logText := logs.String()
+	for _, secret := range []string{secretPAT, secretSig, "gh_sess", "boost-1.92.0-b2-nodocs.tar.xz"} {
+		if strings.Contains(logText, secret) {
+			t.Fatalf("log leaked %q:\n%s", secret, logText)
+		}
+	}
+	if !strings.Contains(logText, `"action":"release_download"`) || !strings.Contains(logText, `"repo":"boostorg/boost"`) {
+		t.Fatalf("missing expected log fields:\n%s", logText)
+	}
+}
+
+func TestReleaseDownloadRedirectErrors(t *testing.T) {
+	cfg := testConfig()
+	cfg.EnableReleaseDownload = true
+
+	t.Run("too_many_hops", func(t *testing.T) {
+		var logs bytes.Buffer
+		h := newHandler(cfg, handlerOptions{
+			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/o/r/releases/latest/download/a.bin":
+					w.Header().Set("Location", "https://github.com/o/r/releases/download/v1/a.bin")
+				case "/o/r/releases/download/v1/a.bin":
+					w.Header().Set("Location", "https://github.com/o/r/releases/download/v2/a.bin")
+				default:
+					w.Header().Set("Location", "https://release-assets.githubusercontent.com/asset/1")
+				}
+				w.WriteHeader(http.StatusFound)
+			}),
+		})
+		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/latest/download/a.bin", nil, "")
+		if rec.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect_limit"`) {
+			t.Fatalf("status=%d logs=%s", rec.Code, logs.String())
+		}
+	})
+
+	t.Run("disallowed_host", func(t *testing.T) {
+		var logs bytes.Buffer
+		h := newHandler(cfg, handlerOptions{
+			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", "https://evil.example/asset?sig=LEAK")
+				w.WriteHeader(http.StatusFound)
+			}),
+		})
+		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.bin", nil, "")
+		if rec.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) {
+			t.Fatalf("status=%d logs=%s", rec.Code, logs.String())
+		}
+		if strings.Contains(logs.String(), "evil.example") || strings.Contains(rec.Body.String(), "evil.example") {
+			t.Fatalf("redirect target leaked: body=%q logs=%s", rec.Body.String(), logs.String())
+		}
+	})
+
+	t.Run("redirect_loop", func(t *testing.T) {
+		var logs bytes.Buffer
+		h := newHandler(cfg, handlerOptions{
+			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Location", "https://github.com/o/r/releases/download/v1/a.bin")
+				w.WriteHeader(http.StatusFound)
+			}),
+		})
+		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.bin", nil, "")
+		if rec.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect_loop"`) {
+			t.Fatalf("status=%d logs=%s", rec.Code, logs.String())
+		}
+	})
+
+	t.Run("upstream_network_error", func(t *testing.T) {
+		var logs bytes.Buffer
+		h := newHandler(cfg, handlerOptions{
+			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("dial failed")
+			})},
+		})
+		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.bin", nil, "")
+		if rec.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_error"`) {
+			t.Fatalf("status=%d logs=%s", rec.Code, logs.String())
+		}
+	})
+}

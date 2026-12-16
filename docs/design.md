@@ -6,7 +6,7 @@
 
 ## ADR-1 仅做 Git Smart HTTP 中继，不做通用代理与文件镜像
 
-- **决策**：仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单。
+- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开。
 - **原因与取舍**：支持任意下载或 `CONNECT` 会立刻把个人小服务变成开放代理或高带宽大文件镜像，既放大 SSRF、滥用和滥发流量风险，也容易把低配 VPS 带宽和内存打满。把协议面收窄到 Git Smart HTTP，使目标解析、请求体校验和内容类型约束都可以精确白名单化。
 - **接受的代价**：无法直接用同一服务加速 `curl` 下载 GitHub Release 二进制或 Raw 脚本。
 - **重估条件**：如果未来确实需要代理 Git LFS 等大文件对象存储（见路线图远期调研项），需先单独完成域名白名单、流控和单文件上限的安全边界设计。
@@ -73,3 +73,10 @@
 - **原因与取舍**：GitHub 拒绝每一次未认证的 push。只打开 `ENABLE_PUSH` 而继续剥离 `Authorization` 时，客户端会在 `401` 上反复重试。启动时拒绝这种组合，操作者必须先完成 Caddy 脱敏。推送包通常大于 `git-upload-pack` 请求，所以上限与 `GIT_REQUEST_MAX_BYTES`（默认 32 MiB）分开，但仍不超过 1 GiB，避免一个请求长时间占住并发槽和带宽。服务端跟随 `POST` 重定向必须先缓冲请求体。推送沿用 ADR-8，不缓冲，也不把只读 `info/refs` 重定向改写到 `git-receive-pack`。
 - **接受的代价**：默认部署不能 `git push`。开启后，客户端 PAT 需要对目标仓库具备 `Contents: Read and write`。服务端不保存该 PAT。超限推送直接失败，不落盘。`git-receive-pack` 的重定向不能改写成中继路径。
 - **重估条件**：如果需要匿名推送、服务端托管 PAT，或在 `POST /git-receive-pack` 上跟随重定向，先单独重做凭据存储和请求体缓冲。
+
+## ADR-10 可选开启公开 GitHub Release 资产流式下载加速
+
+- **决策**：默认拒绝所有 GitHub Release 路径。仅当显式开启 `ENABLE_RELEASE_DOWNLOAD=true`（默认 `false`）时，放行 `GET` 与 `HEAD` 的 `/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>` 与 `/https://github.com/<owner>/<repo>/releases/latest/download/<asset>`（拒绝 `.git` 仓库后缀、查询参数、`..`、`.`、空段、百分号编码穿越及 `POST`）。开启后顶层方法白名单扩展为 `GET, HEAD, POST`（未开启时保持 `GET, POST`），但 `/healthz`、`/metrics` 与所有 Git Smart HTTP 路径仍拒绝 `HEAD`。仅在该路径上由服务端循环跟随最多 2 跳 `301`/`302`/`307`/`308` 重定向：每跳单值 `Location` 经 `parseReleaseRedirectTarget` 校验，仅允许 `https`、无用户信息、无显式端口、无片段，且主机属于 `{github.com, release-assets.githubusercontent.com, objects.githubusercontent.com}`（其中跳向 `github.com` 时必须仍满足 Release 下载路径白名单且无查询参数，跳向对象存储主机时保留签名查询参数并拒绝 `.`/`..`/空段）；每一跳均经过 `guardedDial` 公网 IP 固定拨号（关闭开关时拨号器仍仅允许 `github.com:443`）。Release 路径严格遵循零凭据原则，无论 `ENABLE_AUTH_PASSTHROUGH` 是否开启，首跳与后续跳均绝不发送 `Authorization` 或 `Cookie`，且不转发上游 `WWW-Authenticate` 与 `Set-Cookie`。流式透传使用现有 32 KiB `sync.Pool` 缓冲、零磁盘缓存，透传 `Range`/`If-Range` 请求头及 `Accept-Ranges`/`Content-Range`/`Content-Disposition`/`ETag`/`Last-Modified` 响应头，`HEAD` 响应在写出头后直接返回。并发与限流沿用现有 `MAX_CONCURRENT` 与全局令牌桶，不额外引入配置项。日志仅记录 `action="release_download"` 与 `repo`，严禁输出 `<tag>`、`<asset>`、`Location` 或签名查询参数；`/metrics` 新增固定标量 `gitrelay_release_downloads_total`。
+- **原因与取舍**：在无本地代理客户端、仅靠白名单使用 `gitrelay` 的服务器与容器环境中，`curl` 下载公开 Release 二进制资产是仅次于 `git clone/fetch` 的高频需求。由于 `github.com` 会 `302` 跳转到 `release-assets.githubusercontent.com` 或 `objects.githubusercontent.com`，透传 `302` 无法加速受限网络客户端，因此需要有界（最多 2 跳，覆盖 `latest -> tag -> 对象存储`）且主机白名单锁定的服务端流式跟随。保持单个 `ENABLE_RELEASE_DOWNLOAD` 开关、默认关闭与拨号白名单按开关收敛，使默认部署的攻击面零变化；限制仅公开资产并彻底剥离凭据，避免了跨主机凭据泄漏与 `api.github.com` 复杂度。
+- **接受的代价**：不支持私有仓库 Release 资产下载（不接入 `api.github.com`）；超过 2 跳的重定向（如改名仓库叠加 `latest`）直接返回 `502`；下载流量与 Git Smart HTTP 共享全局 `MAX_CONCURRENT` 槽位。
+- **重估条件**：若多人共用场景下大文件下载持续挤占 Git 并发槽，再评估独立并发子配额；若确需私有 Release 下载，需单独设计 `api.github.com` 凭据隔离边界。
