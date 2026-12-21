@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 410" width="1040" height="410" role="img" aria-labelledby="title desc">
   <title id="title">gitrelay 工作原理架构图（深色主题）</title>
-  <desc id="desc">展示 git client 经由宿主反代与本地回环 gitrelay 流式转发至 github.com:443 的安全隔离边界与越界拦截路径。</desc>
+  <desc id="desc">展示 git / curl 客户端经由宿主反代与本地回环 gitrelay 流式转发至 GitHub 白名单上游的安全隔离边界与越界拦截路径。</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
@@ -37,9 +37,9 @@
   <rect x="24" y="96" width="160" height="140" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
   <rect x="64" y="109" width="80" height="20" rx="10" fill="#21262d"/>
   <text x="104" y="123" class="mono badge-text" fill="#8b949e" text-anchor="middle">CLIENT</text>
-  <text x="104" y="153" class="mono card-title" text-anchor="middle">git client</text>
-  <text x="104" y="177" class="mono card-sub" text-anchor="middle">git clone / fetch</text>
-  <text x="104" y="197" class="sans card-sub" text-anchor="middle">git push (可选)</text>
+  <text x="104" y="153" class="mono card-title" text-anchor="middle">git / curl</text>
+  <text x="104" y="177" class="mono card-sub" text-anchor="middle">clone / fetch / push</text>
+  <text x="104" y="197" class="sans card-sub" text-anchor="middle">Release / Archive (可选)</text>
   <text x="104" y="217" class="sans card-sub" text-anchor="middle">按需透传凭据</text>
 
   <!-- Edge Proxy Card -->
@@ -69,7 +69,7 @@
   <text x="936" y="153" class="sans card-title" text-anchor="middle">GitHub</text>
   <text x="936" y="177" class="mono card-sub" text-anchor="middle">github.com:443</text>
   <text x="936" y="197" class="sans card-sub" text-anchor="middle">Git Smart HTTP</text>
-  <text x="936" y="217" class="sans card-sub" text-anchor="middle">压缩流原样透传</text>
+  <text x="936" y="217" class="sans card-sub" text-anchor="middle">Release / Archive (可选)</text>
 
   <!-- Observability Box -->
   <rect x="304" y="298" width="164" height="60" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
@@ -79,7 +79,7 @@
   <!-- Rejection Box -->
   <rect x="540" y="298" width="220" height="60" rx="10" fill="#2d1619" stroke="#f85149" stroke-width="1.5"/>
   <text x="650" y="324" class="sans" font-size="13" font-weight="700" fill="#ff7b72" text-anchor="middle">400 / 405 / 502 直接拒绝</text>
-  <text x="650" y="344" class="sans" font-size="11.5" fill="#ffa198" text-anchor="middle">非 Git 路径 · CONNECT · 私网 IP</text>
+  <text x="650" y="344" class="sans" font-size="11.5" fill="#ffa198" text-anchor="middle">非法路径 · CONNECT · 私网 IP</text>
 
   <!-- Primary Flow Arrows -->
   <line x1="184" y1="166" x2="300" y2="166" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrow-blue)"/>
