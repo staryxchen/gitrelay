@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -20,13 +19,39 @@ const (
 )
 
 var (
-	ownerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
-	repoPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
-
 	errUnsupportedRedirect = errors.New("unsupported upstream redirect")
 	errRedirectLoop        = errors.New("upstream redirect loop")
 	errRedirectLimit       = errors.New("upstream redirect limit exceeded")
 )
+
+func isASCIIAlphaNum(b byte) bool {
+	return ('A' <= b && b <= 'Z') || ('a' <= b && b <= 'z') || ('0' <= b && b <= '9')
+}
+
+func isValidOwner(s string) bool {
+	if len(s) == 0 || len(s) > 39 || !isASCIIAlphaNum(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if !isASCIIAlphaNum(s[i]) && s[i] != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidRepo(s string) bool {
+	if len(s) == 0 || len(s) > 100 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !isASCIIAlphaNum(b) && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
 
 type gitAction uint8
 
@@ -182,7 +207,7 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 		return target{}, errors.New("invalid upstream URL")
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	if len(parts) < 3 || !ownerPattern.MatchString(parts[0]) || !repoPattern.MatchString(parts[1]) {
+	if len(parts) < 3 || !isValidOwner(parts[0]) || !isValidRepo(parts[1]) {
 		return target{}, errors.New("invalid owner or repository")
 	}
 	for _, part := range parts {
@@ -195,29 +220,33 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 		return target{}, errors.New("invalid owner or repository")
 	}
 	owner := parts[0]
-	canonicalRepo := "/" + owner + "/" + repo + ".git"
 	refs := len(parts) == 4 && parts[2] == "info" && parts[3] == "refs" && method == http.MethodGet
 	pack := len(parts) == 3 && method == http.MethodPost && u.RawQuery == ""
-	downloadMethod := method == http.MethodGet || method == http.MethodHead
-	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
-	releasePath, okRelease := parseReleasePath(owner, repo, parts[1], escapedParts)
-	archivePath, okArchive := parseArchivePath(owner, repo, parts[1], escapedParts)
 	switch {
 	case refs && u.RawQuery == "service=git-upload-pack":
-		return smartTarget(owner, repo, canonicalRepo+"/info/refs", "service=git-upload-pack", actionUploadPackRefs), nil
+		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/info/refs", "service=git-upload-pack", actionUploadPackRefs), nil
 	case pack && parts[2] == "git-upload-pack":
-		return smartTarget(owner, repo, canonicalRepo+"/git-upload-pack", "", actionUploadPack), nil
+		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/git-upload-pack", "", actionUploadPack), nil
 	case allowPush && refs && u.RawQuery == "service=git-receive-pack":
-		return smartTarget(owner, repo, canonicalRepo+"/info/refs", "service=git-receive-pack", actionReceivePackRefs), nil
+		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/info/refs", "service=git-receive-pack", actionReceivePackRefs), nil
 	case allowPush && pack && parts[2] == "git-receive-pack":
-		return smartTarget(owner, repo, canonicalRepo+"/git-receive-pack", "", actionReceivePack), nil
-	case allowRelease && downloadMethod && u.RawQuery == "" && okRelease:
-		return smartTarget(owner, repo, releasePath, "", actionReleaseDownload), nil
-	case allowArchive && downloadMethod && u.RawQuery == "" && okArchive:
-		return smartTarget(owner, repo, archivePath, "", actionArchiveDownload), nil
-	default:
-		return target{}, errors.New("unsupported GitHub path or HTTP method")
+		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/git-receive-pack", "", actionReceivePack), nil
 	}
+	downloadMethod := method == http.MethodGet || method == http.MethodHead
+	if (allowRelease || allowArchive) && downloadMethod && u.RawQuery == "" {
+		escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+		if allowRelease {
+			if releasePath, ok := parseReleasePath(owner, repo, parts[1], escapedParts); ok {
+				return smartTarget(owner, repo, releasePath, "", actionReleaseDownload), nil
+			}
+		}
+		if allowArchive {
+			if archivePath, ok := parseArchivePath(owner, repo, parts[1], escapedParts); ok {
+				return smartTarget(owner, repo, archivePath, "", actionArchiveDownload), nil
+			}
+		}
+	}
+	return target{}, errors.New("unsupported GitHub path or HTTP method")
 }
 
 func smartTarget(owner, repo, path, rawQuery string, action gitAction) target {
