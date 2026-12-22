@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 410" width="1040" height="410" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" lang="zh-CN" xml:lang="zh-CN" viewBox="0 0 1040 410" width="1040" height="410" role="img" aria-labelledby="title desc">
   <title id="title">gitrelay 工作原理架构图（浅色主题）</title>
   <desc id="desc">展示 git / curl 客户端经由宿主反代与本地回环 gitrelay 流式转发至 GitHub 白名单上游的安全隔离边界与越界拦截路径。</desc>
   <defs>
