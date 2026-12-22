@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1320,4 +1322,133 @@ func TestArchiveDownloadStreamingAndGuardrails(t *testing.T) {
 	if !strings.Contains(logText, `"action":"archive_download"`) || !strings.Contains(logText, `"repo":"o/r"`) {
 		t.Fatalf("missing archive log fields:\n%s", logText)
 	}
+}
+
+func TestReleaseDownloadRedirectDrainsBodyForKeepAlive(t *testing.T) {
+	const (
+		latestPath = "/https://github.com/o/r/releases/latest/download/app.tar.gz"
+		tagPath    = "/o/r/releases/download/v1.0.0/app.tar.gz"
+		assetBody  = "release-binary-payload"
+	)
+
+	newTwoHostClient := func(t *testing.T, githubHandler, assetHandler http.HandlerFunc) (*http.Client, *atomic.Int64) {
+		t.Helper()
+		githubSrv := httptest.NewUnstartedServer(githubHandler)
+		githubSrv.EnableHTTP2 = false
+		githubSrv.StartTLS()
+		t.Cleanup(githubSrv.Close)
+
+		assetSrv := httptest.NewUnstartedServer(assetHandler)
+		assetSrv.EnableHTTP2 = false
+		assetSrv.StartTLS()
+		t.Cleanup(assetSrv.Close)
+
+		var dials atomic.Int64
+		var dialer net.Dialer
+		tr := &http.Transport{
+			DisableCompression: true,
+			TLSClientConfig:    &tls.Config{InsecureSkipVerify: true},
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				dials.Add(1)
+				switch addr {
+				case "github.com:443":
+					return dialer.DialContext(ctx, network, githubSrv.Listener.Addr().String())
+				case "release-assets.githubusercontent.com:443":
+					return dialer.DialContext(ctx, network, assetSrv.Listener.Addr().String())
+				default:
+					return nil, fmt.Errorf("unexpected dial addr: %s", addr)
+				}
+			},
+		}
+		t.Cleanup(tr.CloseIdleConnections)
+		return &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: tr,
+		}, &dials
+	}
+
+	t.Run("reuses_connections_across_2_hop_redirects", func(t *testing.T) {
+		const htmlRedirectBody = "<html><body>You are being <a href=\"https://github.com\">redirected</a>.</body></html>"
+		client, dials := newTwoHostClient(t,
+			func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/o/r/releases/latest/download/app.tar.gz":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.Header().Set("Location", tagPath)
+					w.WriteHeader(http.StatusFound)
+					if r.Method != http.MethodHead {
+						_, _ = io.WriteString(w, htmlRedirectBody)
+					}
+				case tagPath:
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.Header().Set("Location", "https://release-assets.githubusercontent.com/assets/app.tar.gz")
+					w.WriteHeader(http.StatusFound)
+					if r.Method != http.MethodHead {
+						_, _ = io.WriteString(w, htmlRedirectBody)
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			},
+			func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(assetBody)))
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = io.WriteString(w, assetBody)
+				}
+			},
+		)
+
+		cfg := testConfig()
+		cfg.EnableReleaseDownload = true
+		h := newHandler(cfg, handlerOptions{Client: client})
+
+		for i := range 5 {
+			rec := proxyRequest(t, h, http.MethodGet, latestPath, nil, "")
+			if rec.Code != http.StatusOK || rec.Body.String() != assetBody {
+				t.Fatalf("download %d: status=%d body=%q", i, rec.Code, rec.Body.String())
+			}
+		}
+		if head := proxyRequest(t, h, http.MethodHead, latestPath, nil, ""); head.Code != http.StatusOK || head.Body.Len() != 0 {
+			t.Fatalf("HEAD download: status=%d body_len=%d", head.Code, head.Body.Len())
+		}
+		if got := dials.Load(); got != 2 {
+			t.Fatalf("TCP dials = %d, want 2 (1 per upstream host)", got)
+		}
+	})
+
+	t.Run("oversized_redirect_body_bounded", func(t *testing.T) {
+		largeBody := strings.Repeat("x", 32<<10)
+		client, _ := newTwoHostClient(t,
+			func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/o/r/releases/latest/download/app.tar.gz":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.Header().Set("Location", "https://release-assets.githubusercontent.com/assets/app.tar.gz")
+					w.WriteHeader(http.StatusFound)
+					_, _ = io.WriteString(w, largeBody)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			},
+			func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(assetBody)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, assetBody)
+			},
+		)
+
+		cfg := testConfig()
+		cfg.EnableReleaseDownload = true
+		h := newHandler(cfg, handlerOptions{Client: client})
+
+		rec := proxyRequest(t, h, http.MethodGet, latestPath, nil, "")
+		if rec.Code != http.StatusOK || rec.Body.String() != assetBody {
+			t.Fatalf("oversized redirect download: status=%d body=%q", rec.Code, rec.Body.String())
+		}
+	})
 }
