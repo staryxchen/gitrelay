@@ -410,6 +410,7 @@ func (h *handler) doPublicDownloadRequest(r *http.Request, t target, upstreamMS 
 		if resp.StatusCode < 300 || resp.StatusCode >= 400 {
 			return resp, nil
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		_ = resp.Body.Close()
 		if hops >= maxDownloadRedirects {
 			return nil, errRedirectLimit
