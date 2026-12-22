@@ -56,6 +56,164 @@ func isAllowedDialHost(host string, allowRelease, allowArchive bool) bool {
 	return allowArchive && host == codeloadUpstreamHost
 }
 
+const happyEyeballsFallbackDelay = 300 * time.Millisecond
+
+func interleaveAddrs(ips []netip.Addr) []netip.Addr {
+	if len(ips) <= 1 {
+		return ips
+	}
+	firstIs6 := ips[0].Unmap().Is6()
+	primary := make([]netip.Addr, 0, len(ips))
+	var secondary []netip.Addr
+	for _, ip := range ips {
+		if ip.Unmap().Is6() == firstIs6 {
+			primary = append(primary, ip)
+		} else {
+			secondary = append(secondary, ip)
+		}
+	}
+	if len(secondary) == 0 {
+		return ips
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for i := 0; i < len(primary) || i < len(secondary); i++ {
+		if i < len(primary) {
+			out = append(out, primary[i])
+		}
+		if i < len(secondary) {
+			out = append(out, secondary[i])
+		}
+	}
+	return out
+}
+
+type dialResult struct {
+	conn net.Conn
+	err  error
+}
+
+func dialParallel(ctx context.Context, network, port string, ips []netip.Addr, dial dialFunc, fallbackDelay time.Duration) (net.Conn, error) {
+	if len(ips) == 1 {
+		// Dial only the validated numeric address, preventing DNS rebinding.
+		conn, err := dial(ctx, network, net.JoinHostPort(ips[0].String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		return nil, fmt.Errorf("connect upstream: %w", err)
+	}
+
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	defer cancelDial()
+
+	results := make(chan dialResult, len(ips))
+	var launched, completed int
+
+	launch := func(ip netip.Addr) {
+		launched++
+		// Dial only the validated numeric address, preventing DNS rebinding.
+		addr := net.JoinHostPort(ip.String(), port)
+		go func() {
+			conn, err := dial(dialCtx, network, addr)
+			results <- dialResult{conn: conn, err: err}
+		}()
+	}
+
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	resetTimer := func() {
+		if timer == nil {
+			timer = time.NewTimer(fallbackDelay)
+			timerCh = timer.C
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(fallbackDelay)
+		timerCh = timer.C
+	}
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timerCh = nil
+		}
+	}
+	defer stopTimer()
+
+	next := 0
+	launch(ips[next])
+	next++
+	if next < len(ips) {
+		resetTimer()
+	}
+
+	var (
+		winner net.Conn
+		last   error
+	)
+
+	for completed < len(ips) {
+		select {
+		case res := <-results:
+			completed++
+			if res.err == nil && res.conn != nil {
+				winner = res.conn
+				goto done
+			}
+			if res.err != nil {
+				last = res.err
+			} else if last == nil {
+				last = errors.New("dial returned nil connection")
+			}
+			if next < len(ips) {
+				launch(ips[next])
+				next++
+				if next < len(ips) {
+					resetTimer()
+				} else {
+					stopTimer()
+				}
+			}
+		case <-timerCh:
+			if next < len(ips) {
+				launch(ips[next])
+				next++
+				if next < len(ips) {
+					resetTimer()
+				} else {
+					stopTimer()
+				}
+			} else {
+				stopTimer()
+			}
+		case <-ctx.Done():
+			last = ctx.Err()
+			goto done
+		}
+	}
+
+done:
+	cancelDial()
+	for completed < launched {
+		res := <-results
+		completed++
+		if res.conn != nil {
+			_ = res.conn.Close()
+		}
+	}
+
+	if winner != nil {
+		return winner, nil
+	}
+	if last == nil {
+		last = ctx.Err()
+	}
+	return nil, fmt.Errorf("connect upstream: %w", last)
+}
+
 func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease, allowArchive bool) dialFunc {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -76,16 +234,7 @@ func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease, allowArchive bo
 				return nil, errors.New("upstream DNS returned a non-public address")
 			}
 		}
-		var last error
-		for _, ip := range ips {
-			// Dial only the validated numeric address, preventing DNS rebinding.
-			conn, err := dial(ctx, network, net.JoinHostPort(ip.String(), port))
-			if err == nil {
-				return conn, nil
-			}
-			last = err
-		}
-		return nil, fmt.Errorf("connect upstream: %w", last)
+		return dialParallel(ctx, network, port, interleaveAddrs(ips), dial, happyEyeballsFallbackDelay)
 	}
 }
 
