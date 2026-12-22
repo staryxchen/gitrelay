@@ -56,9 +56,57 @@ func isAllowedDialHost(host string, allowRelease, allowArchive bool) bool {
 	return allowArchive && host == codeloadUpstreamHost
 }
 
+const (
+	upstreamDialTimeout   = 15 * time.Second
+	minDialAttemptTimeout = 2 * time.Second
+)
+
+func interleaveIPs(ips []netip.Addr) []netip.Addr {
+	if len(ips) <= 2 {
+		return ips
+	}
+	firstIs6 := ips[0].Unmap().Is6()
+	var primary, secondary []netip.Addr
+	for _, ip := range ips {
+		if ip.Unmap().Is6() == firstIs6 {
+			primary = append(primary, ip)
+		} else {
+			secondary = append(secondary, ip)
+		}
+	}
+	if len(secondary) == 0 {
+		return ips
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for i := 0; i < len(primary) || i < len(secondary); i++ {
+		if i < len(primary) {
+			out = append(out, primary[i])
+		}
+		if i < len(secondary) {
+			out = append(out, secondary[i])
+		}
+	}
+	return out
+}
+
+func dialAttemptDeadline(now, deadline time.Time, remaining int) time.Time {
+	rem := deadline.Sub(now)
+	if remaining <= 1 || rem <= 0 {
+		return deadline
+	}
+	share := rem / time.Duration(remaining)
+	if share < minDialAttemptTimeout && rem > minDialAttemptTimeout {
+		share = minDialAttemptTimeout
+	}
+	if share > rem {
+		share = rem
+	}
+	return now.Add(share)
+}
+
 func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease, allowArchive bool) dialFunc {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
 		defer cancel()
 		host, port, err := net.SplitHostPort(address)
 		if err != nil || port != "443" || !isAllowedDialHost(host, allowRelease, allowArchive) {
@@ -76,10 +124,20 @@ func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease, allowArchive bo
 				return nil, errors.New("upstream DNS returned a non-public address")
 			}
 		}
+		ips = interleaveIPs(ips)
+		deadline, _ := ctx.Deadline()
 		var last error
-		for _, ip := range ips {
+		for i, ip := range ips {
+			if err := ctx.Err(); err != nil {
+				if last == nil {
+					last = err
+				}
+				break
+			}
+			attemptCtx, attemptCancel := context.WithDeadline(ctx, dialAttemptDeadline(time.Now(), deadline, len(ips)-i))
 			// Dial only the validated numeric address, preventing DNS rebinding.
-			conn, err := dial(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, err := dial(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+			attemptCancel()
 			if err == nil {
 				return conn, nil
 			}
