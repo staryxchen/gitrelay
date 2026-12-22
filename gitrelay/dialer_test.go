@@ -6,7 +6,10 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestPublicAddresses(t *testing.T) {
@@ -161,5 +164,226 @@ func TestNewUpstreamClient(t *testing.T) {
 	}
 	if err == nil || conn != nil {
 		t.Fatalf("conn=%v err=%v", conn, err)
+	}
+}
+
+func TestInterleaveIPs(t *testing.T) {
+	v6a := netip.MustParseAddr("2606:50c0:8000::154")
+	v6b := netip.MustParseAddr("2606:50c0:8001::154")
+	v6c := netip.MustParseAddr("2606:50c0:8002::154")
+	v4a := netip.MustParseAddr("140.82.112.3")
+	v4b := netip.MustParseAddr("140.82.113.4")
+
+	cases := []struct {
+		name string
+		in   []netip.Addr
+		want []netip.Addr
+	}{
+		{"single", []netip.Addr{v4a}, []netip.Addr{v4a}},
+		{"two_mixed", []netip.Addr{v6a, v4a}, []netip.Addr{v6a, v4a}},
+		{"same_family", []netip.Addr{v4a, v4b, v4a}, []netip.Addr{v4a, v4b, v4a}},
+		{"v6_first_even", []netip.Addr{v6a, v6b, v4a, v4b}, []netip.Addr{v6a, v4a, v6b, v4b}},
+		{"v4_first_even", []netip.Addr{v4a, v4b, v6a, v6b}, []netip.Addr{v4a, v6a, v4b, v6b}},
+		{"v6_first_uneven", []netip.Addr{v6a, v6b, v6c, v4a}, []netip.Addr{v6a, v4a, v6b, v6c}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := slices.Clone(tc.in)
+			got := interleaveIPs(tc.in)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("interleaveIPs(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+			if !slices.Equal(tc.in, orig) {
+				t.Fatalf("interleaveIPs mutated input slice: got %v, want %v", tc.in, orig)
+			}
+		})
+	}
+}
+
+func TestDialAttemptDeadline(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name      string
+		rem       time.Duration
+		remaining int
+		wantShare time.Duration
+	}{
+		{"15s_two_ips", 15 * time.Second, 2, 7500 * time.Millisecond},
+		{"15s_four_ips", 15 * time.Second, 4, 3750 * time.Millisecond},
+		{"15s_ten_ips_floor", 15 * time.Second, 10, 2 * time.Second},
+		{"last_ip_gets_all", 5 * time.Second, 1, 5 * time.Second},
+		{"short_budget_splits_evenly", 200 * time.Millisecond, 2, 100 * time.Millisecond},
+		{"expired_returns_deadline", -10 * time.Millisecond, 2, -10 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			deadline := now.Add(tc.rem)
+			got := dialAttemptDeadline(now, deadline, tc.remaining)
+			want := now.Add(tc.wantShare)
+			if !got.Equal(want) {
+				t.Fatalf("dialAttemptDeadline(rem=%v, n=%d) = %v, want %v", tc.rem, tc.remaining, got.Sub(now), tc.wantShare)
+			}
+		})
+	}
+}
+
+func TestGuardedDialStalledIPFailover(t *testing.T) {
+	first, other := net.Pipe()
+	t.Cleanup(func() {
+		first.Close()
+		other.Close()
+	})
+
+	v6 := netip.MustParseAddr("2606:50c0:8000::154")
+	v4 := netip.MustParseAddr("140.82.112.3")
+	var dialed []string
+	var attemptCtxs []context.Context
+
+	dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{v6, v4}, nil
+	}, func(ctx context.Context, _, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		attemptCtxs = append(attemptCtxs, ctx)
+		if addr == "["+v6.String()+"]:443" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("second IP received expired context: %v", ctx.Err())
+		}
+		return first, nil
+	}, false, false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	conn, err := dial(ctx, "tcp", "github.com:443")
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("expected failover to healthy IPv4, got err=%v (elapsed=%v)", err, elapsed)
+	}
+	if conn != first {
+		t.Fatalf("got unexpected conn %v", conn)
+	}
+	wantDialed := []string{"[" + v6.String() + "]:443", v4.String() + ":443"}
+	if !slices.Equal(dialed, wantDialed) {
+		t.Fatalf("dialed=%v, want %v", dialed, wantDialed)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("parent context unexpectedly expired: %v (elapsed=%v)", ctx.Err(), elapsed)
+	}
+	for i, actx := range attemptCtxs {
+		if actx.Err() == nil {
+			t.Fatalf("attempt %d context was not canceled after dial returned", i)
+		}
+	}
+}
+
+func TestGuardedDialInterleavesFamiliesOnFailover(t *testing.T) {
+	first, other := net.Pipe()
+	t.Cleanup(func() {
+		first.Close()
+		other.Close()
+	})
+
+	v6a := netip.MustParseAddr("2606:50c0:8000::154")
+	v6b := netip.MustParseAddr("2606:50c0:8001::154")
+	v4 := netip.MustParseAddr("140.82.112.3")
+	var dialed []string
+
+	dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{v6a, v6b, v4}, nil
+	}, func(ctx context.Context, _, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		if strings.HasPrefix(addr, "[") {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return first, nil
+	}, false, false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	conn, err := dial(ctx, "tcp", "github.com:443")
+	if err != nil || conn != first {
+		t.Fatalf("conn=%v err=%v", conn, err)
+	}
+	wantDialed := []string{"[" + v6a.String() + "]:443", v4.String() + ":443"}
+	if !slices.Equal(dialed, wantDialed) {
+		t.Fatalf("dialed=%v, want %v (IPv4 should be tried before second IPv6)", dialed, wantDialed)
+	}
+}
+
+func TestGuardedDialStopsOnOuterContextCancel(t *testing.T) {
+	v4a := netip.MustParseAddr("140.82.112.3")
+	v4b := netip.MustParseAddr("140.82.113.4")
+
+	t.Run("canceled_during_first_dial", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var dialed []string
+		dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{v4a, v4b}, nil
+		}, func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			cancel()
+			return nil, context.Canceled
+		}, false, false)
+
+		_, err := dial(ctx, "tcp", "github.com:443")
+		if err == nil || !strings.Contains(err.Error(), "connect upstream:") || !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected err=%v", err)
+		}
+		if len(dialed) != 1 || dialed[0] != v4a.String()+":443" {
+			t.Fatalf("dialed=%v, want single attempt on %s", dialed, v4a)
+		}
+	})
+
+	t.Run("already_canceled_before_loop", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		called := 0
+		dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{v4a, v4b}, nil
+		}, func(context.Context, string, string) (net.Conn, error) {
+			called++
+			return nil, errors.New("should not be called")
+		}, false, false)
+
+		_, err := dial(ctx, "tcp", "github.com:443")
+		if called != 0 {
+			t.Fatalf("dial called %d times on canceled context", called)
+		}
+		if err == nil || !strings.Contains(err.Error(), "connect upstream:") || !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected err=%v", err)
+		}
+	})
+}
+
+func TestGuardedDialAllFailWrapsError(t *testing.T) {
+	v4a := netip.MustParseAddr("140.82.112.3")
+	v4b := netip.MustParseAddr("140.82.113.4")
+	errFirst := errors.New("first failed")
+	errSecond := errors.New("second failed")
+	var dialed []string
+
+	dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{v4a, v4b}, nil
+	}, func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		if addr == v4a.String()+":443" {
+			return nil, errFirst
+		}
+		return nil, errSecond
+	}, false, false)
+
+	_, err := dial(context.Background(), "tcp", "github.com:443")
+	if err == nil || !strings.Contains(err.Error(), "connect upstream:") || !errors.Is(err, errSecond) {
+		t.Fatalf("unexpected err=%v", err)
+	}
+	if len(dialed) != 2 {
+		t.Fatalf("dialed=%v, want 2 attempts", dialed)
 	}
 }
