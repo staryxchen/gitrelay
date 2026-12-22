@@ -1324,6 +1324,339 @@ func TestArchiveDownloadStreamingAndGuardrails(t *testing.T) {
 	}
 }
 
+type chunkedReader struct {
+	remaining int
+	chunkSize int
+	chunk     []byte
+}
+
+func (r *chunkedReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), r.chunkSize, r.remaining)
+	copy(p[:n], r.chunk[:n])
+	r.remaining -= n
+	return n, nil
+}
+
+type countingFlushResponseWriter struct {
+	http.ResponseWriter
+	flushes *atomic.Int64
+}
+
+func (w *countingFlushResponseWriter) FlushError() error {
+	w.flushes.Add(1)
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *countingFlushResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+type discardFlushWriter struct {
+	header  http.Header
+	status  int
+	bytes   int64
+	flushes atomic.Int64
+	failOn  int64 // 1-based flush call to fail on; 0 disables failure
+}
+
+func (w *discardFlushWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *discardFlushWriter) Write(p []byte) (int, error) {
+	w.bytes += int64(len(p))
+	return len(p), nil
+}
+
+func (w *discardFlushWriter) WriteHeader(code int) { w.status = code }
+
+func (w *discardFlushWriter) FlushError() error {
+	n := w.flushes.Add(1)
+	if w.failOn > 0 && n == w.failOn {
+		return errors.New("flush failed")
+	}
+	return nil
+}
+
+type steppedChunkReader struct {
+	steps []struct {
+		data  string
+		onEnd func()
+	}
+	idx int
+}
+
+func (r *steppedChunkReader) Read(p []byte) (int, error) {
+	if r.idx >= len(r.steps) {
+		return 0, io.EOF
+	}
+	step := r.steps[r.idx]
+	r.idx++
+	n := copy(p, step.data)
+	if step.onEnd != nil {
+		step.onEnd()
+	}
+	return n, nil
+}
+
+func TestFlushWriterCoalesces16MiBIn4KiBChunks(t *testing.T) {
+	const (
+		totalSize = 16 << 20
+		chunkSize = 4 << 10
+	)
+	chunk := bytes.Repeat([]byte("x"), chunkSize)
+	newClient := func() *http.Client {
+		return &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {"application/octet-stream"}},
+					Body:          io.NopCloser(&chunkedReader{remaining: totalSize, chunkSize: chunkSize, chunk: chunk}),
+					ContentLength: totalSize,
+					Request:       r,
+				}, nil
+			}),
+		}
+	}
+
+	t.Run("git_smart_http", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		h := newHandler(testConfig(), handlerOptions{
+			Client: newClient(),
+			Now:    func() time.Time { return now },
+		})
+		out := &discardFlushWriter{}
+		h.ServeHTTP(out, httptest.NewRequest(http.MethodGet, infoRefsPath, nil))
+		if out.status != http.StatusOK || out.bytes != totalSize {
+			t.Fatalf("status=%d bytes=%d, want 200 and %d", out.status, out.bytes, totalSize)
+		}
+		if got := out.flushes.Load(); got > 514 {
+			t.Fatalf("flushes=%d, want <= 514", got)
+		}
+	})
+
+	t.Run("public_download_skips_clock", func(t *testing.T) {
+		var nowCalls atomic.Int64
+		now := time.Unix(1700000000, 0)
+		cfg := testConfig()
+		cfg.EnableReleaseDownload = true
+		h := newHandler(cfg, handlerOptions{
+			Client: newClient(),
+			Now: func() time.Time {
+				nowCalls.Add(1)
+				return now
+			},
+		})
+		out := &discardFlushWriter{}
+		h.ServeHTTP(out, httptest.NewRequest(http.MethodGet, "/https://github.com/o/r/releases/download/v1/asset.bin", nil))
+		if out.status != http.StatusOK || out.bytes != totalSize {
+			t.Fatalf("status=%d bytes=%d, want 200 and %d", out.status, out.bytes, totalSize)
+		}
+		if got := out.flushes.Load(); got > 514 {
+			t.Fatalf("flushes=%d, want <= 514", got)
+		}
+		if calls := nowCalls.Load(); calls > 10 {
+			t.Fatalf("public download called now %d times, want <= 10 (no per-write clock calls)", calls)
+		}
+	})
+}
+
+func TestFlushWriterGitIntervalFlush(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Unix(1700000000, 0)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	out := httptest.NewRecorder()
+	var flushes atomic.Int64
+	cw := &countingFlushResponseWriter{ResponseWriter: out, flushes: &flushes}
+
+	var flushAfterChunk1, flushAfterChunk2, flushAfterChunk3 int64
+	reader := &steppedChunkReader{
+		steps: []struct {
+			data  string
+			onEnd func()
+		}{
+			{data: "chunk1-", onEnd: func() {}},
+			{data: "chunk2-", onEnd: func() {
+				// Before chunk2 is written, chunk1's write already ran and flushed immediately.
+				flushAfterChunk1 = flushes.Load()
+				advance(25 * time.Millisecond)
+			}},
+			{data: "chunk3-", onEnd: func() {
+				// Chunk2 wrote at +25ms (< 50ms), so it must not have flushed yet.
+				flushAfterChunk2 = flushes.Load()
+				advance(25 * time.Millisecond) // now +50ms since chunk1 flush
+			}},
+			{data: "chunk4", onEnd: func() {
+				// Chunk3 wrote at +50ms (>= 50ms), so it must have flushed.
+				flushAfterChunk3 = flushes.Load()
+				advance(10 * time.Millisecond) // +10ms since chunk3 flush; chunk4 waits for EOF flush
+			}},
+		},
+	}
+
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{"Content-Type": {"application/x-git-upload-pack-advertisement"}},
+				Body:          io.NopCloser(reader),
+				ContentLength: -1,
+				Request:       r,
+			}, nil
+		}),
+	}
+
+	h := newHandler(testConfig(), handlerOptions{Client: client, Now: nowFn})
+	h.ServeHTTP(cw, httptest.NewRequest(http.MethodGet, infoRefsPath, nil))
+
+	if out.Code != http.StatusOK || out.Body.String() != "chunk1-chunk2-chunk3-chunk4" {
+		t.Fatalf("code=%d body=%q", out.Code, out.Body.String())
+	}
+	if flushAfterChunk1 != 1 {
+		t.Fatalf("flushes after chunk1=%d, want 1 (immediate first-write flush)", flushAfterChunk1)
+	}
+	if flushAfterChunk2 != 1 {
+		t.Fatalf("flushes after chunk2=%d, want 1 (coalesced under 50ms)", flushAfterChunk2)
+	}
+	if flushAfterChunk3 != 2 {
+		t.Fatalf("flushes after chunk3=%d, want 2 (flushed at 50ms interval)", flushAfterChunk3)
+	}
+	if got := flushes.Load(); got != 3 {
+		t.Fatalf("total flushes=%d, want 3 (initial + 50ms interval + EOF trailing flush)", got)
+	}
+}
+
+func TestFlushWriterTrailingFlushErrorAndEmptyBody(t *testing.T) {
+	t.Run("trailing_flush_error_aborts_stream", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		reader := &steppedChunkReader{
+			steps: []struct {
+				data  string
+				onEnd func()
+			}{
+				{data: "head"},
+				{data: "tail"},
+			},
+		}
+		client := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Body:          io.NopCloser(reader),
+					ContentLength: 8,
+					Request:       r,
+				}, nil
+			}),
+		}
+		var logs bytes.Buffer
+		h := newHandler(testConfig(), handlerOptions{
+			Client: client,
+			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			Now:    func() time.Time { return now },
+		})
+		out := &discardFlushWriter{failOn: 2} // first write flush succeeds; EOF trailing flush fails
+		func() {
+			defer func() {
+				if rec := recover(); rec != http.ErrAbortHandler {
+					t.Fatalf("panic=%v, want http.ErrAbortHandler", rec)
+				}
+			}()
+			h.ServeHTTP(out, httptest.NewRequest(http.MethodGet, infoRefsPath, nil))
+		}()
+		if out.flushes.Load() != 2 {
+			t.Fatalf("flushes=%d, want 2", out.flushes.Load())
+		}
+		if !strings.Contains(logs.String(), `"error_kind":"stream_interrupted"`) {
+			t.Fatalf("logs=%s", logs.String())
+		}
+		metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+		if !strings.Contains(metrics.Body.String(), "gitrelay_upstream_errors_total 1\n") {
+			t.Fatalf("metrics=%s", metrics.Body.String())
+		}
+	})
+
+	t.Run("empty_body_skips_flush", func(t *testing.T) {
+		h := newHandler(testConfig(), handlerOptions{
+			Client: scriptUpstream(http.StatusOK, nil, "", nil),
+		})
+		out := &discardFlushWriter{}
+		h.ServeHTTP(out, httptest.NewRequest(http.MethodGet, infoRefsPath, nil))
+		if out.status != http.StatusOK || out.bytes != 0 || out.flushes.Load() != 0 {
+			t.Fatalf("status=%d bytes=%d flushes=%d, want 200/0/0", out.status, out.bytes, out.flushes.Load())
+		}
+	})
+}
+
+func BenchmarkStream16MiB(b *testing.B) {
+	const totalSize = 16 << 20
+	for _, chunkSize := range []int{4 << 10, 16 << 10} {
+		b.Run(fmt.Sprintf("%dKiB", chunkSize>>10), func(b *testing.B) {
+			chunk := bytes.Repeat([]byte("a"), chunkSize)
+			client := &http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{"Content-Type": {"application/x-git-upload-pack-result"}},
+						Body:          io.NopCloser(&chunkedReader{remaining: totalSize, chunkSize: chunkSize, chunk: chunk}),
+						ContentLength: totalSize,
+						Request:       r,
+					}, nil
+				}),
+			}
+			cfg := testConfig()
+			cfg.RequestsPerSec = 1_000_000
+			cfg.Burst = 1_000_000
+			h := newHandler(cfg, handlerOptions{Client: client})
+			var totalFlushes atomic.Int64
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				h.ServeHTTP(&countingFlushResponseWriter{ResponseWriter: w, flushes: &totalFlushes}, r)
+			}))
+			defer proxy.Close()
+
+			b.SetBytes(totalSize)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				req, err := http.NewRequest(http.MethodGet, proxy.URL+infoRefsPath, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				resp, err := proxy.Client().Do(req)
+				if err != nil {
+					b.Fatal(err)
+				}
+				n, err := io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if err != nil || n != totalSize {
+					b.Fatalf("n=%d err=%v", n, err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(totalFlushes.Load())/float64(b.N), "flushes/op")
+		})
+	}
+}
+
 func TestReleaseDownloadRedirectDrainsBodyForKeepAlive(t *testing.T) {
 	const (
 		latestPath = "/https://github.com/o/r/releases/latest/download/app.tar.gz"

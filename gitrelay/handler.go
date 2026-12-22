@@ -15,9 +15,14 @@ import (
 	"time"
 )
 
+const (
+	copyBufSize      = 32 << 10
+	gitFlushInterval = 50 * time.Millisecond
+)
+
 var copyBufPool = sync.Pool{
 	New: func() any {
-		buf := make([]byte, 32<<10)
+		buf := make([]byte, copyBufSize)
 		return &buf
 	},
 }
@@ -331,8 +336,21 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	bufp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufp)
-	writer := &flushWriter{dst: w, rc: http.NewResponseController(w)}
+	flushInterval := gitFlushInterval
+	if target.Action.isPublicDownload() {
+		flushInterval = 0
+	}
+	writer := &flushWriter{
+		dst:       w,
+		rc:        http.NewResponseController(w),
+		threshold: copyBufSize,
+		interval:  flushInterval,
+		now:       h.now,
+	}
 	n, copyErr := io.CopyBuffer(writer, resp.Body, *bufp)
+	if copyErr == nil {
+		copyErr = writer.Flush()
+	}
 	complete := copyErr == nil && r.Context().Err() == nil &&
 		(resp.ContentLength < 0 || n == resp.ContentLength)
 	if !complete {
@@ -349,18 +367,56 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 }
 
 type flushWriter struct {
-	dst io.Writer
-	rc  *http.ResponseController
+	dst       io.Writer
+	rc        *http.ResponseController
+	threshold int
+	interval  time.Duration
+	now       func() time.Time
+	pending   int
+	flushed   bool
+	lastFlush time.Time
 }
 
 func (w *flushWriter) Write(p []byte) (int, error) {
 	n, err := w.dst.Write(p)
-	if err == nil {
-		if flushErr := w.rc.Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
-			err = flushErr
+	if err != nil || n == 0 {
+		return n, err
+	}
+	w.pending += n
+	shouldFlush := !w.flushed || (w.threshold > 0 && w.pending >= w.threshold)
+	var now time.Time
+	if !shouldFlush && w.interval > 0 {
+		now = w.now()
+		shouldFlush = now.Sub(w.lastFlush) >= w.interval
+	}
+	if shouldFlush {
+		if err := w.flush(now); err != nil {
+			return n, err
 		}
 	}
-	return n, err
+	return n, nil
+}
+
+func (w *flushWriter) Flush() error {
+	if w.pending == 0 {
+		return nil
+	}
+	return w.flush(time.Time{})
+}
+
+func (w *flushWriter) flush(now time.Time) error {
+	if err := w.rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	w.pending = 0
+	w.flushed = true
+	if w.interval > 0 {
+		if now.IsZero() {
+			now = w.now()
+		}
+		w.lastFlush = now
+	}
+	return nil
 }
 
 func isPublicDownloadRoute(escapedPath, segment string) bool {
