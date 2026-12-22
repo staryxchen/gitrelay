@@ -431,3 +431,117 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		}
 	}
 }
+
+var benchTargetSink target
+
+func TestIsValidOwnerAndRepo(t *testing.T) {
+	ownerTests := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"empty", "", false},
+		{"single_lower", "a", true},
+		{"single_upper", "Z", true},
+		{"single_digit", "0", true},
+		{"alnum_and_hyphen", "Octo-Cat-99", true},
+		{"trailing_hyphen", "octo-", true},
+		{"max_len_39", strings.Repeat("a", 39), true},
+		{"max_len_39_with_hyphens", "a" + strings.Repeat("-", 38), true},
+		{"over_max_len_40", strings.Repeat("a", 40), false},
+		{"leading_hyphen", "-octo", false},
+		{"only_hyphen", "-", false},
+		{"dot_disallowed", "octo.cat", false},
+		{"underscore_disallowed", "octo_cat", false},
+		{"slash_disallowed", "octo/cat", false},
+		{"space_disallowed", "octo cat", false},
+		{"at_disallowed", "octo@cat", false},
+		{"colon_disallowed", "octo:cat", false},
+		{"bracket_disallowed", "octo[cat", false},
+		{"backtick_disallowed", "octo`cat", false},
+		{"brace_disallowed", "octo{cat", false},
+		{"control_char", "octo\x00", false},
+		{"del_char", "octo\x7f", false},
+		{"non_ascii_first", "öcto", false},
+		{"non_ascii_utf8", "octo中文", false},
+		{"high_byte", "octo\x80", false},
+	}
+	for _, tt := range ownerTests {
+		t.Run("owner_"+tt.name, func(t *testing.T) {
+			if got := isValidOwner(tt.in); got != tt.want {
+				t.Fatalf("isValidOwner(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
+	}
+
+	repoTests := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"empty", "", false},
+		{"single_lower", "r", true},
+		{"single_upper", "R", true},
+		{"single_digit", "9", true},
+		{"leading_hyphen", "-repo", true},
+		{"dot_and_underscore", "my.repo_name-1", true},
+		{"dots_only", "..", true},
+		{"max_len_100", strings.Repeat("r", 100), true},
+		{"max_len_100_mixed", strings.Repeat("a.-_", 25), true},
+		{"over_max_len_101", strings.Repeat("r", 101), false},
+		{"slash_disallowed", "a/b", false},
+		{"space_disallowed", "a b", false},
+		{"plus_disallowed", "a+b", false},
+		{"at_disallowed", "a@b", false},
+		{"percent_disallowed", "a%20b", false},
+		{"colon_disallowed", "a:b", false},
+		{"bracket_disallowed", "a[b", false},
+		{"backtick_disallowed", "a`b", false},
+		{"brace_disallowed", "a{b", false},
+		{"control_char", "repo\n", false},
+		{"del_char", "repo\x7f", false},
+		{"non_ascii_first", "中文", false},
+		{"non_ascii_utf8", "repo-é", false},
+		{"high_byte", "repo\x80", false},
+	}
+	for _, tt := range repoTests {
+		t.Run("repo_"+tt.name, func(t *testing.T) {
+			if got := isValidRepo(tt.in); got != tt.want {
+				t.Fatalf("isValidRepo(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func BenchmarkParseTargetInfoRefs(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world.git/info/refs", "service=git-upload-pack", false, false, false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchTargetSink = got
+	}
+}
+
+func BenchmarkParseTargetUploadPack(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := parseTarget(http.MethodPost, "/https://github.com/octocat/hello-world.git/git-upload-pack", "", false, false, false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchTargetSink = got
+	}
+}
+
+func BenchmarkParseTargetArchiveDisabled(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world/archive/refs/heads/main.tar.gz", "", false, false, false)
+		if err == nil {
+			b.Fatalf("expected error, got %+v", got)
+		}
+		benchTargetSink = got
+	}
+}
