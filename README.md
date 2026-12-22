@@ -22,8 +22,34 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
-  <img alt="gitrelay 工作原理架构图" src="docs/assets/architecture-light.svg" width="100%">
+  <img alt="gitrelay 工作原理架构图：展示客户端经宿主机反代与本地回环 gitrelay 流式转发至 GitHub 上游的边界与拦截路径，详见下方文字说明" src="docs/assets/architecture-light.svg" width="100%">
 </picture>
+
+<details>
+<summary>查看架构图文字说明</summary>
+
+**信任边界**
+
+- **Personal VPS（`stateless · zero disk cache`，无状态、无本地磁盘缓存）**：包含宿主机反代（Edge Proxy）、`gitrelay`、`O(1) 轻量观测`与越界拒绝模块；客户端（Client）与 GitHub 上游（Upstream）位于 VPS 边界之外。
+
+**核心组件**
+
+1. **Client（`git / curl`，位于 Personal VPS 外部）**：发起 `clone / fetch / push` 及可选的 `Release / Archive` 下载请求，按需透传客户端凭据。
+2. **Edge Proxy（`Caddy / Nginx`，位于 Personal VPS 内部）**：负责 `TLS 终结 (:443)`、`IP 白名单 / mTLS` 与公网访问控制。
+3. **`gitrelay`（`127.0.0.1:8080`，位于 Personal VPS 内部）**：执行 `Smart HTTP v0/v2 校验`、`限流 + 并发槽保护`、`32 KiB 缓冲池流式转发`、`公网 IP 固定拨号 (防 SSRF)`，并保持`零第三方依赖 · 零常驻凭据`。
+4. **GitHub Upstream（`github.com:443`，位于 Personal VPS 外部）**：提供 `Git Smart HTTP` 以及可选的 `Release / Archive` 上游服务。
+5. **`O(1) 轻量观测`（位于 Personal VPS 内部）**：提供结构化 `JSON 日志` 与回环 `/metrics` 指标。
+6. **`400 / 405 / 502 直接拒绝`（位于 Personal VPS 内部）**：直接拒绝非法路径、`CONNECT` 请求与私网 IP 目标。
+
+**请求与数据流向**
+
+1. **Client → Edge Proxy**：通过 `HTTPS` 访问 `relay.example.com` 公网入口。
+2. **Edge Proxy → `gitrelay`**：通过本地回环 `HTTP`（`loopback`）转发至 `127.0.0.1:8080`。
+3. **`gitrelay` → GitHub Upstream**：通过 `HTTPS` 流式透传至 `github.com:443`（及可选白名单下载上游）。
+4. **`gitrelay` → 直接拒绝（越界拦截）**：命中非法路径、`CONNECT` 或私网 IP 时，直接返回 `400 / 405 / 502`。
+5. **`gitrelay` → `O(1) 轻量观测`**：输出结构化 `JSON 日志` 并更新回环 `/metrics` 固定标量指标。
+
+</details>
 
 ## 不支持
 
