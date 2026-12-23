@@ -98,9 +98,6 @@ func dialAttemptDeadline(now, deadline time.Time, remaining int) time.Time {
 	if share < minDialAttemptTimeout && rem > minDialAttemptTimeout {
 		share = minDialAttemptTimeout
 	}
-	if share > rem {
-		share = rem
-	}
 	return now.Add(share)
 }
 
