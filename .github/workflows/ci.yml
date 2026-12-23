@@ -58,6 +58,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-go
       - run: bash -n scripts/*.sh
+      - run: shellcheck scripts/*.sh
+      - uses: ./.github/actions/actionlint
       - env:
           GITRELAY_VERSION: dev
           GITRELAY_COMMIT: ${{ github.sha }}

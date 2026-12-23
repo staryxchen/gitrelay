@@ -31,7 +31,7 @@
 
 ## 本地构建、测试与冒烟验证
 
-依赖环境为 Go 1.26 或更新版本，以及本机 `git`（需包含 `git-http-backend`）。全部测试离线运行，不依赖公网 GitHub。
+依赖环境为 Go 1.26 或更新版本、本机 `git`（需包含 `git-http-backend`），以及本机 `shellcheck`。全部测试离线运行，不依赖公网 GitHub。
 
 ### 单元测试、竞态检测与静态构建
 
@@ -42,6 +42,8 @@ gofmt -d .
 go vet ./...
 go test -race -count=1 ./...
 bash -n scripts/*.sh
+shellcheck scripts/*.sh
+go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/gitrelay ./gitrelay
 ```
 
