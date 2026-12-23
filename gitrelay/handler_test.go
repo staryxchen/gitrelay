@@ -609,10 +609,17 @@ func TestRedirectRewriteAndRejections(t *testing.T) {
 
 	h.client = redirectClient(http.StatusMovedPermanently, []string{"https://github.com/o/r.git/info/refs?service=git-upload-pack"}, strings.NewReader("loop"))
 	looped := proxyRequest(t, h, http.MethodGet, infoRefsPath, nil, "")
-	if looped.Code != http.StatusBadGateway || looped.Body.String() != "unsupported upstream redirect\n" || looped.Header().Get("Location") != "" {
+	if looped.Code != http.StatusBadGateway || looped.Body.String() != "upstream redirect loop\n" || looped.Header().Get("Location") != "" {
 		t.Fatalf("loop code=%d body=%q loc=%q", looped.Code, looped.Body.String(), looped.Header().Get("Location"))
 	}
 	security(t, looped.Header())
+
+	h.client = redirectClient(http.StatusFound, []string{"https://github.com/new/repo.git/info/refs?service=git-receive-pack"}, strings.NewReader("push"))
+	toPush := proxyRequest(t, h, http.MethodGet, infoRefsPath, nil, "")
+	if toPush.Code != http.StatusBadGateway || toPush.Body.String() != "unsupported upstream redirect\n" || toPush.Header().Get("Location") != "" {
+		t.Fatalf("toPush code=%d body=%q loc=%q", toPush.Code, toPush.Body.String(), toPush.Header().Get("Location"))
+	}
+	security(t, toPush.Header())
 
 	h.client = redirectClient(http.StatusFound, []string{next, "https://github.com/other/repo.git/info/refs?service=git-upload-pack"}, strings.NewReader("multi"))
 	multi := proxyRequest(t, h, http.MethodGet, infoRefsPath, nil, "")
@@ -635,10 +642,10 @@ func TestRedirectRewriteAndRejections(t *testing.T) {
 			redirects++
 		}
 	}
-	if loops != 1 || redirects != 2 {
+	if loops != 1 || redirects != 3 {
 		t.Fatalf("logs=%s", logs.String())
 	}
-	if errorsOf(t) != "gitrelay_upstream_errors_total 3" {
+	if errorsOf(t) != "gitrelay_upstream_errors_total 4" {
 		t.Fatal("rejected redirects did not increment upstream errors", errorsOf(t))
 	}
 }
@@ -1211,8 +1218,8 @@ func TestReleaseDownloadRedirectErrors(t *testing.T) {
 			}),
 		})
 		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/latest/download/a.bin", nil, "")
-		if rec.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect_limit"`) {
-			t.Fatalf("status=%d logs=%s", rec.Code, logs.String())
+		if rec.Code != http.StatusBadGateway || rec.Body.String() != "upstream redirect limit exceeded\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect_limit"`) {
+			t.Fatalf("status=%d body=%q logs=%s", rec.Code, rec.Body.String(), logs.String())
 		}
 	})
 
@@ -1226,8 +1233,8 @@ func TestReleaseDownloadRedirectErrors(t *testing.T) {
 			}),
 		})
 		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.bin", nil, "")
-		if rec.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) {
-			t.Fatalf("status=%d logs=%s", rec.Code, logs.String())
+		if rec.Code != http.StatusBadGateway || rec.Body.String() != "unsupported upstream redirect\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) {
+			t.Fatalf("status=%d body=%q logs=%s", rec.Code, rec.Body.String(), logs.String())
 		}
 		if strings.Contains(logs.String(), "evil.example") || strings.Contains(rec.Body.String(), "evil.example") {
 			t.Fatalf("redirect target leaked: body=%q logs=%s", rec.Body.String(), logs.String())
@@ -1244,8 +1251,8 @@ func TestReleaseDownloadRedirectErrors(t *testing.T) {
 			}),
 		})
 		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.bin", nil, "")
-		if rec.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect_loop"`) {
-			t.Fatalf("status=%d logs=%s", rec.Code, logs.String())
+		if rec.Code != http.StatusBadGateway || rec.Body.String() != "upstream redirect loop\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect_loop"`) {
+			t.Fatalf("status=%d body=%q logs=%s", rec.Code, rec.Body.String(), logs.String())
 		}
 	})
 
@@ -1258,8 +1265,8 @@ func TestReleaseDownloadRedirectErrors(t *testing.T) {
 			})},
 		})
 		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.bin", nil, "")
-		if rec.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_error"`) {
-			t.Fatalf("status=%d logs=%s", rec.Code, logs.String())
+		if rec.Code != http.StatusBadGateway || rec.Body.String() != "upstream request failed\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_error"`) {
+			t.Fatalf("status=%d body=%q logs=%s", rec.Code, rec.Body.String(), logs.String())
 		}
 	})
 }

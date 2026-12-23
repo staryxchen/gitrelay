@@ -465,39 +465,40 @@ func TestParseRedirectTargetBoundaries(t *testing.T) {
 	}
 
 	rejects := []struct {
-		name        string
-		cur         target
-		code        int
-		locs        []string
-		loop        bool
-		unsupported bool
+		name string
+		cur  target
+		code int
+		locs []string
+		loop bool
 	}{
-		{"status_300", current, 300, []string{want}, false, true},
-		{"status_303", current, 303, []string{want}, false, true},
-		{"status_304", current, 304, []string{want}, false, true},
-		{"post_301", post, 301, []string{want}, false, true},
-		{"post_307", post, 307, []string{want}, false, true},
-		{"missing", current, 301, nil, false, true},
-		{"empty", current, 302, []string{""}, false, true},
-		{"whitespace_leading", current, 301, []string{" " + want}, false, true},
-		{"whitespace_trailing", current, 301, []string{want + " "}, false, true},
-		{"duplicate", current, 302, []string{want, "https://github.com/other/repo.git/info/refs?service=git-upload-pack"}, false, true},
-		{"scheme_relative", current, 302, []string{"//evil.test/new/repo.git/info/refs?service=git-upload-pack"}, false, true},
-		{"http", current, 301, []string{"http://github.com/new/repo.git/info/refs?service=git-upload-pack"}, false, true},
-		{"dotdot_relative", current, 302, []string{"/../new/repo.git/info/refs?service=git-upload-pack"}, false, false},
-		{"loop_bare_to_git", bare, 301, []string{"https://github.com/o/r.git/info/refs?service=git-upload-pack"}, true, false},
-		{"loop_git_to_git", current, 301, []string{"https://github.com/o/r.git/info/refs?service=git-upload-pack"}, true, false},
-		{"cross_host", current, 301, []string{"https://evil.test/new/repo.git/info/refs?service=git-upload-pack"}, false, false},
-		{"extra_query", current, 301, []string{"https://github.com/new/repo.git/info/refs?service=git-upload-pack&sig=SECRET"}, false, false},
-		{"receive_pack_query", current, 302, []string{"https://github.com/new/repo.git/info/refs?service=git-receive-pack"}, false, false},
-		{"receive_refs_301", receiveRefs, 301, []string{want}, false, true},
-		{"receive_post_301", receivePost, 301, []string{want}, false, true},
-		{"receive_post_307", receivePost, 307, []string{"https://github.com/new/repo.git/git-receive-pack"}, false, true},
-		{"upload_pack", current, 307, []string{"https://github.com/new/repo.git/git-upload-pack"}, false, false},
-		{"cr_or_lf_control", current, 301, []string{want + "\r"}, false, true},
-		{"empty_fragment_absolute", current, 301, []string{want + "#"}, false, true},
-		{"empty_fragment_relative", current, 301, []string{relLoc + "#"}, false, true},
-		{"invalid_percent", current, 301, []string{"https://github.com/%zz"}, false, true},
+		{"status_300", current, 300, []string{want}, false},
+		{"status_303", current, 303, []string{want}, false},
+		{"status_304", current, 304, []string{want}, false},
+		{"post_301", post, 301, []string{want}, false},
+		{"post_307", post, 307, []string{want}, false},
+		{"missing", current, 301, nil, false},
+		{"empty", current, 302, []string{""}, false},
+		{"whitespace_leading", current, 301, []string{" " + want}, false},
+		{"whitespace_trailing", current, 301, []string{want + " "}, false},
+		{"duplicate", current, 302, []string{want, "https://github.com/other/repo.git/info/refs?service=git-upload-pack"}, false},
+		{"scheme_relative", current, 302, []string{"//evil.test/new/repo.git/info/refs?service=git-upload-pack"}, false},
+		{"http", current, 301, []string{"http://github.com/new/repo.git/info/refs?service=git-upload-pack"}, false},
+		{"dotdot_relative", current, 302, []string{"/../new/repo.git/info/refs?service=git-upload-pack"}, false},
+		{"loop_bare_to_git", bare, 301, []string{"https://github.com/o/r.git/info/refs?service=git-upload-pack"}, true},
+		{"loop_git_to_git", current, 301, []string{"https://github.com/o/r.git/info/refs?service=git-upload-pack"}, true},
+		{"cross_host", current, 301, []string{"https://evil.test/new/repo.git/info/refs?service=git-upload-pack"}, false},
+		{"extra_query", current, 301, []string{"https://github.com/new/repo.git/info/refs?service=git-upload-pack&sig=SECRET"}, false},
+		{"receive_pack_query", current, 302, []string{"https://github.com/new/repo.git/info/refs?service=git-receive-pack"}, false},
+		{"disabled_release_target", current, 302, []string{"https://github.com/new/repo/releases/download/v1/a.zip"}, false},
+		{"disabled_archive_target", current, 302, []string{"https://github.com/new/repo/archive/refs/heads/main.tar.gz"}, false},
+		{"receive_refs_301", receiveRefs, 301, []string{want}, false},
+		{"receive_post_301", receivePost, 301, []string{want}, false},
+		{"receive_post_307", receivePost, 307, []string{"https://github.com/new/repo.git/git-receive-pack"}, false},
+		{"upload_pack", current, 307, []string{"https://github.com/new/repo.git/git-upload-pack"}, false},
+		{"cr_or_lf_control", current, 301, []string{want + "\r"}, false},
+		{"empty_fragment_absolute", current, 301, []string{want + "#"}, false},
+		{"empty_fragment_relative", current, 301, []string{relLoc + "#"}, false},
+		{"invalid_percent", current, 301, []string{"https://github.com/%zz"}, false},
 	}
 	for _, tt := range rejects {
 		t.Run(tt.name, func(t *testing.T) {
@@ -508,17 +509,8 @@ func TestParseRedirectTargetBoundaries(t *testing.T) {
 				}
 				return
 			}
-			if tt.unsupported {
-				if !errors.Is(err, errUnsupportedRedirect) {
-					t.Fatalf("got=%+v err=%v, want errUnsupportedRedirect", got, err)
-				}
-				return
-			}
-			if err == nil || errors.Is(err, errRedirectLoop) || errors.Is(err, errUnsupportedRedirect) {
-				t.Fatalf("got=%+v err=%v", got, err)
-			}
-			if tt.name == "cross_host" && err.Error() != "invalid upstream URL" {
-				t.Fatalf("err=%v", err)
+			if !errors.Is(err, errUnsupportedRedirect) || errors.Is(err, errFeatureDisabled) {
+				t.Fatalf("got=%+v err=%v, want errUnsupportedRedirect", got, err)
 			}
 		})
 	}
