@@ -8,19 +8,37 @@ usage:
   ops.sh allow-add [--caddyfile PATH] [--site DOMAIN] [--restart] <IP_OR_CIDR>
   ops.sh allow-remove [--caddyfile PATH] [--site DOMAIN] [--restart] <IP_OR_CIDR>
   ops.sh status [--caddyfile PATH] [--site DOMAIN] [--env-file PATH] [--bin PATH] [--lines N]
+  ops.sh upgrade [--bin PATH] [--env-file PATH] [--base-url URL] [--no-rollback] <VERSION>
+  ops.sh rollback [--bin PATH] [--env-file PATH]
+  ops.sh feature list [--env-file PATH]
+  ops.sh feature enable [--env-file PATH] [--bin PATH] [--caddyfile PATH] [--push-max-bytes BYTES] [--with-auth-passthrough] [--skip-caddy-check] <NAME>
+  ops.sh feature disable [--env-file PATH] [--bin PATH] <NAME>
 
-Manage Caddy allowlist IPs and inspect gitrelay/Caddy runtime health.
+Manage Caddy allowlist IPs, inspect runtime health, upgrade/rollback gitrelay binaries,
+and toggle optional gitrelay features.
+
+Feature names:
+  auth-passthrough   ENABLE_AUTH_PASSTHROUGH (private repo credential passthrough)
+  push               ENABLE_PUSH (git-receive-pack; requires auth-passthrough)
+  release-download   ENABLE_RELEASE_DOWNLOAD (public Release asset streaming)
+  archive-download   ENABLE_ARCHIVE_DOWNLOAD (public Archive streaming)
 
 Environment overrides:
-  CADDYFILE          Path to Caddyfile (default: /etc/caddy/Caddyfile)
-  RELAY_SITE         Target site block name if Caddyfile has multiple allowlists
-  GITRELAY_ENV_FILE  Path to gitrelay env file (default: /etc/gitrelay/gitrelay.env)
-  GITRELAY_BIN       Path to gitrelay binary (default: /usr/local/bin/gitrelay)
-  CADDY_BIN          Caddy binary (default: caddy or /usr/local/bin/caddy)
-  SYSTEMCTL_BIN      systemctl binary (default: systemctl)
-  JOURNALCTL_BIN     journalctl binary (default: journalctl)
-  SS_BIN             ss binary (default: ss)
-  CURL_BIN           curl binary (default: curl)
+  CADDYFILE             Path to Caddyfile (default: /etc/caddy/Caddyfile)
+  RELAY_SITE            Target site block name if Caddyfile has multiple allowlists
+  GITRELAY_ENV_FILE     Path to gitrelay env file (default: /etc/gitrelay/gitrelay.env)
+  GITRELAY_BIN          Path to gitrelay binary (default: /usr/local/bin/gitrelay)
+  CADDY_BIN             Caddy binary (default: caddy or /usr/local/bin/caddy)
+  SYSTEMCTL_BIN         systemctl binary (default: systemctl)
+  JOURNALCTL_BIN        journalctl binary (default: journalctl)
+  SS_BIN                ss binary (default: ss)
+  CURL_BIN              curl binary (default: curl)
+  SHA256SUM_BIN         sha256sum binary (default: sha256sum)
+  UNAME_BIN             uname binary (default: uname)
+  INSTALL_BIN           install binary (default: install)
+  FLOCK_BIN             flock binary (default: flock)
+  HEALTHCHECK_ATTEMPTS  Healthcheck poll attempts after restart (default: 20)
+  HEALTHCHECK_INTERVAL  Seconds between healthcheck attempts (default: 0.5)
 EOF
 }
 
@@ -45,6 +63,12 @@ SYSTEMCTL_CMD="${SYSTEMCTL_BIN:-systemctl}"
 JOURNALCTL_CMD="${JOURNALCTL_BIN:-journalctl}"
 SS_CMD="${SS_BIN:-ss}"
 CURL_CMD="${CURL_BIN:-curl}"
+SHA256SUM_CMD="${SHA256SUM_BIN:-sha256sum}"
+UNAME_CMD="${UNAME_BIN:-uname}"
+INSTALL_CMD="${INSTALL_BIN:-install}"
+FLOCK_CMD="${FLOCK_BIN:-flock}"
+HC_ATTEMPTS="${HEALTHCHECK_ATTEMPTS:-20}"
+HC_INTERVAL="${HEALTHCHECK_INTERVAL:-0.5}"
 
 readonly AWK_IPV4_HELPERS='
   function is_digits(s) {
@@ -862,6 +886,709 @@ cmd_status() {
   return 0
 }
 
+resolve_validated_listen_addr() {
+  if [[ -e "$ENV_FILE" && ! -r "$ENV_FILE" ]]; then
+    echo "error: env file not readable: ${ENV_FILE}" >&2
+    return 1
+  fi
+  local listen_addr
+  listen_addr="$(resolve_listen_addr)"
+  if ! validate_loopback_listen_addr "$listen_addr"; then
+    echo "error: LISTEN_ADDR is not a valid loopback host:port: ${listen_addr}" >&2
+    return 1
+  fi
+  printf '%s' "$listen_addr"
+}
+
+wait_for_gitrelay_healthy() {
+  local listen_addr="$1"
+  local attempts="$HC_ATTEMPTS"
+  local interval="$HC_INTERVAL"
+  if [[ ! "$attempts" =~ ^[0-9]+$ ]] || (( 10#$attempts <= 0 )); then
+    attempts=20
+  fi
+
+  local ok=0
+  local i
+  for (( i = 1; i <= 10#$attempts; i++ )); do
+    if LISTEN_ADDR="$listen_addr" "$BIN_PATH" healthcheck >/dev/null 2>&1; then
+      ok=1
+      break
+    fi
+    if (( i < 10#$attempts )); then
+      sleep "$interval"
+    fi
+  done
+
+  if (( ok != 1 )); then
+    echo "error: gitrelay healthcheck (${listen_addr}) failed after ${attempts} attempts" >&2
+    return 1
+  fi
+  if ! "$SYSTEMCTL_CMD" is-active --quiet gitrelay; then
+    echo "error: gitrelay service is not active after restart" >&2
+    return 1
+  fi
+  return 0
+}
+
+atomic_install_bin() {
+  local src="$1"
+  local dst="$2"
+  local dst_dir
+  dst_dir="$(dirname "$dst")"
+  mkdir -p "$dst_dir"
+  local tmp_dst
+  tmp_dst="$(mktemp "${dst}.tmp.XXXXXX")"
+  if ! "$INSTALL_CMD" -m 0755 "$src" "$tmp_dst"; then
+    rm -f "$tmp_dst"
+    return 1
+  fi
+  if ! mv -f "$tmp_dst" "$dst"; then
+    rm -f "$tmp_dst"
+    return 1
+  fi
+  return 0
+}
+
+cmd_upgrade() {
+  local version="$1"
+  local base_url="$2"
+  local no_rollback="$3"
+
+  if [[ -z "$version" ]] || [[ "$version" =~ [[:space:]/\\] ]] || [[ "$version" == *".."* ]]; then
+    echo "error: invalid version '${version}'" >&2
+    return 1
+  fi
+
+  local listen_addr
+  if ! listen_addr="$(resolve_validated_listen_addr)"; then
+    return 1
+  fi
+
+  local machine arch
+  machine="$("$UNAME_CMD" -m)"
+  case "$machine" in
+    x86_64) arch="amd64" ;;
+    aarch64) arch="arm64" ;;
+    *)
+      echo "error: unsupported architecture: ${machine}" >&2
+      return 1
+      ;;
+  esac
+
+  local bin_name="gitrelay-linux-${arch}"
+  if [[ -z "$base_url" ]]; then
+    base_url="https://github.com/staryxchen/gitrelay/releases/download/${version}"
+  else
+    base_url="${base_url%/}"
+  fi
+
+  local tmp_dir=""
+  cleanup_upgrade() {
+    if [[ -n "$tmp_dir" ]]; then
+      rm -rf "$tmp_dir"
+    fi
+    trap - RETURN
+  }
+  trap cleanup_upgrade RETURN
+
+  tmp_dir="$(mktemp -d)"
+
+  if ! "$CURL_CMD" -fsSL -o "${tmp_dir}/${bin_name}" "${base_url}/${bin_name}"; then
+    echo "error: failed to download ${base_url}/${bin_name}" >&2
+    return 1
+  fi
+  if ! "$CURL_CMD" -fsSL -o "${tmp_dir}/SHA256SUMS" "${base_url}/SHA256SUMS"; then
+    echo "error: failed to download ${base_url}/SHA256SUMS" >&2
+    return 1
+  fi
+
+  local checksum_line
+  if ! checksum_line="$(awk -v bin="$bin_name" '
+    $2 == bin || $2 == "*" bin { line = $0; n++ }
+    END { if (n == 1) print line; else exit 1 }
+  ' "${tmp_dir}/SHA256SUMS")"; then
+    echo "error: SHA256SUMS does not contain a unique entry for ${bin_name}" >&2
+    return 1
+  fi
+
+  if ! (cd "$tmp_dir" && printf '%s\n' "$checksum_line" | "$SHA256SUM_CMD" -c - >/dev/null 2>&1); then
+    echo "error: SHA256 checksum verification failed for ${bin_name}" >&2
+    return 1
+  fi
+
+  chmod 0755 "${tmp_dir}/${bin_name}"
+  local new_version=""
+  if ! new_version="$("${tmp_dir}/${bin_name}" --version 2>&1)"; then
+    echo "error: downloaded binary failed --version check: ${new_version}" >&2
+    return 1
+  fi
+  IFS= read -r new_version <<< "$new_version"
+  new_version="${new_version%$'\r'}"
+
+  local backup_path="${BIN_PATH}.bak"
+  local had_backup=false
+  if [[ -f "$BIN_PATH" ]]; then
+    if ! atomic_install_bin "$BIN_PATH" "$backup_path"; then
+      echo "error: failed to back up ${BIN_PATH} to ${backup_path}" >&2
+      return 1
+    fi
+    had_backup=true
+  fi
+
+  if ! atomic_install_bin "${tmp_dir}/${bin_name}" "$BIN_PATH"; then
+    echo "error: failed to install new binary to ${BIN_PATH}" >&2
+    return 1
+  fi
+
+  local upgrade_ok=true
+  if ! "$SYSTEMCTL_CMD" restart gitrelay; then
+    echo "error: systemctl restart gitrelay failed" >&2
+    upgrade_ok=false
+  elif ! wait_for_gitrelay_healthy "$listen_addr"; then
+    upgrade_ok=false
+  fi
+
+  if [[ "$upgrade_ok" == false ]]; then
+    if [[ "$no_rollback" == true ]]; then
+      echo "error: upgrade verification failed (--no-rollback set; binary left at ${BIN_PATH})" >&2
+      return 1
+    fi
+    if [[ "$had_backup" == true && -f "$backup_path" ]]; then
+      echo "warn: upgrade verification failed; rolling back to ${backup_path}" >&2
+      if atomic_install_bin "$backup_path" "$BIN_PATH" \
+        && "$SYSTEMCTL_CMD" restart gitrelay \
+        && wait_for_gitrelay_healthy "$listen_addr"; then
+        echo "warn: rollback to ${backup_path} succeeded and gitrelay is healthy" >&2
+      else
+        echo "error: automatic rollback from ${backup_path} failed; manual intervention required" >&2
+      fi
+    else
+      echo "error: upgrade verification failed and no previous binary backup exists" >&2
+    fi
+    return 1
+  fi
+
+  printf 'upgraded: %s (%s)\n' "$BIN_PATH" "$new_version"
+  return 0
+}
+
+cmd_rollback() {
+  local backup_path="${BIN_PATH}.bak"
+  if [[ ! -f "$backup_path" || ! -r "$backup_path" ]]; then
+    echo "error: backup binary not found or not readable: ${backup_path}" >&2
+    return 1
+  fi
+
+  local listen_addr
+  if ! listen_addr="$(resolve_validated_listen_addr)"; then
+    return 1
+  fi
+
+  if ! atomic_install_bin "$backup_path" "$BIN_PATH"; then
+    echo "error: failed to restore ${backup_path} to ${BIN_PATH}" >&2
+    return 1
+  fi
+
+  if ! "$SYSTEMCTL_CMD" restart gitrelay; then
+    echo "error: systemctl restart gitrelay failed during rollback" >&2
+    return 1
+  fi
+
+  if ! wait_for_gitrelay_healthy "$listen_addr"; then
+    return 1
+  fi
+
+  local restored_version=""
+  if restored_version="$("$BIN_PATH" --version 2>/dev/null)" && [[ -n "$restored_version" ]]; then
+    IFS= read -r restored_version <<< "$restored_version"
+    restored_version="${restored_version%$'\r'}"
+    printf 'rolled back: %s (%s)\n' "$BIN_PATH" "$restored_version"
+  else
+    printf 'rolled back: %s\n' "$BIN_PATH"
+  fi
+  return 0
+}
+
+read_env_feature_state() {
+  local file="$1"
+  if [[ ! -f "$file" ]]; then
+    printf 'false\tfalse\t134217728\tfalse\tfalse\t0\t0\t0\t0\t0\n'
+    return 0
+  fi
+  awk '
+    function parse_go_bool(v) {
+      if (v == "1" || v == "t" || v == "T" || v == "true" || v == "TRUE" || v == "True") return "true"
+      if (v == "0" || v == "f" || v == "F" || v == "false" || v == "FALSE" || v == "False") return "false"
+      return "invalid"
+    }
+    function strip_quotes(v) {
+      sub(/[ \t]+$/, "", v)
+      if (length(v) >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "'"'"'" && substr(v, length(v), 1) == "'"'"'"))) {
+        v = substr(v, 2, length(v) - 2)
+      }
+      return v
+    }
+    BEGIN {
+      bkeys[1] = "ENABLE_AUTH_PASSTHROUGH"
+      bkeys[2] = "ENABLE_PUSH"
+      bkeys[3] = "ENABLE_RELEASE_DOWNLOAD"
+      bkeys[4] = "ENABLE_ARCHIVE_DOWNLOAD"
+      for (i = 1; i <= 4; i++) {
+        bseen[bkeys[i]] = 0
+        braw[bkeys[i]] = ""
+      }
+      pmax_seen = 0
+      pmax_raw = ""
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^[ \t]+/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") next
+      sub(/^export[ \t]+/, "", line)
+      for (i = 1; i <= 4; i++) {
+        k = bkeys[i]
+        prefix = k "="
+        if (substr(line, 1, length(prefix)) == prefix) {
+          bseen[k] = 1
+          braw[k] = strip_quotes(substr(line, length(prefix) + 1))
+          next
+        }
+      }
+      if (substr(line, 1, 19) == "GIT_PUSH_MAX_BYTES=") {
+        pmax_seen = 1
+        pmax_raw = strip_quotes(substr(line, 20))
+      }
+    }
+    END {
+      for (i = 1; i <= 4; i++) {
+        k = bkeys[i]
+        bval[k] = (bseen[k] ? parse_go_bool(braw[k]) : "false")
+      }
+      pmax_val = (pmax_seen ? pmax_raw : "134217728")
+      printf "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\n", \
+        bval["ENABLE_AUTH_PASSTHROUGH"], bval["ENABLE_PUSH"], pmax_val, \
+        bval["ENABLE_RELEASE_DOWNLOAD"], bval["ENABLE_ARCHIVE_DOWNLOAD"], \
+        bseen["ENABLE_AUTH_PASSTHROUGH"], bseen["ENABLE_PUSH"], pmax_seen, \
+        bseen["ENABLE_RELEASE_DOWNLOAD"], bseen["ENABLE_ARCHIVE_DOWNLOAD"]
+    }
+  ' "$file"
+}
+
+validate_push_max_bytes() {
+  local val="$1"
+  awk -v v="$val" '
+    BEGIN {
+      if (v !~ /^[0-9]+$/) exit 1
+      if (length(v) > 10) exit 1
+      n = v + 0
+      if (n < 1 || n > 1073741824) exit 1
+      exit 0
+    }
+  '
+}
+
+validate_caddy_log_redaction() {
+  if [[ ! -r "$CADDYFILE_PATH" ]]; then
+    echo "error: Caddyfile not readable: ${CADDYFILE_PATH} (pass --skip-caddy-check for non-Caddy proxies)" >&2
+    return 1
+  fi
+  if ! command -v "$CADDY_CMD" >/dev/null 2>&1 && [[ ! -x "$CADDY_CMD" ]]; then
+    echo "error: caddy binary not found: ${CADDY_CMD} (pass --skip-caddy-check for non-Caddy proxies)" >&2
+    return 1
+  fi
+
+  local validate_err
+  if ! validate_err="$("$CADDY_CMD" validate --config "$CADDYFILE_PATH" --adapter caddyfile 2>&1)"; then
+    echo "error: caddy validate failed for ${CADDYFILE_PATH}:" >&2
+    echo "$validate_err" >&2
+    return 1
+  fi
+
+  local adapted_json
+  if ! adapted_json="$("$CADDY_CMD" adapt --config "$CADDYFILE_PATH" --adapter caddyfile 2>&1)"; then
+    echo "error: caddy adapt failed for ${CADDYFILE_PATH}:" >&2
+    echo "$adapted_json" >&2
+    return 1
+  fi
+
+  local check_err
+  if ! check_err="$(awk '
+    function check_header_delete(json, header,    pat, pos, rest, close_pos, obj) {
+      pat = "\"" header "\":{"
+      pos = index(json, pat)
+      while (pos > 0) {
+        rest = substr(json, pos + length(pat))
+        close_pos = index(rest, "}")
+        if (close_pos == 0) return 0
+        obj = substr(rest, 1, close_pos - 1)
+        if (index(obj, "\"filter\":\"delete\"") > 0) return 1
+        rest = substr(rest, close_pos + 1)
+        pos = index(rest, pat)
+      }
+      return 0
+    }
+    {
+      raw = raw $0 "\n"
+    }
+    END {
+      in_str = 0
+      esc = 0
+      compact = ""
+      n = length(raw)
+      for (i = 1; i <= n; i++) {
+        ch = substr(raw, i, 1)
+        if (in_str) {
+          compact = compact ch
+          if (esc) {
+            esc = 0
+          } else if (ch == "\\") {
+            esc = 1
+          } else if (ch == "\"") {
+            in_str = 0
+          }
+        } else {
+          if (ch == "\"") {
+            in_str = 1
+            compact = compact ch
+          } else if (ch != " " && ch != "\t" && ch != "\n" && ch != "\r") {
+            compact = compact ch
+          }
+        }
+      }
+      gsub(/\\u003[eE]/, ">", compact)
+
+      if (index(compact, "\"log_credentials\":true") > 0) {
+        print "Caddy config enables log_credentials=true; disable it before enabling auth passthrough"
+        exit 1
+      }
+      if (index(compact, "\"format\":\"filter\"") == 0) {
+        print "Caddy config is missing a log `format filter` encoder (see deploy/gitrelay.caddy)"
+        exit 1
+      }
+
+      req[1] = "request>headers>Authorization"
+      req[2] = "request>headers>Cookie"
+      req[3] = "request>headers>Proxy-Authorization"
+      req[4] = "resp_headers>Set-Cookie"
+      missing = ""
+      for (i = 1; i <= 4; i++) {
+        if (!check_header_delete(compact, req[i])) {
+          missing = (missing == "" ? req[i] : missing ", " req[i])
+        }
+      }
+      if (missing != "") {
+        print "Caddy log filter does not delete required headers: " missing
+        exit 1
+      }
+      exit 0
+    }
+  ' <<< "$adapted_json")"; then
+    echo "error: Caddy log redaction check failed: ${check_err}" >&2
+    return 1
+  fi
+  return 0
+}
+
+update_env_file_keys() {
+  local src_file="$1"
+  local kv_spec="$2"
+  awk -v kv_spec="$kv_spec" '
+    BEGIN {
+      n_updates = split(kv_spec, pairs, "\n")
+      u_count = 0
+      for (i = 1; i <= n_updates; i++) {
+        if (pairs[i] == "") continue
+        eq = index(pairs[i], "=")
+        if (eq <= 1) continue
+        u_count++
+        ukey[u_count] = substr(pairs[i], 1, eq - 1)
+        uval[u_count] = substr(pairs[i], eq + 1)
+        is_target[ukey[u_count]] = u_count
+        last_line[ukey[u_count]] = 0
+      }
+    }
+    {
+      lines[NR] = $0
+      raw = $0
+      sub(/\r$/, "", raw)
+      trimmed = raw
+      sub(/^[ \t]+/, "", trimmed)
+      if (trimmed == "" || substr(trimmed, 1, 1) == "#" || substr(trimmed, 1, 1) == ";") next
+      sub(/^export[ \t]+/, "", trimmed)
+      eq = index(trimmed, "=")
+      if (eq > 1) {
+        k = substr(trimmed, 1, eq - 1)
+        if (k in is_target) {
+          line_key[NR] = k
+          last_line[k] = NR
+        }
+      }
+    }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (i in line_key) {
+          k = line_key[i]
+          if (last_line[k] == i) {
+            idx = is_target[k]
+            print k "=" uval[idx]
+          }
+        } else {
+          print lines[i]
+        }
+      }
+      for (i = 1; i <= u_count; i++) {
+        k = ukey[i]
+        if (last_line[k] == 0) {
+          print k "=" uval[i]
+        }
+      }
+    }
+  ' "$src_file"
+}
+
+verify_startup_log_flags() {
+  local exp_auth="$1"
+  local exp_push="$2"
+  local exp_rel="$3"
+  local exp_arc="$4"
+
+  if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
+    printf '[WARN] journalctl command not found; skipped startup log verification\n'
+    return 0
+  fi
+
+  local j_out
+  if ! j_out="$("$JOURNALCTL_CMD" -u gitrelay -n 50 --no-pager -o cat 2>/dev/null)"; then
+    printf '[WARN] failed to read journalctl; skipped startup log verification\n'
+    return 0
+  fi
+
+  local started_line
+  started_line="$(grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true)"
+  if [[ -z "$started_line" ]]; then
+    printf '[WARN] no "service started" entry found in recent journalctl output\n'
+    return 0
+  fi
+
+  local mismatches=""
+  if [[ "$started_line" != *"\"auth_passthrough\":${exp_auth}"* ]]; then
+    mismatches="${mismatches} auth_passthrough(expected=${exp_auth})"
+  fi
+  if [[ "$started_line" != *"\"push_enabled\":${exp_push}"* ]]; then
+    mismatches="${mismatches} push_enabled(expected=${exp_push})"
+  fi
+  if [[ "$started_line" != *"\"release_download_enabled\":${exp_rel}"* ]]; then
+    mismatches="${mismatches} release_download_enabled(expected=${exp_rel})"
+  fi
+  if [[ "$started_line" != *"\"archive_download_enabled\":${exp_arc}"* ]]; then
+    mismatches="${mismatches} archive_download_enabled(expected=${exp_arc})"
+  fi
+
+  if [[ -n "$mismatches" ]]; then
+    echo "error: startup log flags do not match expected state:${mismatches}" >&2
+    return 1
+  fi
+
+  printf '[OK] startup log verified: auth_passthrough=%s push_enabled=%s release_download_enabled=%s archive_download_enabled=%s\n' \
+    "$exp_auth" "$exp_push" "$exp_rel" "$exp_arc"
+  return 0
+}
+
+cmd_feature_list() {
+  if [[ -e "$ENV_FILE" && ! -r "$ENV_FILE" ]]; then
+    echo "error: env file not readable: ${ENV_FILE}" >&2
+    return 1
+  fi
+
+  local state_line
+  state_line="$(read_env_feature_state "$ENV_FILE")"
+  local v_auth v_push v_pmax v_rel v_arc s_auth s_push s_pmax s_rel s_arc
+  IFS=$'\t' read -r v_auth v_push v_pmax v_rel v_arc s_auth s_push s_pmax s_rel s_arc <<< "$state_line"
+
+  local keys=("ENABLE_AUTH_PASSTHROUGH" "ENABLE_PUSH" "GIT_PUSH_MAX_BYTES" "ENABLE_RELEASE_DOWNLOAD" "ENABLE_ARCHIVE_DOWNLOAD")
+  local vals=("$v_auth" "$v_push" "$v_pmax" "$v_rel" "$v_arc")
+  local seens=("$s_auth" "$s_push" "$s_pmax" "$s_rel" "$s_arc")
+  local i
+  for i in 0 1 2 3 4; do
+    if [[ "${seens[$i]}" == "1" ]]; then
+      printf '%s=%s\n' "${keys[$i]}" "${vals[$i]}"
+    else
+      printf '%s=%s (default)\n' "${keys[$i]}" "${vals[$i]}"
+    fi
+  done
+  return 0
+}
+
+cmd_feature_modify() {
+  local action="$1"
+  local feature_name="$2"
+  local push_max_bytes="$3"
+  local with_auth_passthrough="$4"
+  local skip_caddy_check="$5"
+
+  local target_key=""
+  case "$feature_name" in
+    auth-passthrough) target_key="ENABLE_AUTH_PASSTHROUGH" ;;
+    push) target_key="ENABLE_PUSH" ;;
+    release-download) target_key="ENABLE_RELEASE_DOWNLOAD" ;;
+    archive-download) target_key="ENABLE_ARCHIVE_DOWNLOAD" ;;
+    *)
+      echo "error: unknown feature '${feature_name}' (expected: auth-passthrough, push, release-download, archive-download)" >&2
+      return 1
+      ;;
+  esac
+
+  if [[ -n "$push_max_bytes" ]]; then
+    if [[ "$action" != "enable" || "$feature_name" != "push" ]]; then
+      echo "error: --push-max-bytes is only valid with 'feature enable push'" >&2
+      return 1
+    fi
+    if ! validate_push_max_bytes "$push_max_bytes"; then
+      echo "error: --push-max-bytes must be an integer from 1 to 1073741824, got '${push_max_bytes}'" >&2
+      return 1
+    fi
+  fi
+
+  if [[ "$with_auth_passthrough" == true ]] && [[ "$action" != "enable" || "$feature_name" != "push" ]]; then
+    echo "error: --with-auth-passthrough is only valid with 'feature enable push'" >&2
+    return 1
+  fi
+
+  if [[ "$skip_caddy_check" == true ]] && [[ "$action" != "enable" || ( "$feature_name" != "auth-passthrough" && "$feature_name" != "push" ) ]]; then
+    echo "error: --skip-caddy-check is only valid with 'feature enable auth-passthrough' or 'feature enable push'" >&2
+    return 1
+  fi
+
+  local listen_addr
+  if ! listen_addr="$(resolve_validated_listen_addr)"; then
+    return 1
+  fi
+
+  if [[ "$action" == "enable" && ( "$feature_name" == "auth-passthrough" || "$feature_name" == "push" ) ]]; then
+    if [[ "$skip_caddy_check" == false ]]; then
+      if ! validate_caddy_log_redaction; then
+        return 1
+      fi
+    fi
+  fi
+
+  local env_dir
+  env_dir="$(dirname "$ENV_FILE")"
+  mkdir -p "$env_dir"
+
+  if [[ -e "$ENV_FILE" && ( ! -r "$ENV_FILE" || ! -w "$ENV_FILE" ) ]]; then
+    echo "error: env file must be readable and writable: ${ENV_FILE}" >&2
+    return 1
+  fi
+
+  local lock_file="${ENV_FILE}.ops.lock"
+  local lock_acquired=false
+  local tmp_env=""
+  local src_empty=""
+  cleanup_feature() {
+    rm -f "$tmp_env" "$src_empty"
+    if [[ "$lock_acquired" == true ]]; then
+      exec 9>&- 2>/dev/null || true
+    fi
+    trap - RETURN
+  }
+  trap cleanup_feature RETURN
+
+  if command -v "$FLOCK_CMD" >/dev/null 2>&1 || [[ -x "$FLOCK_CMD" ]]; then
+    exec 9>"$lock_file"
+    if ! "$FLOCK_CMD" -w 30 9; then
+      exec 9>&- 2>/dev/null || true
+      echo "error: timed out waiting for lock ${lock_file}" >&2
+      return 1
+    fi
+    lock_acquired=true
+  fi
+
+  local state_line
+  state_line="$(read_env_feature_state "$ENV_FILE")"
+  local cur_auth cur_push _cur_pmax cur_rel cur_arc _s1 _s2 _s3 _s4 _s5
+  IFS=$'\t' read -r cur_auth cur_push _cur_pmax cur_rel cur_arc _s1 _s2 _s3 _s4 _s5 <<< "$state_line"
+
+  local target_val="false"
+  if [[ "$action" == "enable" ]]; then
+    target_val="true"
+  fi
+
+  local exp_auth="$cur_auth"
+  local exp_push="$cur_push"
+  local exp_rel="$cur_rel"
+  local exp_arc="$cur_arc"
+
+  if [[ "$action" == "enable" && "$feature_name" == "push" ]]; then
+    if [[ "$cur_auth" != "true" && "$with_auth_passthrough" == false ]]; then
+      echo "error: enabling push requires ENABLE_AUTH_PASSTHROUGH=true; enable auth-passthrough first or pass --with-auth-passthrough" >&2
+      return 1
+    fi
+  fi
+
+  if [[ "$action" == "disable" && "$feature_name" == "auth-passthrough" ]]; then
+    if [[ "$cur_push" == "true" ]]; then
+      echo "error: cannot disable auth-passthrough while ENABLE_PUSH=true; disable push first" >&2
+      return 1
+    fi
+  fi
+
+  local kv_spec=""
+  if [[ "$action" == "enable" && "$feature_name" == "push" && "$with_auth_passthrough" == true ]]; then
+    kv_spec="ENABLE_AUTH_PASSTHROUGH=true"$'\n'"ENABLE_PUSH=true"
+    exp_auth="true"
+    exp_push="true"
+  else
+    kv_spec="${target_key}=${target_val}"
+    case "$feature_name" in
+      auth-passthrough) exp_auth="$target_val" ;;
+      push) exp_push="$target_val" ;;
+      release-download) exp_rel="$target_val" ;;
+      archive-download) exp_arc="$target_val" ;;
+    esac
+  fi
+
+  if [[ -n "$push_max_bytes" ]]; then
+    kv_spec="${kv_spec}"$'\n'"GIT_PUSH_MAX_BYTES=${push_max_bytes}"
+  fi
+
+  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
+  if [[ -f "$ENV_FILE" ]]; then
+    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
+    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
+    chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
+  else
+    src_empty="$(mktemp)"
+    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env"
+    chmod 0644 "$tmp_env"
+  fi
+
+  mv -f "$tmp_env" "$ENV_FILE"
+  tmp_env=""
+
+  if ! "$SYSTEMCTL_CMD" restart gitrelay; then
+    echo "error: systemctl restart gitrelay failed" >&2
+    return 1
+  fi
+
+  if ! wait_for_gitrelay_healthy "$listen_addr"; then
+    return 1
+  fi
+
+  if ! verify_startup_log_flags "$exp_auth" "$exp_push" "$exp_rel" "$exp_arc"; then
+    return 1
+  fi
+
+  if [[ "$action" == "enable" ]]; then
+    printf 'enabled: %s (%s)\n' "$feature_name" "$ENV_FILE"
+  else
+    printf 'disabled: %s (%s)\n' "$feature_name" "$ENV_FILE"
+  fi
+  return 0
+}
+
 if (( $# == 0 )); then
   usage
   exit 1
@@ -872,7 +1599,7 @@ case "$1" in
     usage
     exit 0
     ;;
-  allow-list|allow-add|allow-remove|status)
+  allow-list|allow-add|allow-remove|status|upgrade|rollback|feature)
     subcmd="$1"
     shift
     ;;
@@ -885,6 +1612,11 @@ esac
 
 do_restart=false
 log_lines=200
+base_url=""
+no_rollback=false
+push_max_bytes=""
+with_auth_passthrough=false
+skip_caddy_check=false
 positional=()
 
 while (( $# > 0 )); do
@@ -929,6 +1661,34 @@ while (( $# > 0 )); do
       log_lines="$2"
       shift 2
       ;;
+    --base-url)
+      if (( $# < 2 )); then
+        echo "error: --base-url requires a URL" >&2
+        exit 1
+      fi
+      base_url="$2"
+      shift 2
+      ;;
+    --no-rollback)
+      no_rollback=true
+      shift
+      ;;
+    --push-max-bytes)
+      if (( $# < 2 )); then
+        echo "error: --push-max-bytes requires a byte count" >&2
+        exit 1
+      fi
+      push_max_bytes="$2"
+      shift 2
+      ;;
+    --with-auth-passthrough)
+      with_auth_passthrough=true
+      shift
+      ;;
+    --skip-caddy-check)
+      skip_caddy_check=true
+      shift
+      ;;
     --restart)
       do_restart=true
       shift
@@ -949,8 +1709,32 @@ while (( $# > 0 )); do
   esac
 done
 
+reject_upgrade_feature_flags() {
+  if [[ -n "$base_url" ]]; then
+    echo "error: --base-url is only valid with upgrade" >&2
+    exit 1
+  fi
+  if [[ "$no_rollback" == true ]]; then
+    echo "error: --no-rollback is only valid with upgrade" >&2
+    exit 1
+  fi
+  if [[ -n "$push_max_bytes" ]]; then
+    echo "error: --push-max-bytes is only valid with feature enable push" >&2
+    exit 1
+  fi
+  if [[ "$with_auth_passthrough" == true ]]; then
+    echo "error: --with-auth-passthrough is only valid with feature enable push" >&2
+    exit 1
+  fi
+  if [[ "$skip_caddy_check" == true ]]; then
+    echo "error: --skip-caddy-check is only valid with feature enable" >&2
+    exit 1
+  fi
+}
+
 case "$subcmd" in
   allow-list)
+    reject_upgrade_feature_flags
     if (( ${#positional[@]} != 0 )); then
       echo "error: allow-list takes no positional arguments" >&2
       exit 1
@@ -962,6 +1746,7 @@ case "$subcmd" in
     cmd_allow_list
     ;;
   allow-add|allow-remove)
+    reject_upgrade_feature_flags
     if (( ${#positional[@]} != 1 )); then
       echo "error: ${subcmd} requires exactly one <IP_OR_CIDR> argument" >&2
       exit 1
@@ -970,6 +1755,7 @@ case "$subcmd" in
     cmd_allow_modify "$action" "${positional[0]}" "$do_restart"
     ;;
   status)
+    reject_upgrade_feature_flags
     if (( ${#positional[@]} != 0 )); then
       echo "error: status takes no positional arguments" >&2
       exit 1
@@ -978,10 +1764,74 @@ case "$subcmd" in
       echo "error: --restart is not valid with status" >&2
       exit 1
     fi
-    if [[ ! "$log_lines" =~ ^[0-9]+$ ]] || (( log_lines <= 0 )); then
+    if [[ ! "$log_lines" =~ ^[0-9]+$ ]] || (( 10#$log_lines <= 0 )); then
       echo "error: --lines must be a positive integer, got '${log_lines}'" >&2
       exit 1
     fi
     cmd_status "$log_lines"
+    ;;
+  upgrade)
+    if [[ "$do_restart" == true ]]; then
+      echo "error: --restart is not valid with upgrade" >&2
+      exit 1
+    fi
+    if [[ -n "$push_max_bytes" || "$with_auth_passthrough" == true || "$skip_caddy_check" == true ]]; then
+      echo "error: feature flags are not valid with upgrade" >&2
+      exit 1
+    fi
+    if (( ${#positional[@]} != 1 )); then
+      echo "error: upgrade requires exactly one <VERSION> argument" >&2
+      exit 1
+    fi
+    cmd_upgrade "${positional[0]}" "$base_url" "$no_rollback"
+    ;;
+  rollback)
+    reject_upgrade_feature_flags
+    if [[ "$do_restart" == true ]]; then
+      echo "error: --restart is not valid with rollback" >&2
+      exit 1
+    fi
+    if (( ${#positional[@]} != 0 )); then
+      echo "error: rollback takes no positional arguments" >&2
+      exit 1
+    fi
+    cmd_rollback
+    ;;
+  feature)
+    if [[ "$do_restart" == true || -n "$base_url" || "$no_rollback" == true ]]; then
+      echo "error: --restart, --base-url, and --no-rollback are not valid with feature" >&2
+      exit 1
+    fi
+    if (( ${#positional[@]} < 1 )); then
+      echo "error: feature requires a subcommand (list, enable, disable)" >&2
+      usage
+      exit 1
+    fi
+    feature_action="${positional[0]}"
+    case "$feature_action" in
+      list)
+        if (( ${#positional[@]} != 1 )); then
+          echo "error: feature list takes no extra arguments" >&2
+          exit 1
+        fi
+        if [[ -n "$push_max_bytes" || "$with_auth_passthrough" == true || "$skip_caddy_check" == true ]]; then
+          echo "error: --push-max-bytes, --with-auth-passthrough, and --skip-caddy-check are not valid with feature list" >&2
+          exit 1
+        fi
+        cmd_feature_list
+        ;;
+      enable|disable)
+        if (( ${#positional[@]} != 2 )); then
+          echo "error: feature ${feature_action} requires exactly one <NAME> argument" >&2
+          exit 1
+        fi
+        cmd_feature_modify "$feature_action" "${positional[1]}" "$push_max_bytes" "$with_auth_passthrough" "$skip_caddy_check"
+        ;;
+      *)
+        echo "error: unknown feature action '${feature_action}' (expected: list, enable, disable)" >&2
+        usage
+        exit 1
+        ;;
+    esac
     ;;
 esac

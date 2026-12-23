@@ -113,12 +113,27 @@ journalctl --disk-usage
 
 ## 4. 从 GitHub Release 校验、升级与回滚
 
-无 Go 环境的 Linux 服务器可直接下载 GitHub Release 静态二进制完成原地升级：
-
-1. 指定版本 `VERSION`（正式版填 `v0.1.0` 等标签，每日构建填 `nightly`），映射当前架构并下载二进制与 `SHA256SUMS`：
+无 Go 环境的 Linux 服务器推荐直接使用 `scripts/ops.sh` 完成原地升级与回滚：
 
 ```sh
-VERSION="v0.1.0"
+# 升级到正式版本或每日构建
+./scripts/ops.sh upgrade v0.2.0
+./scripts/ops.sh upgrade nightly
+
+# 如需回滚到升级前自动备份的 /usr/local/bin/gitrelay.bak
+./scripts/ops.sh rollback
+```
+
+- `upgrade` 会自动映射当前架构（`x86_64` → `amd64`、`aarch64` → `arm64`），下载 `gitrelay-linux-<arch>` 与 `SHA256SUMS` 到临时目录并校验单条匹配摘要，对新二进制预检 `--version`，将旧二进制备份为 `/usr/local/bin/gitrelay.bak`，通过同文件系统 `install` + `mv -f` 原子替换（避免运行中进程触发 `ETXTBSY`），重启 `gitrelay` 并按 `/etc/gitrelay/gitrelay.env` 中的回环 `LISTEN_ADDR` 最多轮询 20 次 `healthcheck` 与 `systemctl is-active`。
+- 若重启或健康检查失败，默认自动原子回滚到 `/usr/local/bin/gitrelay.bak` 并重新拉起服务，随后以非 `0` 退出码返回（传入 `--no-rollback` 可关闭自动回滚）。路径与下载地址可通过 `--bin`、`--env-file`、`--base-url` 覆盖。
+- `rollback` 从 `/usr/local/bin/gitrelay.bak` 原子恢复二进制，重启服务并校验 `healthcheck` 与 `systemctl is-active`。
+
+### 4.1 手工步骤（无 ops.sh 或需 `gh attestation` 校验时）
+
+如需在替换前额外使用 GitHub CLI（`gh`）校验 SLSA 构建来源证明，或在不依赖 `ops.sh` 的环境中手工操作：
+
+```sh
+VERSION="v0.2.0"
 case "$(uname -m)" in
   x86_64) ARCH="amd64" ;;
   aarch64) ARCH="arm64" ;;
@@ -130,83 +145,68 @@ TMP_DIR="$(mktemp -d)"
 
 curl -fsSL -o "${TMP_DIR}/${BIN}" "${BASE_URL}/${BIN}"
 curl -fsSL -o "${TMP_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
-```
 
-2. 优先使用 GitHub CLI（`gh`）校验二进制的 SLSA 构建来源证明（确认构建来自 `staryxchen/gitrelay` 官方工作流）：
-
-```sh
-gh attestation verify "${TMP_DIR}/${BIN}" --repo staryxchen/gitrelay
-```
-
-若当前环境未安装 `gh`（或需要额外核对下载完整性），可使用同次发布的 `SHA256SUMS` 作为回退校验（文件包含 `amd64` 与 `arm64` 两个条目，精确提取当前架构单行后校验）：
-
-```sh
-(
+# 优先用 gh 校验 SLSA 来源；无 gh 时用 SHA256SUMS 校验当前架构单条记录
+gh attestation verify "${TMP_DIR}/${BIN}" --repo staryxchen/gitrelay || (
   cd "${TMP_DIR}" &&
   awk -v bin="${BIN}" '$2 == bin || $2 == "*" bin { line = $0; n++ } END { if (n == 1) print line; else exit 1 }' SHA256SUMS | sha256sum -c -
 )
-```
 
-3. 升级前不要对早期无 `--version` 支持的旧二进制运行该参数，只对刚校验通过的新二进制预检版本输出：
-
-```sh
 chmod 0755 "${TMP_DIR}/${BIN}"
 "${TMP_DIR}/${BIN}" --version
-```
-
-4. 备份旧二进制，再用同文件系统内 `install` + `mv -f` 原子替换 `/usr/local/bin/gitrelay`（避免直接覆盖运行中进程触发 `ETXTBSY`）：
-
-```sh
-if [ -f /usr/local/bin/gitrelay ]; then
-  install -m 0755 /usr/local/bin/gitrelay /usr/local/bin/gitrelay.bak
-fi
+[ -f /usr/local/bin/gitrelay ] && install -m 0755 /usr/local/bin/gitrelay /usr/local/bin/gitrelay.bak
 install -m 0755 "${TMP_DIR}/${BIN}" /usr/local/bin/gitrelay.new
 mv -f /usr/local/bin/gitrelay.new /usr/local/bin/gitrelay
-```
-
-5. `gitrelay.service` 使用 `Type=simple`，`systemctl restart gitrelay` 会在监听绑定前返回。重启后核对版本并轮询健康检查，确认通过再清理临时目录：
-
-```sh
 systemctl restart gitrelay
-/usr/local/bin/gitrelay --version
-(
-  if [ -f /etc/gitrelay/gitrelay.env ]; then set -a; . /etc/gitrelay/gitrelay.env; fi
-  ok=0
-  for _ in $(seq 1 20); do
-    if /usr/local/bin/gitrelay healthcheck; then ok=1; break; fi
-    sleep 0.5
-  done
-  [ "$ok" -eq 1 ]
-)
-systemctl is-active --quiet gitrelay
+/usr/local/bin/gitrelay healthcheck && systemctl is-active --quiet gitrelay
 rm -rf "${TMP_DIR}"
 ```
 
-6. 若升级后验证失败，用备份文件原子回滚并重启：
+手工回滚：
 
 ```sh
 install -m 0755 /usr/local/bin/gitrelay.bak /usr/local/bin/gitrelay.rollback
 mv -f /usr/local/bin/gitrelay.rollback /usr/local/bin/gitrelay
 systemctl restart gitrelay
-(
-  if [ -f /etc/gitrelay/gitrelay.env ]; then set -a; . /etc/gitrelay/gitrelay.env; fi
-  ok=0
-  for _ in $(seq 1 20); do
-    if /usr/local/bin/gitrelay healthcheck; then ok=1; break; fi
-    sleep 0.5
-  done
-  [ "$ok" -eq 1 ]
-)
-systemctl is-active --quiet gitrelay
+/usr/local/bin/gitrelay healthcheck && systemctl is-active --quiet gitrelay
 ```
 
 ## 5. 开启可选能力（私密仓库、git push、Release 与 Archive 下载）
 
 `gitrelay` 默认剥离所有认证头、拒绝 `git-receive-pack` 且拒绝 Release 与 Archive 路径，也不在服务端保存任何 GitHub PAT（决策取舍见 [ADR-5](design.md#adr-5-零服务端凭据原则与标准-http-认证透传)、[ADR-9](design.md#adr-9-可选打开-git-push-且重定向保持只读)、[ADR-10](design.md#adr-10-可选开启公开-github-release-资产流式下载加速) 与 [ADR-11](design.md#adr-11-可选开启公开-github-archive-源码包流式下载加速)）。客户端配置见 [客户端使用指南](client.md)。
 
-### 5.1 核查宿主机 Caddy 日志脱敏
+### 5.1 用 ops.sh 管理可选能力（推荐）
 
-开启凭据透传或推送前，先确认 `/etc/caddy/Caddyfile` 已包含 `deploy/gitrelay.caddy` 中的 `format filter` 规则，并检查 `caddy adapt` 结果：
+使用 `scripts/ops.sh feature` 查看或切换可选开关，无需手工编辑 `/etc/gitrelay/gitrelay.env`：
+
+```sh
+# 查看当前生效的开关与默认值
+./scripts/ops.sh feature list
+
+# 开启私密仓库凭据透传（自动校验 Caddy 日志脱敏配置）
+./scripts/ops.sh feature enable auth-passthrough
+
+# 开启 git push（若尚未开启凭据透传，可附带 --with-auth-passthrough；可选调整推送上限）
+./scripts/ops.sh feature enable push --with-auth-passthrough --push-max-bytes 134217728
+
+# 开启公开 Release 资产流式下载（独立于凭据透传，绝不转发 Authorization / Cookie）
+./scripts/ops.sh feature enable release-download
+
+# 开启公开 Archive 源码包流式下载（.tar.gz / .zip，独立于凭据透传）
+./scripts/ops.sh feature enable archive-download
+
+# 关闭指定能力（关闭 auth-passthrough 前需先关闭 push）
+./scripts/ops.sh feature disable push
+./scripts/ops.sh feature disable auth-passthrough
+```
+
+- `feature enable` 与 `feature disable` 在 `flock` 锁保护下原位更新 `/etc/gitrelay/gitrelay.env`（目录不存在时自动创建），保留注释与无关配置，原子替换并保持原文件权限，随后重启 `gitrelay`、轮询 `healthcheck` 并核对 `journalctl` 启动日志中的生效开关。
+- 开启 `auth-passthrough` 或 `push` 前，脚本会自动执行 `caddy validate` 与 `caddy adapt`，确认未开启 `"log_credentials": true` 且 `format filter` 已删除 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`。若使用 Nginx 等非 Caddy 反代，确认反代日志已脱敏后可显式传入 `--skip-caddy-check`。
+- 依赖与边界校验：`feature enable push` 要求 `ENABLE_AUTH_PASSTHROUGH=true`（已开启或同时传入 `--with-auth-passthrough`）；`feature disable auth-passthrough` 在 `ENABLE_PUSH=true` 时拒绝执行；`--push-max-bytes` 校验范围为 `1` 到 `1073741824`（1 GiB）。
+
+### 5.2 手工核查 Caddy 脱敏与编辑环境变量（回退方案）
+
+如需手工检查 Caddy 日志脱敏配置：
 
 ```sh
 caddy validate --config /etc/caddy/Caddyfile
@@ -215,84 +215,10 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 
 核对两项关键条件：
 
-- 全局 `apps.http.servers` 未启用 `"log_credentials": true`。站点块内的 `format filter` 只作用于 `http.log.access`，而上游连接失败写入 `http.log.error` 时依赖该项保持关闭以将 `Authorization` 与 `Cookie` 替换为 `REDACTED`。
+- 全局 `apps.http.servers` 未启用 `"log_credentials": true`（避免上游错误写入 `http.log.error` 时泄漏凭据）。
 - 站点日志编码器使用 `filter` 并包含 `wrap: json`，且将 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`（JSON 输出中 `>` 转义为 `\u003e`）全部设为 `delete`。
 
-校验无误后执行 `systemctl reload caddy` 并确认运行状态正常（若存在 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。
-
-### 5.2 开启私密仓库凭据透传
-
-完成 5.1 节后，在 `/etc/gitrelay/gitrelay.env` 启用 `ENABLE_AUTH_PASSTHROUGH=true` 并重启服务：
-
-```sh
-mkdir -p /etc/gitrelay
-touch /etc/gitrelay/gitrelay.env
-if grep -q '^ENABLE_AUTH_PASSTHROUGH=' /etc/gitrelay/gitrelay.env; then
-  sed -i 's/^ENABLE_AUTH_PASSTHROUGH=.*/ENABLE_AUTH_PASSTHROUGH=true/' /etc/gitrelay/gitrelay.env
-else
-  echo 'ENABLE_AUTH_PASSTHROUGH=true' >> /etc/gitrelay/gitrelay.env
-fi
-systemctl restart gitrelay
-./scripts/ops.sh status
-```
-
-确认输出中的 `[OK] features:` 包含 `auth_passthrough=true`。此时只允许拉取与克隆私密仓库，`git push` 仍返回 `403`。
-
-### 5.3 开启 git push
-
-仅当 `ENABLE_AUTH_PASSTHROUGH=true` 且 `ENABLE_PUSH=true` 时放行 `git-receive-pack`；若仅开启 `ENABLE_PUSH=true` 而未打开认证透传，进程拒绝启动并报错 `ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true`。推送请求体上限由 `GIT_PUSH_MAX_BYTES` 控制（默认 128 MiB，最大 1 GiB，超限返回 `413`）。
-
-完成 5.1 节后更新 `/etc/gitrelay/gitrelay.env` 并核对运行状态：
-
-```sh
-mkdir -p /etc/gitrelay
-touch /etc/gitrelay/gitrelay.env
-grep -q '^ENABLE_AUTH_PASSTHROUGH=' /etc/gitrelay/gitrelay.env || echo 'ENABLE_AUTH_PASSTHROUGH=true' >> /etc/gitrelay/gitrelay.env
-grep -q '^ENABLE_PUSH=' /etc/gitrelay/gitrelay.env || echo 'ENABLE_PUSH=true' >> /etc/gitrelay/gitrelay.env
-grep -q '^GIT_PUSH_MAX_BYTES=' /etc/gitrelay/gitrelay.env || echo 'GIT_PUSH_MAX_BYTES=134217728' >> /etc/gitrelay/gitrelay.env
-sed -i 's/^ENABLE_AUTH_PASSTHROUGH=.*/ENABLE_AUTH_PASSTHROUGH=true/' /etc/gitrelay/gitrelay.env
-sed -i 's/^ENABLE_PUSH=.*/ENABLE_PUSH=true/' /etc/gitrelay/gitrelay.env
-systemctl restart gitrelay
-./scripts/ops.sh status
-```
-
-确认输出中的 `[OK] features:` 包含 `auth_passthrough=true` 与 `push=true`。
-
-### 5.4 开启公开 Release 资产流式下载
-
-公开 Release 下载独立于凭据透传（不会向任何上游转发 `Authorization` 或 `Cookie`）。在 `/etc/gitrelay/gitrelay.env` 中启用 `ENABLE_RELEASE_DOWNLOAD=true` 并重启服务：
-
-```sh
-mkdir -p /etc/gitrelay
-touch /etc/gitrelay/gitrelay.env
-if grep -q '^ENABLE_RELEASE_DOWNLOAD=' /etc/gitrelay/gitrelay.env; then
-  sed -i 's/^ENABLE_RELEASE_DOWNLOAD=.*/ENABLE_RELEASE_DOWNLOAD=true/' /etc/gitrelay/gitrelay.env
-else
-  echo 'ENABLE_RELEASE_DOWNLOAD=true' >> /etc/gitrelay/gitrelay.env
-fi
-systemctl restart gitrelay
-./scripts/ops.sh status
-```
-
-确认输出中的 `[OK] features:` 包含 `release_download=true`。开启后仅放行 `GET` 与 `HEAD` 的公开 Release 下载路径，服务端最多跟随 2 跳并仅允许拨号 `github.com:443`、`release-assets.githubusercontent.com:443` 与 `objects.githubusercontent.com:443`。
-
-### 5.5 开启公开 Archive 源码包流式下载
-
-公开 Archive 下载同样独立于凭据透传（不会向任何上游转发 `Authorization` 或 `Cookie`）。在 `/etc/gitrelay/gitrelay.env` 中启用 `ENABLE_ARCHIVE_DOWNLOAD=true` 并重启服务：
-
-```sh
-mkdir -p /etc/gitrelay
-touch /etc/gitrelay/gitrelay.env
-if grep -q '^ENABLE_ARCHIVE_DOWNLOAD=' /etc/gitrelay/gitrelay.env; then
-  sed -i 's/^ENABLE_ARCHIVE_DOWNLOAD=.*/ENABLE_ARCHIVE_DOWNLOAD=true/' /etc/gitrelay/gitrelay.env
-else
-  echo 'ENABLE_ARCHIVE_DOWNLOAD=true' >> /etc/gitrelay/gitrelay.env
-fi
-systemctl restart gitrelay
-./scripts/ops.sh status
-```
-
-确认输出中的 `[OK] features:` 包含 `archive_download=true`。开启后仅放行 `GET` 与 `HEAD` 的公开 Archive 路径（`.tar.gz` / `.zip`），服务端最多跟随 2 跳并仅允许拨号 `github.com:443` 与 `codeload.github.com:443`。
+校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true` 或 `ENABLE_ARCHIVE_DOWNLOAD=true`），执行 `systemctl restart gitrelay && ./scripts/ops.sh status` 确认 `[OK] features:` 与预期一致。
 
 ## 6. 配置、日志与 `/metrics` 参考
 
