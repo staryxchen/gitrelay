@@ -263,28 +263,39 @@ func smartTarget(owner, repo, path, rawQuery string, action gitAction) target {
 	}
 }
 
-func parseRedirectTarget(current target, statusCode int, locations []string) (target, error) {
+func parseRedirectLocation(baseHost string, statusCode int, locations []string) (*url.URL, error) {
 	switch statusCode {
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 	default:
-		return target{}, errors.New("unsupported upstream redirect")
+		return nil, errUnsupportedRedirect
 	}
-	if current.Action != actionUploadPackRefs || len(locations) != 1 {
-		return target{}, errors.New("unsupported upstream redirect")
+	if len(locations) != 1 {
+		return nil, errUnsupportedRedirect
 	}
 	raw := locations[0]
 	if raw == "" || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, "#\\\x00\r\n") {
-		return target{}, errors.New("unsupported upstream redirect")
+		return nil, errUnsupportedRedirect
 	}
 	absolute := raw
 	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
-		absolute = "https://" + allowedUpstreamHost + raw
+		absolute = "https://" + baseHost + raw
 	} else if !strings.HasPrefix(raw, "https://") {
-		return target{}, errors.New("unsupported upstream redirect")
+		return nil, errUnsupportedRedirect
 	}
 	u, err := url.Parse(absolute)
 	if err != nil {
-		return target{}, errors.New("unsupported upstream redirect")
+		return nil, errUnsupportedRedirect
+	}
+	return u, nil
+}
+
+func parseRedirectTarget(current target, statusCode int, locations []string) (target, error) {
+	if current.Action != actionUploadPackRefs {
+		return target{}, errUnsupportedRedirect
+	}
+	u, err := parseRedirectLocation(allowedUpstreamHost, statusCode, locations)
+	if err != nil {
+		return target{}, err
 	}
 	next, err := parseUpstreamURL(http.MethodGet, u, false, false, false)
 	if err != nil {
@@ -327,26 +338,11 @@ func hasSafeAssetPath(u *url.URL) bool {
 }
 
 func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode int, locations []string) (*url.URL, error) {
-	switch statusCode {
-	case http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
-	default:
-		return nil, errUnsupportedRedirect
+	u, err := parseRedirectLocation(current.Host, statusCode, locations)
+	if err != nil {
+		return nil, err
 	}
-	if len(locations) != 1 {
-		return nil, errUnsupportedRedirect
-	}
-	raw := locations[0]
-	if raw == "" || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, "#\\\x00\r\n") {
-		return nil, errUnsupportedRedirect
-	}
-	absolute := raw
-	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
-		absolute = "https://" + current.Host + raw
-	} else if !strings.HasPrefix(raw, "https://") {
-		return nil, errUnsupportedRedirect
-	}
-	u, err := url.Parse(absolute)
-	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
+	if u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
 		u.Fragment != "" || strings.ContainsAny(u.Path, "\\\x00\r\n") {
 		return nil, errUnsupportedRedirect
 	}
