@@ -1,5 +1,5 @@
 [Unit]
-Description=Read-only GitHub Git Smart HTTP relay
+Description=Stateless GitHub Git Smart HTTP relay
 After=network-online.target
 Wants=network-online.target
 

@@ -591,6 +591,76 @@ resolve_listen_addr() {
   ' "$ENV_FILE"
 }
 
+resolve_feature_flags() {
+  if [[ ! -f "$ENV_FILE" ]]; then
+    printf 'ok\tauth_passthrough=false push=false release_download=false archive_download=false\t\n'
+    return 0
+  fi
+  awk '
+    function parse_go_bool(v) {
+      if (v == "1" || v == "t" || v == "T" || v == "true" || v == "TRUE" || v == "True") return "true"
+      if (v == "0" || v == "f" || v == "F" || v == "false" || v == "FALSE" || v == "False") return "false"
+      return "invalid"
+    }
+    function strip_quotes(v) {
+      sub(/[ \t]+$/, "", v)
+      if (length(v) >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "'"'"'" && substr(v, length(v), 1) == "'"'"'"))) {
+        v = substr(v, 2, length(v) - 2)
+      }
+      return v
+    }
+    BEGIN {
+      keys[1] = "ENABLE_AUTH_PASSTHROUGH"; labels[1] = "auth_passthrough"
+      keys[2] = "ENABLE_PUSH";             labels[2] = "push"
+      keys[3] = "ENABLE_RELEASE_DOWNLOAD"; labels[3] = "release_download"
+      keys[4] = "ENABLE_ARCHIVE_DOWNLOAD"; labels[4] = "archive_download"
+      for (i = 1; i <= 4; i++) {
+        seen[keys[i]] = 0
+        raw[keys[i]] = ""
+      }
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^[ \t]+/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") next
+      sub(/^export[ \t]+/, "", line)
+      for (i = 1; i <= 4; i++) {
+        k = keys[i]
+        prefix = k "="
+        if (substr(line, 1, length(prefix)) == prefix) {
+          seen[k] = 1
+          raw[k] = strip_quotes(substr(line, length(prefix) + 1))
+          break
+        }
+      }
+    }
+    END {
+      status = "ok"
+      summary = ""
+      reasons = ""
+      for (i = 1; i <= 4; i++) {
+        k = keys[i]
+        if (!seen[k]) {
+          state[k] = "false"
+        } else {
+          state[k] = parse_go_bool(raw[k])
+          if (state[k] == "invalid") {
+            status = "warn"
+            reasons = (reasons == "" ? "invalid boolean for " k : reasons "; invalid boolean for " k)
+          }
+        }
+        summary = (summary == "" ? labels[i] "=" state[k] : summary " " labels[i] "=" state[k])
+      }
+      if (state["ENABLE_PUSH"] == "true" && state["ENABLE_AUTH_PASSTHROUGH"] == "false") {
+        status = "warn"
+        reasons = (reasons == "" ? "ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true" : reasons "; ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true")
+      }
+      printf "%s\t%s\t%s\n", status, summary, reasons
+    }
+  ' "$ENV_FILE"
+}
+
 validate_loopback_listen_addr() {
   local addr="$1"
   if [[ -z "$addr" ]] || [[ "$addr" =~ [[:space:]] ]]; then
@@ -657,12 +727,38 @@ cmd_status() {
 
   local listen_addr="127.0.0.1:8080"
   local listen_valid=true
+  local env_readable=true
   if [[ -r "$ENV_FILE" || ! -e "$ENV_FILE" ]]; then
     listen_addr="$(resolve_listen_addr)"
   else
     printf '[FAIL] env file not readable: %s\n' "$ENV_FILE"
     fail_count=$((fail_count + 1))
     listen_valid=false
+    env_readable=false
+  fi
+
+  if [[ -x "$BIN_PATH" ]]; then
+    local bin_version=""
+    if bin_version="$("$BIN_PATH" --version 2>/dev/null)" && [[ -n "$bin_version" ]]; then
+      IFS= read -r bin_version <<< "$bin_version"
+      bin_version="${bin_version%$'\r'}"
+      printf '[OK] version: %s\n' "$bin_version"
+    else
+      printf '[WARN] version: unavailable (%s --version failed)\n' "$BIN_PATH"
+      warn_count=$((warn_count + 1))
+    fi
+  fi
+
+  if [[ "$env_readable" == true ]]; then
+    local feat_line feat_status feat_summary feat_reason
+    feat_line="$(resolve_feature_flags)"
+    IFS=$'\t' read -r feat_status feat_summary feat_reason <<< "$feat_line"
+    if [[ "$feat_status" == "ok" ]]; then
+      printf '[OK] features: %s\n' "$feat_summary"
+    else
+      printf '[WARN] features: %s (%s)\n' "$feat_summary" "$feat_reason"
+      warn_count=$((warn_count + 1))
+    fi
   fi
 
   if [[ "$listen_valid" == true ]] && ! validate_loopback_listen_addr "$listen_addr"; then
@@ -691,13 +787,20 @@ cmd_status() {
     local metrics_body metrics_summary
     if metrics_body="$("$CURL_CMD" -fsS --max-time 5 "$metrics_url" 2>/dev/null)" \
       && metrics_summary="$(awk '
-        /^gitrelay_requests_total[ \t]+/        && NF == 2 && $2 ~ /^[0-9]+$/ { req = $2; has_req = 1 }
-        /^gitrelay_active_requests[ \t]+/       && NF == 2 && $2 ~ /^[0-9]+$/ { act = $2; has_act = 1 }
-        /^gitrelay_upstream_errors_total[ \t]+/ && NF == 2 && $2 ~ /^[0-9]+$/ { uerr = $2; has_uerr = 1 }
-        /^gitrelay_uptime_seconds[ \t]+/        && NF == 2 && $2 ~ /^[0-9]+$/ { up = $2; has_up = 1 }
+        /^gitrelay_requests_total[ \t]+/          && NF == 2 && $2 ~ /^[0-9]+$/ { req = $2; has_req = 1 }
+        /^gitrelay_active_requests[ \t]+/         && NF == 2 && $2 ~ /^[0-9]+$/ { act = $2; has_act = 1 }
+        /^gitrelay_upstream_errors_total[ \t]+/   && NF == 2 && $2 ~ /^[0-9]+$/ { uerr = $2; has_uerr = 1 }
+        /^gitrelay_uptime_seconds[ \t]+/          && NF == 2 && $2 ~ /^[0-9]+$/ { up = $2; has_up = 1 }
+        /^gitrelay_receive_pack_total[ \t]+/      && NF == 2 && $2 ~ /^[0-9]+$/ { rpack = $2; has_rpack = 1 }
+        /^gitrelay_release_downloads_total[ \t]+/ && NF == 2 && $2 ~ /^[0-9]+$/ { reldl = $2; has_reldl = 1 }
+        /^gitrelay_archive_downloads_total[ \t]+/ && NF == 2 && $2 ~ /^[0-9]+$/ { arcdl = $2; has_arcdl = 1 }
         END {
           if (!has_req || !has_act || !has_uerr || !has_up) exit 1
-          printf "requests=%s active=%s upstream_errors=%s uptime_s=%s", req, act, uerr, up
+          out = sprintf("requests=%s active=%s upstream_errors=%s uptime_s=%s", req, act, uerr, up)
+          if (has_rpack) out = out sprintf(" receive_pack=%s", rpack)
+          if (has_reldl) out = out sprintf(" release_downloads=%s", reldl)
+          if (has_arcdl) out = out sprintf(" archive_downloads=%s", arcdl)
+          printf "%s", out
         }
       ' <<< "$metrics_body")"; then
       printf '[OK] metrics (%s): %s\n' "$metrics_url" "$metrics_summary"
