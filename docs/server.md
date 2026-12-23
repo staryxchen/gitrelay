@@ -132,7 +132,13 @@ curl -fsSL -o "${TMP_DIR}/${BIN}" "${BASE_URL}/${BIN}"
 curl -fsSL -o "${TMP_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
 ```
 
-2. `SHA256SUMS` 包含 `amd64` 与 `arm64` 两个条目，精确提取当前架构单行后执行校验：
+2. 优先使用 GitHub CLI（`gh`）校验二进制的 SLSA 构建来源证明（确认构建来自 `staryxchen/gitrelay` 官方工作流）：
+
+```sh
+gh attestation verify "${TMP_DIR}/${BIN}" --repo staryxchen/gitrelay
+```
+
+若当前环境未安装 `gh`（或需要额外核对下载完整性），可使用同次发布的 `SHA256SUMS` 作为回退校验（文件包含 `amd64` 与 `arm64` 两个条目，精确提取当前架构单行后校验）：
 
 ```sh
 (
