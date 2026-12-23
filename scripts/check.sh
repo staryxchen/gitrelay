@@ -69,4 +69,5 @@ if [[ "$fast" == true ]]; then
 fi
 
 go test -race -count=1 ./...
+./scripts/test-ops.sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/gitrelay ./gitrelay

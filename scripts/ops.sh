@@ -86,6 +86,33 @@ readonly AWK_IPV4_HELPERS='
   }
 '
 
+readonly AWK_ENV_HELPERS='
+  function parse_go_bool(v) {
+    if (v == "1" || v == "t" || v == "T" || v == "true" || v == "TRUE" || v == "True") return "true"
+    if (v == "0" || v == "f" || v == "F" || v == "false" || v == "FALSE" || v == "False") return "false"
+    return "invalid"
+  }
+  function strip_quotes(v) {
+    sub(/[ \t]+$/, "", v)
+    if (length(v) >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "'"'"'" && substr(v, length(v), 1) == "'"'"'"))) {
+      v = substr(v, 2, length(v) - 2)
+    }
+    return v
+  }
+  function parse_env_kv(raw_line, out,    line, eq) {
+    line = raw_line
+    sub(/\r$/, "", line)
+    sub(/^[ \t]+/, "", line)
+    if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") return 0
+    sub(/^export[ \t]+/, "", line)
+    eq = index(line, "=")
+    if (eq <= 1) return 0
+    out["key"] = substr(line, 1, eq - 1)
+    out["val"] = strip_quotes(substr(line, eq + 1))
+    return 1
+  }
+'
+
 join_lines_semicolon() {
   awk 'NR == 1 { s = $0; next } { s = s "; " $0 } END { print s }' <<< "$1"
 }
@@ -591,21 +618,11 @@ resolve_listen_addr() {
     printf '%s' "127.0.0.1:8080"
     return 0
   fi
-  awk '
+  awk "${AWK_ENV_HELPERS}"'
     BEGIN { val = "" }
     {
-      line = $0
-      sub(/\r$/, "", line)
-      sub(/^[ \t]+/, "", line)
-      if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") next
-      sub(/^export[ \t]+/, "", line)
-      if (substr(line, 1, 12) == "LISTEN_ADDR=") {
-        v = substr(line, 13)
-        sub(/[ \t]+$/, "", v)
-        if (length(v) >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "'"'"'" && substr(v, length(v), 1) == "'"'"'"))) {
-          v = substr(v, 2, length(v) - 2)
-        }
-        val = v
+      if (parse_env_kv($0, kv) && kv["key"] == "LISTEN_ADDR") {
+        val = kv["val"]
       }
     }
     END {
@@ -615,74 +632,77 @@ resolve_listen_addr() {
   ' "$ENV_FILE"
 }
 
-resolve_feature_flags() {
-  if [[ ! -f "$ENV_FILE" ]]; then
-    printf 'ok\tauth_passthrough=false push=false release_download=false archive_download=false\t\n'
+read_env_feature_state() {
+  local file="$1"
+  if [[ ! -f "$file" ]]; then
+    printf 'false|false|false|false|0|0|0|0|0|134217728\n'
     return 0
   fi
-  awk '
-    function parse_go_bool(v) {
-      if (v == "1" || v == "t" || v == "T" || v == "true" || v == "TRUE" || v == "True") return "true"
-      if (v == "0" || v == "f" || v == "F" || v == "false" || v == "FALSE" || v == "False") return "false"
-      return "invalid"
-    }
-    function strip_quotes(v) {
-      sub(/[ \t]+$/, "", v)
-      if (length(v) >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "'"'"'" && substr(v, length(v), 1) == "'"'"'"))) {
-        v = substr(v, 2, length(v) - 2)
-      }
-      return v
-    }
+  awk "${AWK_ENV_HELPERS}"'
     BEGIN {
-      keys[1] = "ENABLE_AUTH_PASSTHROUGH"; labels[1] = "auth_passthrough"
-      keys[2] = "ENABLE_PUSH";             labels[2] = "push"
-      keys[3] = "ENABLE_RELEASE_DOWNLOAD"; labels[3] = "release_download"
-      keys[4] = "ENABLE_ARCHIVE_DOWNLOAD"; labels[4] = "archive_download"
+      bkeys[1] = "ENABLE_AUTH_PASSTHROUGH"
+      bkeys[2] = "ENABLE_PUSH"
+      bkeys[3] = "ENABLE_RELEASE_DOWNLOAD"
+      bkeys[4] = "ENABLE_ARCHIVE_DOWNLOAD"
       for (i = 1; i <= 4; i++) {
-        seen[keys[i]] = 0
-        raw[keys[i]] = ""
+        bseen[bkeys[i]] = 0
+        braw[bkeys[i]] = ""
+        is_bkey[bkeys[i]] = 1
       }
+      pmax_seen = 0
+      pmax_raw = ""
     }
     {
-      line = $0
-      sub(/\r$/, "", line)
-      sub(/^[ \t]+/, "", line)
-      if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") next
-      sub(/^export[ \t]+/, "", line)
-      for (i = 1; i <= 4; i++) {
-        k = keys[i]
-        prefix = k "="
-        if (substr(line, 1, length(prefix)) == prefix) {
-          seen[k] = 1
-          raw[k] = strip_quotes(substr(line, length(prefix) + 1))
-          break
-        }
+      if (!parse_env_kv($0, kv)) next
+      k = kv["key"]
+      if (k in is_bkey) {
+        bseen[k] = 1
+        braw[k] = kv["val"]
+      } else if (k == "GIT_PUSH_MAX_BYTES") {
+        pmax_seen = 1
+        pmax_raw = kv["val"]
       }
     }
     END {
-      status = "ok"
-      summary = ""
-      reasons = ""
       for (i = 1; i <= 4; i++) {
-        k = keys[i]
-        if (!seen[k]) {
-          state[k] = "false"
-        } else {
-          state[k] = parse_go_bool(raw[k])
-          if (state[k] == "invalid") {
-            status = "warn"
-            reasons = (reasons == "" ? "invalid boolean for " k : reasons "; invalid boolean for " k)
-          }
-        }
-        summary = (summary == "" ? labels[i] "=" state[k] : summary " " labels[i] "=" state[k])
+        k = bkeys[i]
+        bval[k] = (bseen[k] ? parse_go_bool(braw[k]) : "false")
       }
-      if (state["ENABLE_PUSH"] == "true" && state["ENABLE_AUTH_PASSTHROUGH"] == "false") {
-        status = "warn"
-        reasons = (reasons == "" ? "ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true" : reasons "; ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true")
-      }
-      printf "%s\t%s\t%s\n", status, summary, reasons
+      pmax_val = (pmax_seen ? pmax_raw : "134217728")
+      printf "%s|%s|%s|%s|%d|%d|%d|%d|%d|%s\n", \
+        bval["ENABLE_AUTH_PASSTHROUGH"], bval["ENABLE_PUSH"], \
+        bval["ENABLE_RELEASE_DOWNLOAD"], bval["ENABLE_ARCHIVE_DOWNLOAD"], \
+        bseen["ENABLE_AUTH_PASSTHROUGH"], bseen["ENABLE_PUSH"], pmax_seen, \
+        bseen["ENABLE_RELEASE_DOWNLOAD"], bseen["ENABLE_ARCHIVE_DOWNLOAD"], \
+        pmax_val
     }
-  ' "$ENV_FILE"
+  ' "$file"
+}
+
+resolve_feature_flags() {
+  local state_line
+  state_line="$(read_env_feature_state "$ENV_FILE")"
+  local v_auth v_push v_rel v_arc _s1 _s2 _s3 _s4 _s5 _v_pmax
+  IFS='|' read -r v_auth v_push v_rel v_arc _s1 _s2 _s3 _s4 _s5 _v_pmax <<< "$state_line"
+
+  local status="ok"
+  local reasons=""
+  local keys=("ENABLE_AUTH_PASSTHROUGH" "ENABLE_PUSH" "ENABLE_RELEASE_DOWNLOAD" "ENABLE_ARCHIVE_DOWNLOAD")
+  local vals=("$v_auth" "$v_push" "$v_rel" "$v_arc")
+  local i
+  for i in 0 1 2 3; do
+    if [[ "${vals[$i]}" == "invalid" ]]; then
+      status="warn"
+      reasons="${reasons:+${reasons}; }invalid boolean for ${keys[$i]}"
+    fi
+  done
+  if [[ "$v_push" == "true" && "$v_auth" == "false" ]]; then
+    status="warn"
+    reasons="${reasons:+${reasons}; }ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true"
+  fi
+
+  local summary="auth_passthrough=${v_auth} push=${v_push} release_download=${v_rel} archive_download=${v_arc}"
+  printf '%s\t%s\t%s\n' "$status" "$summary" "$reasons"
 }
 
 validate_loopback_listen_addr() {
@@ -1110,72 +1130,6 @@ cmd_rollback() {
   return 0
 }
 
-read_env_feature_state() {
-  local file="$1"
-  if [[ ! -f "$file" ]]; then
-    printf 'false\tfalse\t134217728\tfalse\tfalse\t0\t0\t0\t0\t0\n'
-    return 0
-  fi
-  awk '
-    function parse_go_bool(v) {
-      if (v == "1" || v == "t" || v == "T" || v == "true" || v == "TRUE" || v == "True") return "true"
-      if (v == "0" || v == "f" || v == "F" || v == "false" || v == "FALSE" || v == "False") return "false"
-      return "invalid"
-    }
-    function strip_quotes(v) {
-      sub(/[ \t]+$/, "", v)
-      if (length(v) >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "'"'"'" && substr(v, length(v), 1) == "'"'"'"))) {
-        v = substr(v, 2, length(v) - 2)
-      }
-      return v
-    }
-    BEGIN {
-      bkeys[1] = "ENABLE_AUTH_PASSTHROUGH"
-      bkeys[2] = "ENABLE_PUSH"
-      bkeys[3] = "ENABLE_RELEASE_DOWNLOAD"
-      bkeys[4] = "ENABLE_ARCHIVE_DOWNLOAD"
-      for (i = 1; i <= 4; i++) {
-        bseen[bkeys[i]] = 0
-        braw[bkeys[i]] = ""
-      }
-      pmax_seen = 0
-      pmax_raw = ""
-    }
-    {
-      line = $0
-      sub(/\r$/, "", line)
-      sub(/^[ \t]+/, "", line)
-      if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") next
-      sub(/^export[ \t]+/, "", line)
-      for (i = 1; i <= 4; i++) {
-        k = bkeys[i]
-        prefix = k "="
-        if (substr(line, 1, length(prefix)) == prefix) {
-          bseen[k] = 1
-          braw[k] = strip_quotes(substr(line, length(prefix) + 1))
-          next
-        }
-      }
-      if (substr(line, 1, 19) == "GIT_PUSH_MAX_BYTES=") {
-        pmax_seen = 1
-        pmax_raw = strip_quotes(substr(line, 20))
-      }
-    }
-    END {
-      for (i = 1; i <= 4; i++) {
-        k = bkeys[i]
-        bval[k] = (bseen[k] ? parse_go_bool(braw[k]) : "false")
-      }
-      pmax_val = (pmax_seen ? pmax_raw : "134217728")
-      printf "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\n", \
-        bval["ENABLE_AUTH_PASSTHROUGH"], bval["ENABLE_PUSH"], pmax_val, \
-        bval["ENABLE_RELEASE_DOWNLOAD"], bval["ENABLE_ARCHIVE_DOWNLOAD"], \
-        bseen["ENABLE_AUTH_PASSTHROUGH"], bseen["ENABLE_PUSH"], pmax_seen, \
-        bseen["ENABLE_RELEASE_DOWNLOAD"], bseen["ENABLE_ARCHIVE_DOWNLOAD"]
-    }
-  ' "$file"
-}
-
 validate_push_max_bytes() {
   local val="$1"
   awk -v v="$val" '
@@ -1215,17 +1169,18 @@ validate_caddy_log_redaction() {
 
   local check_err
   if ! check_err="$(awk '
-    function check_header_delete(json, header,    pat, pos, rest, close_pos, obj) {
+    function check_header_delete(json, header,    pat, pos, s, close_pos, obj) {
       pat = "\"" header "\":{"
-      pos = index(json, pat)
+      s = json
+      pos = index(s, pat)
       while (pos > 0) {
-        rest = substr(json, pos + length(pat))
-        close_pos = index(rest, "}")
+        s = substr(s, pos + length(pat))
+        close_pos = index(s, "}")
         if (close_pos == 0) return 0
-        obj = substr(rest, 1, close_pos - 1)
+        obj = substr(s, 1, close_pos - 1)
         if (index(obj, "\"filter\":\"delete\"") > 0) return 1
-        rest = substr(rest, close_pos + 1)
-        pos = index(rest, pat)
+        s = substr(s, close_pos + 1)
+        pos = index(s, pat)
       }
       return 0
     }
@@ -1353,20 +1308,35 @@ verify_startup_log_flags() {
   local exp_push="$2"
   local exp_rel="$3"
   local exp_arc="$4"
+  local since_ts="${5:-}"
 
   if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
     printf '[WARN] journalctl command not found; skipped startup log verification\n'
     return 0
   fi
 
-  local j_out
-  if ! j_out="$("$JOURNALCTL_CMD" -u gitrelay -n 50 --no-pager -o cat 2>/dev/null)"; then
-    printf '[WARN] failed to read journalctl; skipped startup log verification\n'
-    return 0
+  local j_args=(-u gitrelay -n 50 --no-pager -o cat)
+  if [[ -n "$since_ts" ]]; then
+    j_args+=(--since "$since_ts")
   fi
 
-  local started_line
-  started_line="$(grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true)"
+  local j_out=""
+  local started_line=""
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if ! j_out="$("$JOURNALCTL_CMD" "${j_args[@]}" 2>/dev/null)"; then
+      printf '[WARN] failed to read journalctl; skipped startup log verification\n'
+      return 0
+    fi
+    started_line="$(grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true)"
+    if [[ -n "$started_line" ]]; then
+      break
+    fi
+    if (( attempt < 5 )) && [[ "$HC_INTERVAL" != "0" ]]; then
+      sleep 0.2
+    fi
+  done
+
   if [[ -z "$started_line" ]]; then
     printf '[WARN] no "service started" entry found in recent journalctl output\n'
     return 0
@@ -1404,8 +1374,8 @@ cmd_feature_list() {
 
   local state_line
   state_line="$(read_env_feature_state "$ENV_FILE")"
-  local v_auth v_push v_pmax v_rel v_arc s_auth s_push s_pmax s_rel s_arc
-  IFS=$'\t' read -r v_auth v_push v_pmax v_rel v_arc s_auth s_push s_pmax s_rel s_arc <<< "$state_line"
+  local v_auth v_push v_rel v_arc s_auth s_push s_pmax s_rel s_arc v_pmax
+  IFS='|' read -r v_auth v_push v_rel v_arc s_auth s_push s_pmax s_rel s_arc v_pmax <<< "$state_line"
 
   local keys=("ENABLE_AUTH_PASSTHROUGH" "ENABLE_PUSH" "GIT_PUSH_MAX_BYTES" "ENABLE_RELEASE_DOWNLOAD" "ENABLE_ARCHIVE_DOWNLOAD")
   local vals=("$v_auth" "$v_push" "$v_pmax" "$v_rel" "$v_arc")
@@ -1487,8 +1457,9 @@ cmd_feature_modify() {
   local lock_acquired=false
   local tmp_env=""
   local src_empty=""
+  local backup_env=""
   cleanup_feature() {
-    rm -f "$tmp_env" "$src_empty"
+    rm -f "$tmp_env" "$src_empty" "$backup_env"
     if [[ "$lock_acquired" == true ]]; then
       exec 9>&- 2>/dev/null || true
     fi
@@ -1508,8 +1479,8 @@ cmd_feature_modify() {
 
   local state_line
   state_line="$(read_env_feature_state "$ENV_FILE")"
-  local cur_auth cur_push _cur_pmax cur_rel cur_arc _s1 _s2 _s3 _s4 _s5
-  IFS=$'\t' read -r cur_auth cur_push _cur_pmax cur_rel cur_arc _s1 _s2 _s3 _s4 _s5 <<< "$state_line"
+  local cur_auth cur_push cur_rel cur_arc _s1 _s2 _s3 _s4 _s5 _cur_pmax
+  IFS='|' read -r cur_auth cur_push cur_rel cur_arc _s1 _s2 _s3 _s4 _s5 _cur_pmax <<< "$state_line"
 
   local target_val="false"
   if [[ "$action" == "enable" ]]; then
@@ -1554,8 +1525,13 @@ cmd_feature_modify() {
     kv_spec="${kv_spec}"$'\n'"GIT_PUSH_MAX_BYTES=${push_max_bytes}"
   fi
 
+  local had_env_file=false
   tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
   if [[ -f "$ENV_FILE" ]]; then
+    had_env_file=true
+    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")"
+    cp -p "$ENV_FILE" "$backup_env"
+    chown --reference="$ENV_FILE" "$backup_env" 2>/dev/null || true
     update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
     chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
     chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
@@ -1568,16 +1544,41 @@ cmd_feature_modify() {
   mv -f "$tmp_env" "$ENV_FILE"
   tmp_env=""
 
+  local restart_since
+  restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+  local feature_ok=true
   if ! "$SYSTEMCTL_CMD" restart gitrelay; then
     echo "error: systemctl restart gitrelay failed" >&2
+    feature_ok=false
+  elif ! wait_for_gitrelay_healthy "$listen_addr"; then
+    feature_ok=false
+  fi
+
+  if [[ "$feature_ok" == false ]]; then
+    echo "warn: feature change failed; rolling back ${ENV_FILE}" >&2
+    local restored=false
+    if [[ "$had_env_file" == true ]]; then
+      if mv -f "$backup_env" "$ENV_FILE"; then
+        backup_env=""
+        restored=true
+      fi
+    else
+      if rm -f "$ENV_FILE"; then
+        restored=true
+      fi
+    fi
+    if [[ "$restored" == true ]] \
+      && "$SYSTEMCTL_CMD" restart gitrelay \
+      && wait_for_gitrelay_healthy "$listen_addr"; then
+      echo "warn: rolled back ${ENV_FILE} and gitrelay is healthy" >&2
+    else
+      echo "error: failed to roll back ${ENV_FILE} and recover gitrelay; manual intervention required" >&2
+    fi
     return 1
   fi
 
-  if ! wait_for_gitrelay_healthy "$listen_addr"; then
-    return 1
-  fi
-
-  if ! verify_startup_log_flags "$exp_auth" "$exp_push" "$exp_rel" "$exp_arc"; then
+  if ! verify_startup_log_flags "$exp_auth" "$exp_push" "$exp_rel" "$exp_arc" "$restart_since"; then
     return 1
   fi
 
