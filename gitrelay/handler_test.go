@@ -1829,3 +1829,89 @@ func TestReleaseDownloadRedirectDrainsBodyForKeepAlive(t *testing.T) {
 		}
 	})
 }
+
+func TestMixedCaseUpstreamSchemeAndHost(t *testing.T) {
+	const (
+		gitBody     = "0000"
+		releaseBody = "release-data"
+		archiveBody = "archive-data"
+	)
+	upstream := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != allowedUpstreamHost {
+			t.Errorf("upstream host = %q, want canonical %q", r.Host, allowedUpstreamHost)
+		}
+		switch r.URL.Path {
+		case "/o/r.git/info/refs":
+			if r.Header.Get("Authorization") != sentinelAuthorization {
+				t.Errorf("Authorization = %q, want %q", r.Header.Get("Authorization"), sentinelAuthorization)
+			}
+			w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+			_, _ = io.WriteString(w, gitBody)
+		case "/o/r/releases/download/v1/app.tar.gz":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(releaseBody)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, releaseBody)
+			}
+		case "/o/r/archive/refs/heads/main.tar.gz":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(archiveBody)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, archiveBody)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	cfg := testConfig()
+	cfg.AuthPassthrough = true
+	cfg.EnableReleaseDownload = true
+	cfg.EnableArchiveDownload = true
+	h := newHandler(cfg, handlerOptions{Client: upstream})
+
+	for _, path := range []string{
+		"/https://GitHub.com/o/r.git/info/refs?service=git-upload-pack",
+		"/HTTPS://GITHUB.COM/o/r/info/refs?service=git-upload-pack",
+		"/Https:/GitHub.com/o/r.git/info/refs?service=git-upload-pack",
+	} {
+		rec := proxyRequest(t, h, http.MethodGet, path, http.Header{"Authorization": {sentinelAuthorization}}, "")
+		if rec.Code != http.StatusOK || rec.Body.String() != gitBody {
+			t.Fatalf("GET %s status=%d body=%q", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, tc := range []struct {
+		method, path, wantBody string
+	}{
+		{http.MethodGet, "/HTTPS://GitHub.com/o/r/releases/download/v1/app.tar.gz", releaseBody},
+		{http.MethodHead, "/HTTPS://GitHub.com/o/r/releases/download/v1/app.tar.gz", ""},
+		{http.MethodHead, "/Https:/GITHUB.COM/o/r/releases/download/v1/app.tar.gz", ""},
+		{http.MethodGet, "/HTTPS://GitHub.com/o/r/archive/refs/heads/main.tar.gz", archiveBody},
+		{http.MethodHead, "/HTTPS://GitHub.com/o/r/archive/refs/heads/main.tar.gz", ""},
+		{http.MethodHead, "/Https:/GITHUB.COM/o/r/archive/refs/heads/main.tar.gz", ""},
+	} {
+		rec := proxyRequest(t, h, tc.method, tc.path, nil, "")
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.wantBody {
+			t.Fatalf("%s %s status=%d body=%q, want 200 %q", tc.method, tc.path, rec.Code, rec.Body.String(), tc.wantBody)
+		}
+	}
+
+	for _, path := range []string{
+		"/HTTPS://GitHub.com:443/o/r/releases/download/v1/app.tar.gz",
+		"/HTTPS://GitHub.com:8443/o/r/archive/refs/heads/main.tar.gz",
+		"/HTTPS://GitHub.com.evil.test/o/r/releases/download/v1/app.tar.gz",
+		"/HTTP://GitHub.com/o/r/releases/download/v1/app.tar.gz",
+		"/HTTPS://u:p@GitHub.com/o/r/releases/download/v1/app.tar.gz",
+		"/HTTPS:///GitHub.com/o/r/releases/download/v1/app.tar.gz",
+		"/HTTPS://GitHub.com/o/r/RELEASES/download/v1/app.tar.gz",
+		"/HTTPS://GitHub.com/o/r/ARCHIVE/refs/heads/main.tar.gz",
+	} {
+		if head := proxyRequest(t, h, http.MethodHead, path, nil, ""); head.Code != http.StatusMethodNotAllowed || head.Header().Get("Allow") != "GET, POST" {
+			t.Fatalf("HEAD %s status=%d allow=%q, want 405 GET, POST", path, head.Code, head.Header().Get("Allow"))
+		}
+		if get := proxyRequest(t, h, http.MethodGet, path, nil, ""); get.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s status=%d, want 400", path, get.Code)
+		}
+	}
+}

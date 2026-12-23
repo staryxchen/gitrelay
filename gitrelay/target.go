@@ -130,11 +130,22 @@ func (t target) RelayPath() string {
 	return "/" + t.UpstreamURL.String()
 }
 
-func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive bool) (target, error) {
-	raw := strings.TrimPrefix(escapedPath, "/")
-	if strings.HasPrefix(raw, "https:/") && !strings.HasPrefix(raw, "https://") {
-		raw = "https://" + strings.TrimPrefix(raw, "https:/")
+func cutPrefixFold(s, prefix string) (string, bool) {
+	if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+		return s[len(prefix):], true
 	}
+	return s, false
+}
+
+func normalizeCollapsedHTTPS(raw string) string {
+	if rest, ok := cutPrefixFold(raw, "https:/"); ok && !strings.HasPrefix(rest, "/") {
+		return "https://" + rest
+	}
+	return raw
+}
+
+func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive bool) (target, error) {
+	raw := normalizeCollapsedHTTPS(strings.TrimPrefix(escapedPath, "/"))
 	if rawQuery != "" {
 		raw += "?" + rawQuery
 	}
@@ -212,8 +223,8 @@ func parseArchivePath(owner, repo, rawRepo string, escapedParts []string) (strin
 }
 
 func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive bool) (target, error) {
-	if u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
-		u.Fragment != "" || u.Host != allowedUpstreamHost ||
+	if !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" || u.User != nil ||
+		u.Fragment != "" || !strings.EqualFold(u.Host, allowedUpstreamHost) ||
 		strings.ContainsAny(u.Path, "\\\x00\r\n") {
 		return target{}, errors.New("invalid upstream URL")
 	}

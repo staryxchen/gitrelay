@@ -425,11 +425,8 @@ func (w *flushWriter) flush(now time.Time) error {
 }
 
 func isPublicDownloadRoute(escapedPath, segment string) bool {
-	raw := strings.TrimPrefix(escapedPath, "/")
-	if strings.HasPrefix(raw, "https:/") && !strings.HasPrefix(raw, "https://") {
-		raw = "https://" + strings.TrimPrefix(raw, "https:/")
-	}
-	rest, ok := strings.CutPrefix(raw, "https://"+allowedUpstreamHost+"/")
+	raw := normalizeCollapsedHTTPS(strings.TrimPrefix(escapedPath, "/"))
+	rest, ok := cutPrefixFold(raw, "https://"+allowedUpstreamHost+"/")
 	if !ok {
 		return false
 	}
