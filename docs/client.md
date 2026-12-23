@@ -136,4 +136,5 @@ E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz ./s
 | 请求 Raw 或其他非法路径返回 `400`（`unsupported GitHub path or HTTP method`） | 路径格式错误、携带非法查询参数或属于不支持的 GitHub 路径（如 Raw） | 核对仓库地址与路径格式；Raw 不在中继支持范围内 |
 | 请求返回 `413` | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB） | 拆分提交历史后再推送，或按需由服务端调整上限 |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
-| 请求返回 `502` | 上游断流、超时，或重定向未通过校验（如 `POST` 重定向、跨主机跳转、自环） | 用 `git ls-remote` 检查仓库真实地址，或联系服务端查日志 |
+| 请求返回 `502`（`upstream redirect loop` / `upstream redirect limit exceeded` / `unsupported upstream redirect`） | 上游重定向发生自环、下载跳转超过 2 跳上限，或重定向未通过校验（如 `POST` 重定向、跨主机跳转、非法目标） | 用 `git ls-remote` 或 `curl -I` 检查上游真实地址与跳转链，或联系服务端查日志 |
+| 请求返回 `502`（`upstream request failed`） | 上游网络连接失败、断流或响应超时 | 稍后重试，或联系服务端查看上游连通性与日志 |

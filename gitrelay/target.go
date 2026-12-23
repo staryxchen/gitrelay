@@ -335,7 +335,7 @@ func parseRedirectTarget(current target, statusCode int, locations []string) (ta
 	}
 	next, err := parseUpstreamURL(http.MethodGet, u, false, false, false)
 	if err != nil {
-		return target{}, err
+		return target{}, errUnsupportedRedirect
 	}
 	if next.UpstreamURL.String() == current.UpstreamURL.String() {
 		return target{}, errRedirectLoop

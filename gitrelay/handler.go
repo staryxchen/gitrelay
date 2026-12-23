@@ -144,6 +144,19 @@ func mustUpstreamRequest(ctx context.Context, method, rawURL string, body io.Rea
 	return req
 }
 
+func redirectErrorDetails(err error) (errorKind, message string, ok bool) {
+	switch {
+	case errors.Is(err, errRedirectLoop):
+		return "upstream_redirect_loop", errRedirectLoop.Error(), true
+	case errors.Is(err, errRedirectLimit):
+		return "upstream_redirect_limit", errRedirectLimit.Error(), true
+	case errors.Is(err, errUnsupportedRedirect):
+		return "upstream_redirect", errUnsupportedRedirect.Error(), true
+	default:
+		return "", "", false
+	}
+}
+
 func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	w := &responseLog{ResponseWriter: out}
 	start := h.now()
@@ -276,17 +289,10 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		upstreamMS = h.now().Sub(upstreamStart).Milliseconds()
 	}
 	if err != nil {
-		if errors.Is(err, errUnsupportedRedirect) || errors.Is(err, errRedirectLoop) || errors.Is(err, errRedirectLimit) {
+		if kind, msg, ok := redirectErrorDetails(err); ok {
 			h.stats.upstreamErrors.Add(1)
-			switch {
-			case errors.Is(err, errRedirectLoop):
-				errorKind = "upstream_redirect_loop"
-			case errors.Is(err, errRedirectLimit):
-				errorKind = "upstream_redirect_limit"
-			default:
-				errorKind = "upstream_redirect"
-			}
-			http.Error(w, "unsupported upstream redirect", http.StatusBadGateway)
+			errorKind = kind
+			http.Error(w, msg, http.StatusBadGateway)
 			return
 		}
 		var tooLarge *http.MaxBytesError
@@ -321,11 +327,12 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		next, redirErr := parseRedirectTarget(target, resp.StatusCode, resp.Header.Values("Location"))
 		if redirErr != nil {
 			h.stats.upstreamErrors.Add(1)
-			errorKind = "upstream_redirect"
-			if errors.Is(redirErr, errRedirectLoop) {
-				errorKind = "upstream_redirect_loop"
+			kind, msg, ok := redirectErrorDetails(redirErr)
+			if !ok {
+				kind, msg = "upstream_redirect", errUnsupportedRedirect.Error()
 			}
-			http.Error(w, "unsupported upstream redirect", http.StatusBadGateway)
+			errorKind = kind
+			http.Error(w, msg, http.StatusBadGateway)
 			return
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
