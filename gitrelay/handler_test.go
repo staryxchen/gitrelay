@@ -1019,17 +1019,10 @@ func TestReleaseDownloadStreamingAndGuardrails(t *testing.T) {
 		secretPAT  = "ghp_SUPER_SECRET_RELEASE_TOKEN"
 		secretSig  = "SECRET_SAS_SIGNATURE_123"
 	)
-	var (
-		mu   sync.Mutex
-		hops []string
-	)
 	upstream := http2Upstream(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
 			t.Errorf("leaked credentials to %s: auth=%q cookie=%q", r.Host, r.Header.Get("Authorization"), r.Header.Get("Cookie"))
 		}
-		mu.Lock()
-		hops = append(hops, r.Method+" "+r.Host+r.URL.RequestURI())
-		mu.Unlock()
 		switch {
 		case r.Host == "github.com" && r.URL.Path == "/boostorg/boost/releases/latest/download/boost-1.92.0-b2-nodocs.tar.xz":
 			w.Header().Set("Location", "/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz")
