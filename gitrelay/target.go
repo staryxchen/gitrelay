@@ -137,15 +137,19 @@ func cutPrefixFold(s, prefix string) (string, bool) {
 	return s, false
 }
 
-func normalizeCollapsedHTTPS(raw string) string {
+func normalizeUpstreamPrefix(escapedPath string) string {
+	raw := strings.TrimPrefix(escapedPath, "/")
 	if rest, ok := cutPrefixFold(raw, "https:/"); ok && !strings.HasPrefix(rest, "/") {
 		return "https://" + rest
+	}
+	if strings.HasPrefix(raw, allowedUpstreamHost+"/") {
+		return "https://" + raw
 	}
 	return raw
 }
 
 func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive bool) (target, error) {
-	raw := normalizeCollapsedHTTPS(strings.TrimPrefix(escapedPath, "/"))
+	raw := normalizeUpstreamPrefix(escapedPath)
 	if rawQuery != "" {
 		raw += "?" + rawQuery
 	}
