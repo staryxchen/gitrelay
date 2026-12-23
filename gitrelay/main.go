@@ -28,7 +28,18 @@ const (
 	cmdServe cliCommand = iota + 1
 	cmdHealthcheck
 	cmdVersion
+	cmdHelp
 )
+
+const cliUsage = "usage: gitrelay [healthcheck | --version | version | --help | -h | help]"
+
+const cliHelp = cliUsage + `
+
+Commands:
+  (none)       Start the gitrelay HTTP server
+  healthcheck  Check the /healthz endpoint on LISTEN_ADDR (default 127.0.0.1:8080)
+  version      Print version and build metadata (--version)
+  help         Show this help message (--help, -h)`
 
 type buildInfo struct {
 	Version   string
@@ -50,9 +61,11 @@ func parseCommand(args []string) (cliCommand, error) {
 			return cmdHealthcheck, nil
 		case "--version", "version":
 			return cmdVersion, nil
+		case "--help", "-h", "help":
+			return cmdHelp, nil
 		}
 	}
-	return 0, errors.New("usage: gitrelay [healthcheck | --version | version]")
+	return 0, errors.New(cliUsage)
 }
 
 func resolveBuildInfo(ver, rev, built string, bi *debug.BuildInfo) buildInfo {
@@ -110,11 +123,15 @@ func runCLI(args []string, stdout, stderr io.Writer, info buildInfo, runHealthch
 		return 2
 	}
 	switch cmd {
+	case cmdHelp:
+		fmt.Fprintln(stdout, cliHelp)
+		return 0
 	case cmdVersion:
 		fmt.Fprintln(stdout, info.String())
 		return 0
 	case cmdHealthcheck:
 		if err := runHealthcheck(); err != nil {
+			fmt.Fprintln(stderr, err)
 			return 1
 		}
 		return 0
