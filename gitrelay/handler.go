@@ -528,7 +528,7 @@ func copyResponseHeaders(dst, src http.Header, statusCode int, action gitAction,
 
 func stripHopHeaders(dst, src http.Header) {
 	for _, value := range src.Values("Connection") {
-		for _, token := range strings.Split(value, ",") {
+		for token := range strings.SplitSeq(value, ",") {
 			dst.Del(strings.TrimSpace(token))
 		}
 	}

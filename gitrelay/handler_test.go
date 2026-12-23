@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -78,9 +79,7 @@ func localTLSUpstream(t *testing.T, http2 bool, handler http.HandlerFunc) *http.
 func proxyRequest(t *testing.T, h http.Handler, method, path string, headers http.Header, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	for k, values := range headers {
-		r.Header[k] = values
-	}
+	maps.Copy(r.Header, headers)
 	out := httptest.NewRecorder()
 	h.ServeHTTP(out, r)
 	return out
@@ -245,11 +244,9 @@ func TestEndpointsMethodsMetricsAndLimits(t *testing.T) {
 	concHandler := newHandler(c, handlerOptions{Client: blockingClient})
 	var firstCode int
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		firstCode = proxyRequest(t, concHandler, "GET", infoRefsPath, nil, "").Code
-	}()
+	})
 	<-entered
 	if out := proxyRequest(t, concHandler, "GET", infoRefsPath, nil, ""); out.Code != 429 {
 		t.Fatalf("concurrency limit not enforced: got %d", out.Code)
@@ -579,7 +576,7 @@ func TestRedirectRewriteAndRejections(t *testing.T) {
 	errorsOf := func(t *testing.T) string {
 		t.Helper()
 		out := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
-		for _, line := range strings.Split(out.Body.String(), "\n") {
+		for line := range strings.SplitSeq(out.Body.String(), "\n") {
 			if strings.HasPrefix(line, "gitrelay_upstream_errors_total ") {
 				return line
 			}
@@ -626,7 +623,7 @@ func TestRedirectRewriteAndRejections(t *testing.T) {
 		t.Fatalf("post code=%d body=%q loc=%q", posted.Code, posted.Body.String(), posted.Header().Get("Location"))
 	}
 	loops, redirects := 0, 0
-	for _, line := range strings.Split(logs.String(), "\n") {
+	for line := range strings.SplitSeq(logs.String(), "\n") {
 		switch {
 		case strings.Contains(line, `"error_kind":"upstream_redirect_loop"`):
 			loops++

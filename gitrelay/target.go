@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -210,10 +211,8 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 	if len(parts) < 3 || !isValidOwner(parts[0]) || !isValidRepo(parts[1]) {
 		return target{}, errors.New("invalid owner or repository")
 	}
-	for _, part := range parts {
-		if part == "" {
-			return target{}, errors.New("empty upstream path component")
-		}
+	if slices.Contains(parts, "") {
+		return target{}, errors.New("empty upstream path component")
 	}
 	repo := strings.TrimSuffix(parts[1], ".git")
 	if repo == "" || repo == "." || repo == ".." || strings.HasSuffix(repo, ".git") {
@@ -315,7 +314,7 @@ func hasSafeAssetPath(u *url.URL) bool {
 	if !strings.HasPrefix(u.Path, "/") {
 		return false
 	}
-	for _, seg := range strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/") {
+	for seg := range strings.SplitSeq(strings.TrimPrefix(u.EscapedPath(), "/"), "/") {
 		if seg == "" {
 			return false
 		}
