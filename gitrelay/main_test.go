@@ -436,10 +436,8 @@ func (acceptFailListener) Addr() net.Addr {
 
 func TestAcceptFailure(t *testing.T) {
 	origListen := listenFn
-	origTimeout := shutdownTimeout
 	t.Cleanup(func() {
 		listenFn = origListen
-		shutdownTimeout = origTimeout
 	})
 	listenFn = func(string, string) (net.Listener, error) { return acceptFailListener{}, nil }
 	t.Setenv("LISTEN_ADDR", "127.0.0.1:8080")
@@ -457,10 +455,8 @@ func TestAcceptFailure(t *testing.T) {
 }
 
 func TestShutdownTimeout(t *testing.T) {
-	origListen := listenFn
 	origTimeout := shutdownTimeout
 	t.Cleanup(func() {
-		listenFn = origListen
 		shutdownTimeout = origTimeout
 	})
 	shutdownTimeout = 200 * time.Millisecond
