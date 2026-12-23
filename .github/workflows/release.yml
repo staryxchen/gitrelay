@@ -16,6 +16,8 @@ jobs:
   pipeline:
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/_release-pipeline.yml
     with:
       version: ${{ github.ref_name }}
