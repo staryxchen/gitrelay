@@ -305,7 +305,8 @@ check_push_rejected() {
     return
   fi
 
-  local reject_ref="refs/heads/gitrelay-e2e-should-fail-$(random_suffix)"
+  local reject_ref
+  reject_ref="refs/heads/gitrelay-e2e-should-fail-$(random_suffix)"
   if git -C "$repo_dir" push origin "HEAD:${reject_ref}" >"$out_file" 2>&1; then
     local del_out="${out_file}.delete"
     if delete_remote_ref "$repo_dir" "$reject_ref" "$del_out"; then

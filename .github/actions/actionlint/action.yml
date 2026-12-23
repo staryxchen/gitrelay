@@ -1,0 +1,8 @@
+name: Run actionlint
+description: Run pinned actionlint across GitHub Actions workflows.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12

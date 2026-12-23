@@ -439,7 +439,7 @@ check_caddy_443_listeners() {
   read -r total_443 caddy_443 max_pid <<< "$result"
 
   if (( max_pid > 1 )); then
-    printf '[WARN] Caddy has %d listeners on :443 in the same PID (stale SO_REUSEPORT socket?); re-run with --restart or run `systemctl restart caddy`\n' "$max_pid"
+    printf "[WARN] Caddy has %d listeners on :443 in the same PID (stale SO_REUSEPORT socket?); re-run with --restart or run \`systemctl restart caddy\`\n" "$max_pid"
     return 2
   fi
   if (( caddy_443 > 1 )); then

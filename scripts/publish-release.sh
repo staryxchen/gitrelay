@@ -173,7 +173,7 @@ if [[ "$mode" == "nightly" ]]; then
   notes_file="$(mktemp)"
   built_at="$(TZ=UTC date '+%Y-%m-%dT%H:%M:%SZ')"
   {
-    printf 'Automated nightly build from commit `%s` (%s).\n\n' "$sha" "$built_at"
+    printf "Automated nightly build from commit \`%s\` (%s).\n\n" "$sha" "$built_at"
     printf '### SHA256SUMS\n\n```text\n'
     cat "$sums_file"
     printf '```\n'
@@ -214,7 +214,7 @@ else
     else
       notes_file="$(mktemp)"
       {
-        printf 'Initial release `%s` from commit `%s`.\n\n' "$tag" "$sha"
+        printf "Initial release \`%s\` from commit \`%s\`.\n\n" "$tag" "$sha"
         printf '### SHA256SUMS\n\n```text\n'
         cat "$sums_file"
         printf '```\n\n'
