@@ -1,6 +1,22 @@
+<div align="center">
+
 # gitrelay
 
-面向低配个人 VPS 的无状态 GitHub Git Smart HTTP 中继。在 GitHub 仓库地址前拼接你自己的中继域名，即可加速 `git clone` 和 `git fetch`：
+面向低配个人 VPS 的无状态 GitHub Git Smart HTTP 中继
+
+[![CI](https://img.shields.io/github/actions/workflow/status/staryxchen/gitrelay/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/staryxchen/gitrelay/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/staryxchen/gitrelay?style=flat-square&label=Release)](https://github.com/staryxchen/gitrelay/releases)
+[![Go Version](https://img.shields.io/github/go-mod/go-version/staryxchen/gitrelay?style=flat-square&label=Go)](go.mod)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen?style=flat-square)](go.mod)
+[![License](https://img.shields.io/github/license/staryxchen/gitrelay?style=flat-square&label=License)](LICENSE)
+
+[客户端使用](docs/client.md) · [服务端部署](docs/server.md) · [架构设计](docs/design.md) · [开发指南](AGENTS.md)
+
+</div>
+
+---
+
+在 GitHub 仓库地址前拼接你自己的中继域名，即可加速 `git clone` 和 `git fetch`：
 
 ```sh
 git clone https://relay.example.com/https://github.com/OWNER/REPO
@@ -16,6 +32,16 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 - **分层安全隔离**：进程强制仅监听本机回环地址，TLS 与公网访问控制（源 IP 白名单、mTLS 等）统一交由宿主机反代（Caddy / Nginx）。
 - **零服务端凭据**：不保存常驻 PAT，私密仓库与 `git push` 均通过默认关闭的显式开关按需透传客户端凭据；公开 Release / Archive 下载绝不透传 `Authorization` 或 `Cookie`。
 - **O(1) 轻量观测**：结构化 JSON 日志输出到 `journald`，回环 `/metrics` 暴露固定标量指标，无需外部监控栈。
+
+## 能力与可选开关
+
+| 能力 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| 公开仓库 `clone` / `fetch` | — | 开启 | 仅转发 `https://github.com:443` Git Smart HTTP 只读请求 |
+| 私密仓库凭据透传 | `ENABLE_AUTH_PASSTHROUGH` | `false` | 按需透传客户端 `Authorization`（仅限 `github.com`）与 `401` `WWW-Authenticate` |
+| `git push` 推送 | `ENABLE_PUSH` | `false` | 放行 `git-receive-pack`（启动时要求同时开启 `ENABLE_AUTH_PASSTHROUGH=true`） |
+| 公开 Release 资产下载 | `ENABLE_RELEASE_DOWNLOAD` | `false` | 放行 `GET`/`HEAD`，支持 `Range` 断点续传与最多 2 跳白名单域名流式跟随，零凭据透传 |
+| 公开 Archive 源码包下载 | `ENABLE_ARCHIVE_DOWNLOAD` | `false` | 放行 `GET`/`HEAD`（`.tar.gz`/`.zip`），最多 2 跳跟随至 `codeload.github.com`，零凭据透传 |
 
 ## 工作原理
 
