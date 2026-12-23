@@ -10,7 +10,8 @@
 
 - `gitrelay/`：全部 Go 源码与测试（`package main`，含目标路径解析、公网 IP 固定拨号、流式处理器、指标与真实 `git-http-backend` 集成测试）。
 - `deploy/`：原生 `systemd` 服务单元、宿主机 Caddy 2 配置模板与环境变量示例。
-- `scripts/`：多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）、公网/回环端到端校验（`verify-e2e.sh`），以及宿主机白名单与健康诊断运维（`ops.sh`）。
+- `scripts/`：本地统一校验（`check.sh`）、多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）、公网/回环端到端校验（`verify-e2e.sh`），以及宿主机白名单与健康诊断运维（`ops.sh`）。
+- `.githooks/`：原生 Git Hook（`pre-commit`），提交前自动调用 `scripts/check.sh --fast`。
 - `docs/`：使用、部署运维与架构决策文档。
 - `.github/workflows/`：PR 门禁（`ci.yml`）、每日预发布（`nightly.yml`）与标签正式发布（`release.yml`）。
 
@@ -33,9 +34,31 @@
 
 依赖环境为 Go 1.26 或更新版本、本机 `git`（需包含 `git-http-backend`），以及本机 `shellcheck`。全部测试离线运行，不依赖公网 GitHub。
 
+### Git 预提交钩子与统一本地校验
+
+首次克隆仓库后，可执行一次以下命令启用仓库内置的原生 Git `pre-commit` 钩子（零第三方依赖，仅依赖 Git、Bash 与 Go）：
+
+```sh
+git config core.hooksPath .githooks
+```
+
+`.githooks/pre-commit` 会在每次 `git commit` 前调用 `./scripts/check.sh --fast`，仅执行快速静态检查（`gofmt`、`go vet ./...` 与 `scripts/*.sh`、`.githooks/*` 的 `bash -n` 语法校验），避免在提交阶段运行耗时的竞态测试。
+
+推送前推荐使用统一校验脚本一次运行完整本地检查：
+
+```sh
+./scripts/check.sh
+```
+
+本地检查与 `.github/workflows/ci.yml` 的对应关系：
+
+- `./scripts/check.sh --fast`：执行 `gofmt -l .`（失败时输出 `gofmt -d .`）、`go vet ./...`、`bash -n`（`scripts/*.sh` 与 `.githooks/*`），对应 `test` 与 `build` job 中的快速静态检查。
+- `./scripts/check.sh`：在上述快速检查基础上继续执行 `go test -race -count=1 ./...` 与 Linux 静态构建，覆盖 `test` 与 `build` job 的核心验证。
+- 额外 CI 静态检查：`shellcheck scripts/*.sh`、`actionlint`（`build` job）以及 `govulncheck`（`vulncheck` job）。
+
 ### 单元测试、竞态检测与静态构建
 
-格式与 `gofmt` 不一致时，`gofmt -d .` 把 diff 打到标准输出，退出码为 1。
+如需分步手动执行各项本地校验（格式与 `gofmt` 不一致时，`gofmt -d .` 把 diff 打到标准输出）：
 
 ```sh
 gofmt -d .
