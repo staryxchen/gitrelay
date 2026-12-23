@@ -227,16 +227,16 @@ else
   echo 'ENABLE_AUTH_PASSTHROUGH=true' >> /etc/gitrelay/gitrelay.env
 fi
 systemctl restart gitrelay
-journalctl -u gitrelay -n 20 --no-pager | grep '"auth_passthrough":true'
+./scripts/ops.sh status
 ```
 
-此时只允许拉取与克隆私密仓库，`git push` 仍返回 `400`。
+确认输出中的 `[OK] features:` 包含 `auth_passthrough=true`。此时只允许拉取与克隆私密仓库，`git push` 仍返回 `400`。
 
 ### 5.3 开启 git push
 
 仅当 `ENABLE_AUTH_PASSTHROUGH=true` 且 `ENABLE_PUSH=true` 时放行 `git-receive-pack`；若仅开启 `ENABLE_PUSH=true` 而未打开认证透传，进程拒绝启动并报错 `ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true`。推送请求体上限由 `GIT_PUSH_MAX_BYTES` 控制（默认 128 MiB，最大 1 GiB，超限返回 `413`）。
 
-完成 5.1 节后更新 `/etc/gitrelay/gitrelay.env` 并核对启动日志：
+完成 5.1 节后更新 `/etc/gitrelay/gitrelay.env` 并核对运行状态：
 
 ```sh
 mkdir -p /etc/gitrelay
@@ -247,8 +247,10 @@ grep -q '^GIT_PUSH_MAX_BYTES=' /etc/gitrelay/gitrelay.env || echo 'GIT_PUSH_MAX_
 sed -i 's/^ENABLE_AUTH_PASSTHROUGH=.*/ENABLE_AUTH_PASSTHROUGH=true/' /etc/gitrelay/gitrelay.env
 sed -i 's/^ENABLE_PUSH=.*/ENABLE_PUSH=true/' /etc/gitrelay/gitrelay.env
 systemctl restart gitrelay
-journalctl -u gitrelay -n 20 --no-pager | grep '"auth_passthrough":true' | grep '"push_enabled":true'
+./scripts/ops.sh status
 ```
+
+确认输出中的 `[OK] features:` 包含 `auth_passthrough=true` 与 `push=true`。
 
 ### 5.4 开启公开 Release 资产流式下载
 
@@ -263,10 +265,10 @@ else
   echo 'ENABLE_RELEASE_DOWNLOAD=true' >> /etc/gitrelay/gitrelay.env
 fi
 systemctl restart gitrelay
-journalctl -u gitrelay -n 20 --no-pager | grep '"release_download_enabled":true'
+./scripts/ops.sh status
 ```
 
-开启后仅放行 `GET` 与 `HEAD` 的公开 Release 下载路径，服务端最多跟随 2 跳并仅允许拨号 `github.com:443`、`release-assets.githubusercontent.com:443` 与 `objects.githubusercontent.com:443`。
+确认输出中的 `[OK] features:` 包含 `release_download=true`。开启后仅放行 `GET` 与 `HEAD` 的公开 Release 下载路径，服务端最多跟随 2 跳并仅允许拨号 `github.com:443`、`release-assets.githubusercontent.com:443` 与 `objects.githubusercontent.com:443`。
 
 ### 5.5 开启公开 Archive 源码包流式下载
 
@@ -281,10 +283,10 @@ else
   echo 'ENABLE_ARCHIVE_DOWNLOAD=true' >> /etc/gitrelay/gitrelay.env
 fi
 systemctl restart gitrelay
-journalctl -u gitrelay -n 20 --no-pager | grep '"archive_download_enabled":true'
+./scripts/ops.sh status
 ```
 
-开启后仅放行 `GET` 与 `HEAD` 的公开 Archive 路径（`.tar.gz` / `.zip`），服务端最多跟随 2 跳并仅允许拨号 `github.com:443` 与 `codeload.github.com:443`。
+确认输出中的 `[OK] features:` 包含 `archive_download=true`。开启后仅放行 `GET` 与 `HEAD` 的公开 Archive 路径（`.tar.gz` / `.zip`），服务端最多跟随 2 跳并仅允许拨号 `github.com:443` 与 `codeload.github.com:443`。
 
 ## 6. 配置、日志与 `/metrics` 参考
 
@@ -307,7 +309,7 @@ journalctl -u gitrelay -n 20 --no-pager | grep '"archive_download_enabled":true'
 
 ### 6.2 常用排查命令
 
-`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay healthcheck`、回环 `/metrics` 摘要、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`：
+`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay --version` 二进制版本、`/etc/gitrelay/gitrelay.env` 中各可选能力开关状态、`gitrelay healthcheck`、回环 `/metrics` 摘要（含存在时的推送与 Release/Archive 下载计数）、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`：
 
 ```sh
 ./scripts/ops.sh status
