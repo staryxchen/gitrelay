@@ -507,7 +507,9 @@ test_feature_push_auth_dependency_and_max_bytes() {
      "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" push >/dev/null 2>&1; then
     return 1
   fi
-  ! grep -q '^ENABLE_PUSH=true$' "$envf"
+  if grep -q '^ENABLE_PUSH=true$' "$envf"; then
+    return 1
+  fi
 
   # Invalid push-max-bytes values must fail
   local bad
