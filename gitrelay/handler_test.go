@@ -1915,3 +1915,108 @@ func TestMixedCaseUpstreamSchemeAndHost(t *testing.T) {
 		}
 	}
 }
+
+func TestSchemeLessGitHubPaths(t *testing.T) {
+	const (
+		gitBody     = "0000"
+		releaseBody = "release-data"
+		archiveBody = "archive-data"
+	)
+	upstream := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != allowedUpstreamHost {
+			t.Errorf("upstream host = %q, want canonical %q", r.Host, allowedUpstreamHost)
+		}
+		switch r.URL.Path {
+		case "/o/r.git/info/refs":
+			w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+			_, _ = io.WriteString(w, gitBody)
+		case "/o/r/releases/download/v1/app.tar.gz", "/o/r/releases/latest/download/app.tar.gz":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(releaseBody)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, releaseBody)
+			}
+		case "/o/r/archive/refs/heads/main.tar.gz":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(archiveBody)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, archiveBody)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	cfg := testConfig()
+	cfg.EnableReleaseDownload = true
+	cfg.EnableArchiveDownload = true
+	h := newHandler(cfg, handlerOptions{Client: upstream})
+
+	for _, tc := range []struct {
+		method, path, wantBody string
+	}{
+		{http.MethodGet, "/github.com/o/r.git/info/refs?service=git-upload-pack", gitBody},
+		{http.MethodGet, "/GitHub.com/o/r.git/info/refs?service=git-upload-pack", gitBody},
+		{http.MethodGet, "/github.com/o/r/releases/download/v1/app.tar.gz", releaseBody},
+		{http.MethodGet, "/GITHUB.COM/o/r/releases/download/v1/app.tar.gz", releaseBody},
+		{http.MethodHead, "/github.com/o/r/releases/download/v1/app.tar.gz", ""},
+		{http.MethodHead, "/GitHub.com/o/r/releases/download/v1/app.tar.gz", ""},
+		{http.MethodHead, "/github.com/o/r/releases/latest/download/app.tar.gz", ""},
+		{http.MethodGet, "/github.com/o/r/archive/refs/heads/main.tar.gz", archiveBody},
+		{http.MethodHead, "/github.com/o/r/archive/refs/heads/main.tar.gz", ""},
+		{http.MethodHead, "/GitHub.com/o/r/archive/refs/heads/main.tar.gz", ""},
+	} {
+		rec := proxyRequest(t, h, tc.method, tc.path, nil, "")
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.wantBody {
+			t.Fatalf("%s %s status=%d body=%q, want 200 %q", tc.method, tc.path, rec.Code, rec.Body.String(), tc.wantBody)
+		}
+	}
+
+	// Malformed scheme-less release HEAD returns 400 (passes checkMethod, fails parseTarget).
+	if bad := proxyRequest(t, h, http.MethodHead, "/github.com/o/r/releases/download/v1/app.tar.gz?extra=1", nil, ""); bad.Code != http.StatusBadRequest {
+		t.Fatalf("malformed scheme-less release HEAD status=%d, want 400", bad.Code)
+	}
+
+	// Disallowed scheme-less HEAD paths must return 405 before rate-limit accounting.
+	limitedCfg := testConfig()
+	limitedCfg.EnableReleaseDownload = true
+	limitedCfg.RequestsPerSec = 1
+	limitedCfg.Burst = 1
+	limited := newHandler(limitedCfg, handlerOptions{Client: upstream})
+	_ = proxyRequest(t, limited, http.MethodGet, "/metrics", nil, "") // exhaust burst
+
+	for _, path := range []string{
+		"/github.com/o/r.git/info/refs?service=git-upload-pack",
+		"/github.com/o/r/archive/refs/heads/main.tar.gz", // archive disabled
+		"/github.com",
+		"/github.com.evil.test/o/r/releases/download/v1/app.tar.gz",
+		"/GitHub.com.evil.test/o/r/releases/download/v1/app.tar.gz",
+		"/github.com:443/o/r/releases/download/v1/app.tar.gz",
+		"/github.com@evil.test/o/r/releases/download/v1/app.tar.gz",
+		"/GitHub.com/o/r/RELEASES/download/v1/app.tar.gz",
+	} {
+		if head := proxyRequest(t, limited, http.MethodHead, path, nil, ""); head.Code != http.StatusMethodNotAllowed || head.Header().Get("Allow") != "GET, POST" {
+			t.Fatalf("rate-exhausted HEAD %s status=%d allow=%q, want 405 GET, POST", path, head.Code, head.Header().Get("Allow"))
+		}
+	}
+
+	// Double-slash path must also return 405 on HEAD before rate limiting and 400 on GET.
+	doubleSlashHead := httptest.NewRecorder()
+	limited.ServeHTTP(doubleSlashHead, &http.Request{
+		Method: http.MethodHead,
+		URL:    &url.URL{Path: "//github.com/o/r/releases/download/v1/app.tar.gz"},
+		Header: make(http.Header),
+	})
+	if doubleSlashHead.Code != http.StatusMethodNotAllowed || doubleSlashHead.Header().Get("Allow") != "GET, POST" {
+		t.Fatalf("double-slash HEAD status=%d allow=%q, want 405 GET, POST", doubleSlashHead.Code, doubleSlashHead.Header().Get("Allow"))
+	}
+	doubleSlashGet := httptest.NewRecorder()
+	h.ServeHTTP(doubleSlashGet, &http.Request{
+		Method: http.MethodGet,
+		URL:    &url.URL{Path: "//github.com/o/r/releases/download/v1/app.tar.gz"},
+		Header: make(http.Header),
+	})
+	if doubleSlashGet.Code != http.StatusBadRequest {
+		t.Fatalf("double-slash GET status=%d, want 400", doubleSlashGet.Code)
+	}
+}

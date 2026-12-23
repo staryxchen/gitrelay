@@ -194,6 +194,60 @@ func TestParseTargetBoundaries(t *testing.T) {
 		{"GET", "/HTTP://GitHub.com/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
 		{"GET", "/HTTPS://u:p@GitHub.com/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
 		{"GET", "/HTTPS://GitHub.com/o/r/RELEASES/download/v1/a.zip", false, 0, "", "", "", false, true},
+		{
+			"GET", "/github.com/o/r.git/info/refs?service=git-upload-pack",
+			true, actionUploadPackRefs, "o", "r",
+			"https://github.com/o/r.git/info/refs?service=git-upload-pack", false, false,
+		},
+		{
+			"GET", "/github.com/o/r/info/refs?service=git-upload-pack",
+			true, actionUploadPackRefs, "o", "r",
+			"https://github.com/o/r.git/info/refs?service=git-upload-pack", false, false,
+		},
+		{
+			"POST", "/github.com/o/r.git/git-upload-pack",
+			true, actionUploadPack, "o", "r",
+			"https://github.com/o/r.git/git-upload-pack", false, false,
+		},
+		{
+			"GET", "/github.com/o/r.git/info/refs?service=git-receive-pack",
+			true, actionReceivePackRefs, "o", "r",
+			"https://github.com/o/r.git/info/refs?service=git-receive-pack", true, false,
+		},
+		{
+			"POST", "/github.com/o/r.git/git-receive-pack",
+			true, actionReceivePack, "o", "r",
+			"https://github.com/o/r.git/git-receive-pack", true, false,
+		},
+		{"GET", "/github.com/o/r.git/info/refs?service=git-receive-pack", false, 0, "", "", "", false, false},
+		{
+			"GET", "/github.com/o/r/releases/download/v1.0.0/app.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/download/v1.0.0/app.tar.gz", false, true,
+		},
+		{
+			"HEAD", "/github.com/o/r/releases/latest/download/app.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/latest/download/app.tar.gz", false, true,
+		},
+		{"GET", "/github.com/o/r/releases/download/v1.0.0/app.tar.gz", false, 0, "", "", "", false, false},
+		{"GET", "/github.com", false, 0, "", "", "", false, false},
+		{"GET", "/GitHub.com", false, 0, "", "", "", false, false},
+		{"GET", "/github.com.evil.test/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/GitHub.com.evil.test/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/github.com:443/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/github.com@evil.test/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{
+			"GET", "/GitHub.com/o/r.git/info/refs?service=git-upload-pack",
+			true, actionUploadPackRefs, "o", "r",
+			"https://github.com/o/r.git/info/refs?service=git-upload-pack", false, false,
+		},
+		{
+			"GET", "/GITHUB.COM/o/r/releases/download/v1.0.0/app.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/download/v1.0.0/app.tar.gz", false, true,
+		},
+		{"GET", "/GitHub.com/o/r/RELEASES/download/v1/a.zip", false, 0, "", "", "", false, true},
 	}
 	for _, tt := range tests {
 		name := tt.method + " " + tt.path
@@ -221,6 +275,10 @@ func TestParseTargetBoundaries(t *testing.T) {
 	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false, false)
 	if err == nil || err.Error() != "invalid upstream URL" {
 		t.Fatalf("newline path err=%v", err)
+	}
+	_, err = parseTarget(http.MethodGet, "//github.com/o/r.git/info/refs", "service=git-upload-pack", false, false, false)
+	if err == nil || err.Error() != "invalid upstream URL" {
+		t.Fatalf("double-slash path err=%v", err)
 	}
 	if _, ok := decodePathSegment("%zz"); ok {
 		t.Fatal("invalid percent escape accepted")
@@ -333,6 +391,16 @@ func TestParseArchiveTargetBoundaries(t *testing.T) {
 		{"GET", "/HTTPS://GitHub.com.evil.test/o/r/archive/refs/heads/main.tar.gz", false, "", true},
 		{"GET", "/HTTP://GitHub.com/o/r/archive/refs/heads/main.tar.gz", false, "", true},
 		{"GET", "/HTTPS://GitHub.com/o/r/ARCHIVE/refs/heads/main.tar.gz", false, "", true},
+		{"GET", "/github.com/o/r/archive/refs/heads/main.tar.gz", false, "", false},
+		{"GET", "/github.com/o/r/archive/refs/heads/main.tar.gz", true, "https://github.com/o/r/archive/refs/heads/main.tar.gz", true},
+		{"HEAD", "/github.com/o/r/archive/refs/tags/v1.0.0.zip", true, "https://github.com/o/r/archive/refs/tags/v1.0.0.zip", true},
+		{"GET", "/github.com.evil.test/o/r/archive/refs/heads/main.tar.gz", false, "", true},
+		{"GET", "/GitHub.com.evil.test/o/r/archive/refs/heads/main.tar.gz", false, "", true},
+		{"GET", "/github.com:443/o/r/archive/refs/heads/main.tar.gz", false, "", true},
+		{"GET", "/github.com@evil.test/o/r/archive/refs/heads/main.tar.gz", false, "", true},
+		{"GET", "/GitHub.com/o/r/archive/refs/heads/main.tar.gz", true, "https://github.com/o/r/archive/refs/heads/main.tar.gz", true},
+		{"HEAD", "/GITHUB.COM/o/r/archive/refs/tags/v1.0.0.zip", true, "https://github.com/o/r/archive/refs/tags/v1.0.0.zip", true},
+		{"GET", "/GitHub.com/o/r/ARCHIVE/refs/heads/main.tar.gz", false, "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
