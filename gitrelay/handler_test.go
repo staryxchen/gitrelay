@@ -221,8 +221,11 @@ func TestEndpointsMethodsMetricsAndLimits(t *testing.T) {
 	if out := proxyRequest(t, h, "GET", "/healthz", nil, ""); out.Code != 200 || out.Body.String() != "ok\n" {
 		t.Fatal("healthz failed", out.Code, out.Body.String())
 	}
-	if out := proxyRequest(t, h, "GET", "/https://github.com/o/r/archive/refs/heads/main.zip", nil, ""); out.Code != 400 {
-		t.Fatalf("disallowed path returned %d", out.Code)
+	if out := proxyRequest(t, h, "GET", "/https://github.com/o/r/archive/refs/heads/main.zip", nil, ""); out.Code != http.StatusForbidden {
+		t.Fatalf("disabled archive path returned %d, want 403", out.Code)
+	}
+	if out := proxyRequest(t, h, "GET", "/https://github.com/o/r/blob/main/README.md", nil, ""); out.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported path returned %d, want 400", out.Code)
 	}
 	now = now.Add(42 * time.Second)
 	metrics := proxyRequest(t, h, "GET", "/metrics", nil, "")
@@ -326,8 +329,8 @@ func TestGitUploadPackGzipAndBodyLimits(t *testing.T) {
 	if out := proxyRequest(t, h, "POST", uploadPackPath, nil, "0000"); out.Code != 415 {
 		t.Fatal("git content type not enforced", out.Code)
 	}
-	if out := proxyRequest(t, h, "POST", "/https://github.com/o/r.git/git-receive-pack", hdr, "0000"); out.Code != 400 {
-		t.Fatal("push accepted")
+	if out := proxyRequest(t, h, "POST", "/https://github.com/o/r.git/git-receive-pack", hdr, "0000"); out.Code != http.StatusForbidden {
+		t.Fatalf("push returned %d, want 403", out.Code)
 	}
 }
 
@@ -504,7 +507,8 @@ func TestSentinelCredentialAbsentFromLogsAndErrors(t *testing.T) {
 		client                                  *http.Client
 		want                                    int
 	}{
-		{"400", "/https://github.com/o/r/archive/refs/heads/main.zip", "", "", "", "", noUpstream, http.StatusBadRequest},
+		{"400", "/https://github.com/o/r/blob/main/README.md", "unsupported GitHub path or HTTP method\n", `"error_kind":"invalid_target"`, "", "", noUpstream, http.StatusBadRequest},
+		{"403", "/https://github.com/o/r/archive/refs/heads/main.zip", "archive downloads are disabled on this relay\n", `"error_kind":"feature_disabled"`, "", "", noUpstream, http.StatusForbidden},
 		{"401", infoRefsPath, "", "", "", "", scriptUpstream(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {`Basic realm="GitHub"`}}, "unauthorized", nil), http.StatusUnauthorized},
 		{"500", infoRefsPath, "", `"msg":"upstream error response"`, "", "", scriptUpstream(http.StatusInternalServerError, nil, "upstream", nil), http.StatusInternalServerError},
 		{"502_upstream_error", infoRefsPath, "upstream request failed\n", `"msg":"upstream request failed"`, "", "", sentinelErr, http.StatusBadGateway},
@@ -671,13 +675,22 @@ func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
 	})}
 
 	t.Run("disabled", func(t *testing.T) {
-		h := newHandler(testConfig(), handlerOptions{Client: noUpstream})
-		if out := proxyRequest(t, h, http.MethodGet, receiveRefs, recvHdr, ""); out.Code != http.StatusBadRequest {
-			t.Fatalf("refs code=%d", out.Code)
+		var logs bytes.Buffer
+		h := newHandler(testConfig(), handlerOptions{Client: noUpstream, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+		refsOut := proxyRequest(t, h, http.MethodGet, receiveRefs, recvHdr, "")
+		if refsOut.Code != http.StatusForbidden || refsOut.Body.String() != "git push is disabled on this relay\n" || refsOut.Header().Get("WWW-Authenticate") != "" {
+			t.Fatalf("refs code=%d body=%q www-auth=%q", refsOut.Code, refsOut.Body.String(), refsOut.Header().Get("WWW-Authenticate"))
 		}
-		if out := proxyRequest(t, h, http.MethodPost, receivePack, recvHdr, "0000"); out.Code != http.StatusBadRequest {
-			t.Fatalf("pack code=%d", out.Code)
+		packOut := proxyRequest(t, h, http.MethodPost, receivePack, recvHdr, "0000")
+		if packOut.Code != http.StatusForbidden || packOut.Body.String() != "git push is disabled on this relay\n" || packOut.Header().Get("WWW-Authenticate") != "" {
+			t.Fatalf("pack code=%d body=%q www-auth=%q", packOut.Code, packOut.Body.String(), packOut.Header().Get("WWW-Authenticate"))
 		}
+		logText := logs.String()
+		if !strings.Contains(logText, `"status":403`) || !strings.Contains(logText, `"error_kind":"feature_disabled"`) {
+			t.Fatalf("logs=%s", logText)
+		}
+		assertNoSentinel(t, logText, refsOut)
+		assertNoSentinel(t, logText, packOut)
 		metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
 		if upstreamCalls.Load() != 0 || !strings.Contains(metrics.Body.String(), "gitrelay_receive_pack_total 0\n") {
 			t.Fatalf("calls=%d metrics=%s", upstreamCalls.Load(), metrics.Body.String())
@@ -993,14 +1006,34 @@ func TestFlushErrorAbortsStream(t *testing.T) {
 }
 
 func TestReleaseDownloadDisabledByDefault(t *testing.T) {
+	var logs bytes.Buffer
 	h := newHandler(testConfig(), handlerOptions{
 		Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 			t.Fatal("upstream called when release download disabled")
 		}),
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
 	})
-	rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz", nil, "")
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("GET status=%d, want 400", rec.Code)
+	for _, path := range []string{
+		"/https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz",
+		"/https://github.com/boostorg/boost/releases/latest/download/boost-1.92.0-b2-nodocs.tar.xz",
+	} {
+		rec := proxyRequest(t, h, http.MethodGet, path, nil, "")
+		if rec.Code != http.StatusForbidden || rec.Body.String() != "release downloads are disabled on this relay\n" || rec.Header().Get("WWW-Authenticate") != "" {
+			t.Fatalf("GET %s status=%d body=%q www-auth=%q", path, rec.Code, rec.Body.String(), rec.Header().Get("WWW-Authenticate"))
+		}
+	}
+	if !strings.Contains(logs.String(), `"status":403`) || !strings.Contains(logs.String(), `"error_kind":"feature_disabled"`) {
+		t.Fatalf("logs=%s", logs.String())
+	}
+	for _, malformed := range []string{
+		"/https://github.com/o/r/releases/download/v1/a.zip?token=1",
+		"/https://github.com/o/r.git/releases/download/v1/a.zip",
+		"/https://github.com/o/r/releases/download/../a.zip",
+	} {
+		rec := proxyRequest(t, h, http.MethodGet, malformed, nil, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("malformed GET %s status=%d, want 400", malformed, rec.Code)
+		}
 	}
 	head := proxyRequest(t, h, http.MethodHead, "/https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz", nil, "")
 	if head.Code != http.StatusMethodNotAllowed || head.Header().Get("Allow") != "GET, POST" {
@@ -1260,9 +1293,30 @@ func TestArchiveDownloadStreamingAndGuardrails(t *testing.T) {
 	})
 
 	// Disabled by default.
-	disabled := newHandler(testConfig(), handlerOptions{Client: upstream})
-	if r := proxyRequest(t, disabled, http.MethodGet, archivePath, nil, ""); r.Code != http.StatusBadRequest {
-		t.Fatalf("disabled archive GET status=%d, want 400", r.Code)
+	var disabledLogs bytes.Buffer
+	disabled := newHandler(testConfig(), handlerOptions{
+		Client: upstream,
+		Logger: slog.New(slog.NewJSONHandler(&disabledLogs, nil)),
+	})
+	if r := proxyRequest(t, disabled, http.MethodGet, archivePath, nil, ""); r.Code != http.StatusForbidden ||
+		r.Body.String() != "archive downloads are disabled on this relay\n" ||
+		r.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("disabled archive GET status=%d body=%q www-auth=%q", r.Code, r.Body.String(), r.Header().Get("WWW-Authenticate"))
+	}
+	if !strings.Contains(disabledLogs.String(), `"status":403`) || !strings.Contains(disabledLogs.String(), `"error_kind":"feature_disabled"`) {
+		t.Fatalf("disabled archive logs=%s", disabledLogs.String())
+	}
+	for _, malformed := range []string{
+		archivePath + "?token=1",
+		"/https://github.com/o/r.git/archive/refs/heads/main.tar.gz",
+		"/https://github.com/o/r/archive/refs/../main.tar.gz",
+	} {
+		if r := proxyRequest(t, disabled, http.MethodGet, malformed, nil, ""); r.Code != http.StatusBadRequest {
+			t.Fatalf("malformed archive GET %s status=%d, want 400", malformed, r.Code)
+		}
+	}
+	if head := proxyRequest(t, disabled, http.MethodHead, archivePath, nil, ""); head.Code != http.StatusMethodNotAllowed || head.Header().Get("Allow") != "GET, POST" {
+		t.Fatalf("disabled archive HEAD status=%d allow=%q", head.Code, head.Header().Get("Allow"))
 	}
 
 	cfg := testConfig()

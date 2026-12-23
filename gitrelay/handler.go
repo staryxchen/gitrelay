@@ -216,6 +216,11 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload)
 	if err != nil {
+		if errors.Is(err, errFeatureDisabled) {
+			errorKind = "feature_disabled"
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 		errorKind = "invalid_target"
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
