@@ -107,7 +107,7 @@ func TestRealGitCloneFetchAndCompatibility(t *testing.T) {
 	h.run(t, true, "init", "--bare", "--template=", bare)
 	h.run(t, true, "init", "--template=", seed)
 	h.run(t, true, "-C", seed, "checkout", "-b", "main")
-	for i := 0; i < 60; i++ {
+	for i := range 60 {
 		h.commitFile(t, seed, "file.txt", fmt.Sprintf("v-%d", i), fmt.Sprintf("commit-%d", i))
 		h.run(t, true, "-C", seed, "branch", fmt.Sprintf("branch-with-long-negotiation-name-%03d", i))
 	}
