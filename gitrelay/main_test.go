@@ -26,7 +26,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func runCoverChild(t *testing.T, args string, extra []string, afterStart func(*os.Process)) (int, string) {
+func runCoverChild(t *testing.T, args string, extra []string, afterStart func(*os.Process)) (int, string, string) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0])
 	env := os.Environ()
@@ -42,9 +42,9 @@ func runCoverChild(t *testing.T, args string, extra []string, afterStart func(*o
 		env = append(dst, kv)
 	}
 	cmd.Env = env
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -54,14 +54,14 @@ func runCoverChild(t *testing.T, args string, extra []string, afterStart func(*o
 	}
 	err := cmd.Wait()
 	if err == nil {
-		return 0, out.String()
+		return 0, stdout.String(), stderr.String()
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode(), out.String()
+		return exitErr.ExitCode(), stdout.String(), stderr.String()
 	}
 	t.Fatal(err)
-	return -1, out.String()
+	return -1, stdout.String(), stderr.String()
 }
 
 func TestHealthcheckURL(t *testing.T) {
@@ -94,15 +94,23 @@ func TestParseCommand(t *testing.T) {
 		{[]string{"version"}, cmdVersion, true},
 		{[]string{"-v"}, 0, false},
 		{[]string{"-version"}, 0, false},
-		{[]string{"--help"}, 0, false},
+		{[]string{"--help"}, cmdHelp, true},
+		{[]string{"-h"}, cmdHelp, true},
+		{[]string{"help"}, cmdHelp, true},
 		{[]string{"serve"}, 0, false},
 		{[]string{"--version", "extra"}, 0, false},
 		{[]string{"version", "extra"}, 0, false},
 		{[]string{"healthcheck", "extra"}, 0, false},
+		{[]string{"--help", "extra"}, 0, false},
+		{[]string{"-h", "extra"}, 0, false},
+		{[]string{"help", "extra"}, 0, false},
 	} {
 		got, err := parseCommand(tt.args)
 		if (err == nil) != tt.ok || (tt.ok && got != tt.want) {
 			t.Errorf("parseCommand(%q) = (%v, %v), want (%v, ok=%v)", tt.args, got, err, tt.want, tt.ok)
+		}
+		if !tt.ok && err != nil && err.Error() != cliUsage {
+			t.Errorf("parseCommand(%q) err = %q, want %q", tt.args, err.Error(), cliUsage)
 		}
 	}
 }
@@ -245,8 +253,31 @@ func TestRunCLI(t *testing.T) {
 		}
 	})
 
+	t.Run("help, --help, and -h print usage to stdout and ignore invalid LISTEN_ADDR", func(t *testing.T) {
+		t.Setenv("LISTEN_ADDR", "invalid")
+		for _, arg := range []string{"--help", "-h", "help"} {
+			var stdout, stderr bytes.Buffer
+			called := false
+			code := runCLI(
+				[]string{arg},
+				&stdout,
+				&stderr,
+				info,
+				func() error { called = true; return checkHealth(os.Getenv("LISTEN_ADDR")) },
+				func() error {
+					called = true
+					_, err := loadConfig()
+					return err
+				},
+			)
+			if code != 0 || called || stdout.String() != cliHelp+"\n" || stderr.Len() != 0 {
+				t.Fatalf("%s = (code=%d, called=%v, stdout=%q, stderr=%q)", arg, code, called, stdout.String(), stderr.String())
+			}
+		}
+	})
+
 	t.Run("unknown arguments exit 2 and write stderr", func(t *testing.T) {
-		for _, args := range [][]string{{"--unknown"}, {"version", "extra"}} {
+		for _, args := range [][]string{{"--unknown"}, {"version", "extra"}, {"--help", "extra"}, {"-h", "extra"}, {"help", "extra"}} {
 			var stdout, stderr bytes.Buffer
 			called := false
 			code := runCLI(
@@ -257,7 +288,7 @@ func TestRunCLI(t *testing.T) {
 				func() error { called = true; return nil },
 				func() error { called = true; return nil },
 			)
-			if code != 2 || called || stdout.Len() != 0 || stderr.Len() == 0 {
+			if code != 2 || called || stdout.Len() != 0 || stderr.String() != cliUsage+"\n" {
 				t.Fatalf("runCLI(%q) = (code=%d, called=%v, stdout=%q, stderr=%q)", args, code, called, stdout.String(), stderr.String())
 			}
 		}
@@ -265,17 +296,23 @@ func TestRunCLI(t *testing.T) {
 
 	t.Run("healthcheck and server propagate status codes", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func() error { return nil }, func() error { return errors.New("boom") }); code != 0 {
-			t.Fatalf("healthcheck ok code = %d, want 0", code)
+		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func() error { return nil }, func() error { return errors.New("boom") }); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("healthcheck ok = (code=%d, stdout=%q, stderr=%q), want (0, \"\", \"\")", code, stdout.String(), stderr.String())
 		}
-		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func() error { return errors.New("down") }, func() error { return nil }); code != 1 {
-			t.Fatalf("healthcheck fail code = %d, want 1", code)
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func() error { return errors.New("down") }, func() error { return nil }); code != 1 || stdout.Len() != 0 || stderr.String() != "down\n" {
+			t.Fatalf("healthcheck fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"down\\n\")", code, stdout.String(), stderr.String())
 		}
-		if code := runCLI(nil, &stdout, &stderr, info, func() error { return errors.New("down") }, func() error { return nil }); code != 0 {
-			t.Fatalf("serve ok code = %d, want 0", code)
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(nil, &stdout, &stderr, info, func() error { return errors.New("down") }, func() error { return nil }); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("serve ok = (code=%d, stdout=%q, stderr=%q), want (0, \"\", \"\")", code, stdout.String(), stderr.String())
 		}
-		if code := runCLI(nil, &stdout, &stderr, info, func() error { return nil }, func() error { return errors.New("bind failed") }); code != 1 {
-			t.Fatalf("serve fail code = %d, want 1", code)
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(nil, &stdout, &stderr, info, func() error { return nil }, func() error { return errors.New("bind failed") }); code != 1 || stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("serve fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"\")", code, stdout.String(), stderr.String())
 		}
 	})
 }
@@ -329,20 +366,37 @@ func execBinary(t *testing.T, bin string, extraEnv []string, args ...string) (st
 }
 
 func TestChildProcess(t *testing.T) {
+	for _, arg := range []string{"--help", "-h", "help"} {
+		code, stdout, stderr := runCoverChild(t, arg, []string{"LISTEN_ADDR=not-a-valid-addr"}, nil)
+		if code != 0 || stdout != cliHelp+"\n" || stderr != "" {
+			t.Fatalf("%s = (code=%d, stdout=%q, stderr=%q), want (0, cliHelp, \"\")", arg, code, stdout, stderr)
+		}
+	}
+
+	code, stdout, stderr := runCoverChild(t, "--help extra", nil, nil)
+	if code != 2 || stdout != "" || stderr != cliUsage+"\n" {
+		t.Fatalf("--help extra = (code=%d, stdout=%q, stderr=%q), want (2, \"\", cliUsage)", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCoverChild(t, "healthcheck", []string{"LISTEN_ADDR=not-a-valid-addr"}, nil)
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "invalid LISTEN_ADDR") {
+		t.Fatalf("healthcheck invalid addr = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	closed := ln.Addr().String()
 	ln.Close()
-	code, out := runCoverChild(t, "healthcheck", []string{"LISTEN_ADDR=" + closed}, nil)
-	if code != 1 {
-		t.Fatalf("healthcheck code=%d out=%s", code, out)
+	code, stdout, stderr = runCoverChild(t, "healthcheck", []string{"LISTEN_ADDR=" + closed}, nil)
+	if code != 1 || stdout != "" || !strings.Contains(stderr, closed) {
+		t.Fatalf("healthcheck closed = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
 
-	code, out = runCoverChild(t, "", []string{"LISTEN_ADDR=0.0.0.0:8080"}, nil)
-	if code != 1 || !strings.Contains(out, "loopback") {
-		t.Fatalf("listen code=%d out=%s", code, out)
+	code, stdout, stderr = runCoverChild(t, "", []string{"LISTEN_ADDR=0.0.0.0:8080"}, nil)
+	if code != 1 || !strings.Contains(stdout, "loopback") || stderr != "" {
+		t.Fatalf("listen = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
 
 	ln, err = net.Listen("tcp", "127.0.0.1:0")
@@ -351,7 +405,7 @@ func TestChildProcess(t *testing.T) {
 	}
 	addr := ln.Addr().String()
 	ln.Close()
-	code, out = runCoverChild(t, "", []string{"LISTEN_ADDR=" + addr}, func(p *os.Process) {
+	code, stdout, stderr = runCoverChild(t, "", []string{"LISTEN_ADDR=" + addr}, func(p *os.Process) {
 		deadline := time.Now().Add(3 * time.Second)
 		for {
 			resp, getErr := http.Get("http://" + addr + "/healthz")
@@ -371,8 +425,8 @@ func TestChildProcess(t *testing.T) {
 			t.Fatal(sigErr)
 		}
 	})
-	if code != 0 || !strings.Contains(out, "service started") {
-		t.Fatalf("serve code=%d out=%s", code, out)
+	if code != 0 || !strings.Contains(stdout, "service started") || stderr != "" {
+		t.Fatalf("serve = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
 }
 
