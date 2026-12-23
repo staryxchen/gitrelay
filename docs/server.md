@@ -236,7 +236,7 @@ systemctl restart gitrelay
 ./scripts/ops.sh status
 ```
 
-确认输出中的 `[OK] features:` 包含 `auth_passthrough=true`。此时只允许拉取与克隆私密仓库，`git push` 仍返回 `400`。
+确认输出中的 `[OK] features:` 包含 `auth_passthrough=true`。此时只允许拉取与克隆私密仓库，`git push` 仍返回 `403`。
 
 ### 5.3 开启 git push
 
@@ -336,7 +336,7 @@ curl -s http://127.0.0.1:8080/metrics
 
 每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download` 或 `archive_download`）、`repo`（校验后的 `owner/repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
 
-发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release/Archive 文件名或重定向 `Location`。其中 `upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 上的 `3xx` 或 Release/Archive 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release/Archive 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release/Archive 2 跳内跟随不设置 `error_kind`。
+发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release/Archive 文件名或重定向 `Location`。其中 `feature_disabled` 表示请求命中了结构合法但服务端未开启的可选能力路由（`git push`、公开 Release 或公开 Archive 下载，响应 `403`），`invalid_target` 表示 URL 格式错误或不支持的 GitHub 路径（响应 `400`），`upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 上的 `3xx` 或 Release/Archive 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release/Archive 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release/Archive 2 跳内跟随不设置 `error_kind`。
 
 ### 6.4 `/metrics` 指标
 

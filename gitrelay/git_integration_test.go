@@ -170,7 +170,10 @@ func TestRealGitCloneFetchAndCompatibility(t *testing.T) {
 	}
 
 	h.commitFile(t, fetchClone, "file.txt", "push-attempt", "try-push")
-	h.run(t, false, "-C", fetchClone, "push", "origin", "HEAD:main")
+	pushOut := h.run(t, false, "-C", fetchClone, "push", "origin", "HEAD:main")
+	if !strings.Contains(pushOut, "git push is disabled on this relay") {
+		t.Fatalf("expected disabled push message in git output: %s", pushOut)
+	}
 	if sawPushAttempt.Load() {
 		t.Fatal("git-receive-pack reached upstream backend")
 	}
@@ -307,12 +310,15 @@ func TestRealGitAuthPassthrough(t *testing.T) {
 	logs = serve(true)
 	h.run(t, true, "-C", dst, "remote", "set-url", "origin", proxy.URL+repo)
 	h.commitFile(t, dst, "file.txt", "push-attempt", "try-push")
-	h.run(t, false, "-C", dst, "-c", "credential.helper="+gitCredentialHelper(authUser, "TEST_PAT"), "push", "origin", "HEAD:main")
+	pushOut := h.run(t, false, "-C", dst, "-c", "credential.helper="+gitCredentialHelper(authUser, "TEST_PAT"), "push", "origin", "HEAD:main")
 	text = finish(logs)
-	if receivePack.Load() != 0 || !strings.Contains(text, `"status":400`) {
-		t.Fatalf("push receivePack=%d logs=%s", receivePack.Load(), text)
+	if receivePack.Load() != 0 || leakedAuth.Load() != 0 ||
+		!strings.Contains(pushOut, "git push is disabled on this relay") ||
+		!strings.Contains(text, `"status":403`) ||
+		!strings.Contains(text, `"error_kind":"feature_disabled"`) {
+		t.Fatalf("push receivePack=%d leakedAuth=%d out=%s logs=%s", receivePack.Load(), leakedAuth.Load(), pushOut, text)
 	}
-	assertNoCredentials(t, text, authUser, authPAT)
+	assertNoCredentials(t, text+pushOut, authUser, authPAT)
 	assertRequestLog(text)
 }
 

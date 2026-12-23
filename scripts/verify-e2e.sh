@@ -314,7 +314,7 @@ check_push_rejected() {
     else
       fail "${label:+${label} }git push unexpectedly succeeded and cleanup delete of ${reject_ref} failed: $(read_err "$del_out")"
     fi
-  elif grep -qiE 'error: 400|error: 403|error: 405|unsupported GitHub path|not allowed' "$out_file"; then
+  elif grep -qiE 'error: 400|error: 403|error: 405|disabled on this relay|unsupported GitHub path|not allowed' "$out_file"; then
     pass "$pass_msg"
   else
     fail "${label:+${label} }git push failed with unexpected reason: $(read_err "$out_file")"
@@ -405,18 +405,18 @@ fi
 # 6. Reject default-disabled archive and release paths when corresponding E2E_*_URL is unset
 if [[ -z "$archive_url" ]]; then
   archive_code="$(http_status "${relay_url}/https://github.com/${repo}/archive/refs/heads/main.tar.gz")"
-  if [[ "$archive_code" == "400" ]]; then
-    pass "archive download disabled by default (HTTP 400)"
+  if [[ "$archive_code" == "403" ]]; then
+    pass "archive download disabled by default (HTTP 403)"
   else
-    fail "expected HTTP 400 for archive path when E2E_ARCHIVE_URL is unset, got ${archive_code}"
+    fail "expected HTTP 403 for archive path when E2E_ARCHIVE_URL is unset, got ${archive_code}"
   fi
 fi
 if [[ -z "$release_url" ]]; then
   release_def_code="$(http_status "${relay_url}/https://github.com/${repo}/releases/latest/download/SHA256SUMS")"
-  if [[ "$release_def_code" == "400" ]]; then
-    pass "release download disabled by default (HTTP 400)"
+  if [[ "$release_def_code" == "403" ]]; then
+    pass "release download disabled by default (HTTP 403)"
   else
-    fail "expected HTTP 400 for release path when E2E_RELEASE_URL is unset, got ${release_def_code}"
+    fail "expected HTTP 403 for release path when E2E_RELEASE_URL is unset, got ${release_def_code}"
   fi
 fi
 

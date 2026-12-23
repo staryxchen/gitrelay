@@ -19,10 +19,20 @@ const (
 	maxArchivePathBytes       = 512
 )
 
+type featureDisabledError string
+
+func (e featureDisabledError) Error() string { return string(e) }
+
+func (e featureDisabledError) Is(target error) bool { return target == errFeatureDisabled }
+
 var (
 	errUnsupportedRedirect = errors.New("unsupported upstream redirect")
 	errRedirectLoop        = errors.New("upstream redirect loop")
 	errRedirectLimit       = errors.New("upstream redirect limit exceeded")
+	errFeatureDisabled     = errors.New("feature disabled")
+	errPushDisabled        = featureDisabledError("git push is disabled on this relay")
+	errReleaseDisabled     = featureDisabledError("release downloads are disabled on this relay")
+	errArchiveDisabled     = featureDisabledError("archive downloads are disabled on this relay")
 )
 
 func isASCIIAlphaNum(b byte) bool {
@@ -226,21 +236,33 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/info/refs", "service=git-upload-pack", actionUploadPackRefs), nil
 	case pack && parts[2] == "git-upload-pack":
 		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/git-upload-pack", "", actionUploadPack), nil
-	case allowPush && refs && u.RawQuery == "service=git-receive-pack":
+	case refs && u.RawQuery == "service=git-receive-pack":
+		if !allowPush {
+			return target{}, errPushDisabled
+		}
 		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/info/refs", "service=git-receive-pack", actionReceivePackRefs), nil
-	case allowPush && pack && parts[2] == "git-receive-pack":
+	case pack && parts[2] == "git-receive-pack":
+		if !allowPush {
+			return target{}, errPushDisabled
+		}
 		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/git-receive-pack", "", actionReceivePack), nil
 	}
 	downloadMethod := method == http.MethodGet || method == http.MethodHead
-	if (allowRelease || allowArchive) && downloadMethod && u.RawQuery == "" {
+	if downloadMethod && u.RawQuery == "" && (parts[2] == "releases" || parts[2] == "archive") {
 		escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
-		if allowRelease {
+		switch parts[2] {
+		case "releases":
 			if releasePath, ok := parseReleasePath(owner, repo, parts[1], escapedParts); ok {
+				if !allowRelease {
+					return target{}, errReleaseDisabled
+				}
 				return smartTarget(owner, repo, releasePath, "", actionReleaseDownload), nil
 			}
-		}
-		if allowArchive {
+		case "archive":
 			if archivePath, ok := parseArchivePath(owner, repo, parts[1], escapedParts); ok {
+				if !allowArchive {
+					return target{}, errArchiveDisabled
+				}
 				return smartTarget(owner, repo, archivePath, "", actionArchiveDownload), nil
 			}
 		}

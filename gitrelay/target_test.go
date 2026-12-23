@@ -185,6 +185,66 @@ func TestParseTargetBoundaries(t *testing.T) {
 	}
 }
 
+func TestParseTargetFeatureDisabled(t *testing.T) {
+	disabledCases := []struct {
+		method, path string
+		wantMsg      string
+	}{
+		{http.MethodGet, "/https://github.com/o/r.git/info/refs?service=git-receive-pack", "git push is disabled on this relay"},
+		{http.MethodGet, "/https://github.com/o/r/info/refs?service=git-receive-pack", "git push is disabled on this relay"},
+		{http.MethodPost, "/https://github.com/o/r.git/git-receive-pack", "git push is disabled on this relay"},
+		{http.MethodPost, "/https:/github.com/o/r/git-receive-pack", "git push is disabled on this relay"},
+		{http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.zip", "release downloads are disabled on this relay"},
+		{http.MethodGet, "/https://github.com/o/r/releases/latest/download/a.zip", "release downloads are disabled on this relay"},
+		{http.MethodGet, "/https://github.com/o/r/archive/refs/heads/main.tar.gz", "archive downloads are disabled on this relay"},
+		{http.MethodGet, "/https://github.com/o/r/archive/a52073a.zip", "archive downloads are disabled on this relay"},
+	}
+	for _, tt := range disabledCases {
+		t.Run("disabled_"+tt.method+"_"+tt.path, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.path, nil)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false)
+			if !errors.Is(err, errFeatureDisabled) {
+				t.Fatalf("err=%v, want errors.Is(err, errFeatureDisabled)", err)
+			}
+			if err.Error() != tt.wantMsg {
+				t.Fatalf("err=%q, want %q", err.Error(), tt.wantMsg)
+			}
+		})
+	}
+
+	malformedCases := []struct {
+		method, path string
+	}{
+		{http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.zip?token=1"},
+		{http.MethodGet, "/https://github.com/o/r/releases/latest/download/a.zip?token=1"},
+		{http.MethodGet, "/https://github.com/o/r.git/releases/download/v1/a.zip"},
+		{http.MethodGet, "/https://github.com/o/r/releases/download/../a.zip"},
+		{http.MethodGet, "/https://github.com/o/r/releases/tag/v1"},
+		{http.MethodPost, "/https://github.com/o/r/releases/download/v1/a.zip"},
+		{http.MethodGet, "/https://github.com/o/r/archive/refs/heads/main.tar.gz?token=1"},
+		{http.MethodGet, "/https://github.com/o/r.git/archive/refs/heads/main.tar.gz"},
+		{http.MethodGet, "/https://github.com/o/r/archive/refs/../main.tar.gz"},
+		{http.MethodGet, "/https://github.com/o/r/archive/refs/heads/main.tgz"},
+		{http.MethodPost, "/https://github.com/o/r/archive/refs/heads/main.tar.gz"},
+		{http.MethodGet, "/https://github.com/o/r.git/info/refs?service=git-receive-pack&extra=1"},
+		{http.MethodPost, "/https://github.com/o/r.git/git-receive-pack?extra=1"},
+		{http.MethodGet, "/https://github.com/o/r/blob/main/README.md"},
+		{http.MethodGet, "/https://raw.githubusercontent.com/o/r/main/a.txt"},
+	}
+	for _, tt := range malformedCases {
+		t.Run("malformed_"+tt.method+"_"+tt.path, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.path, nil)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if errors.Is(err, errFeatureDisabled) {
+				t.Fatalf("malformed path returned errFeatureDisabled: %v", err)
+			}
+		})
+	}
+}
+
 func TestParseArchiveTargetBoundaries(t *testing.T) {
 	tooManySegs := "/https://github.com/o/r/archive" + strings.Repeat("/a", maxArchivePathSegments) + ".tar.gz"
 	tooLongPath := "/https://github.com/o/r/archive/" + strings.Repeat("a", 200) + "/" + strings.Repeat("b", 200) + "/" + strings.Repeat("c", 150) + ".tar.gz"
