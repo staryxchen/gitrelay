@@ -23,11 +23,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.26'
-          check-latest: true
-          cache: false
+      - uses: ./.github/actions/setup-go
       - run: gofmt -d .
       - run: go vet ./...
       - run: test -x "$(git --exec-path)/git-http-backend"
@@ -51,12 +47,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.26'
-          check-latest: true
-          cache: false
-      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+      - uses: ./.github/actions/setup-go
+      - uses: ./.github/actions/govulncheck
 
   build:
     name: build
@@ -64,11 +56,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.26'
-          check-latest: true
-          cache: false
+      - uses: ./.github/actions/setup-go
       - run: bash -n scripts/*.sh
       - env:
           GITRELAY_VERSION: dev
@@ -86,11 +74,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.26'
-          check-latest: true
-          cache: false
+      - uses: ./.github/actions/setup-go
       - run: test -x "$(git --exec-path)/git-http-backend"
       - name: Measure head coverage
         run: |
