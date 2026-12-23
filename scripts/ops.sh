@@ -46,28 +46,35 @@ JOURNALCTL_CMD="${JOURNALCTL_BIN:-journalctl}"
 SS_CMD="${SS_BIN:-ss}"
 CURL_CMD="${CURL_BIN:-curl}"
 
+readonly AWK_IPV4_HELPERS='
+  function is_digits(s) {
+    return s ~ /^[0-9]+$/
+  }
+  function valid_ipv4(ip,    parts, n, i) {
+    n = split(ip, parts, ".")
+    if (n != 4) return 0
+    for (i = 1; i <= 4; i++) {
+      if (!is_digits(parts[i])) return 0
+      if (length(parts[i]) > 1 && substr(parts[i], 1, 1) == "0") return 0
+      if (parts[i] + 0 < 0 || parts[i] + 0 > 255) return 0
+    }
+    return 1
+  }
+'
+
+join_lines_semicolon() {
+  awk 'NR == 1 { s = $0; next } { s = s "; " $0 } END { print s }' <<< "$1"
+}
+
 validate_ip_or_cidr() {
   local input="$1"
   if [[ -z "$input" ]] || [[ "$input" =~ [[:space:]\#\{\}\;\"\'\\] ]]; then
     return 1
   fi
 
-  awk -v val="$input" '
-    function is_digits(s) {
-      return s ~ /^[0-9]+$/
-    }
+  awk -v val="$input" "${AWK_IPV4_HELPERS}"'
     function is_hex_group(s) {
       return (length(s) >= 1 && length(s) <= 4 && s ~ /^[0-9a-fA-F]+$/)
-    }
-    function valid_ipv4(ip,    parts, n, i) {
-      n = split(ip, parts, ".")
-      if (n != 4) return 0
-      for (i = 1; i <= 4; i++) {
-        if (!is_digits(parts[i])) return 0
-        if (length(parts[i]) > 1 && substr(parts[i], 1, 1) == "0") return 0
-        if (parts[i] + 0 < 0 || parts[i] + 0 > 255) return 0
-      }
-      return 1
     }
     function valid_ipv6(ip,    last_colon, v4_tail, dbl, left, right, lparts, rparts, parts, n, ln, rn, i) {
       if (index(ip, ".") > 0) {
@@ -150,7 +157,7 @@ run_caddyfile_awk() {
       sub(/[ \t\r]+$/, "", s)
       return s
     }
-    function strip_comment(s,    i, ch, prev, in_dq, in_sq) {
+    function find_comment_start(s,    i, ch, prev, in_dq, in_sq) {
       in_dq = 0
       in_sq = 0
       prev = ""
@@ -162,12 +169,16 @@ run_caddyfile_awk() {
           in_sq = !in_sq
         } else if (ch == "#" && !in_dq && !in_sq) {
           if (i == 1 || prev == " " || prev == "\t") {
-            return substr(s, 1, i - 1)
+            return i
           }
         }
         prev = ch
       }
-      return s
+      return 0
+    }
+    function strip_comment(s,    idx) {
+      idx = find_comment_start(s)
+      return (idx > 0 ? substr(s, 1, idx - 1) : s)
     }
     function count_braces(s,    i, ch, prev, in_dq, in_sq, opens, closes) {
       in_dq = 0
@@ -206,27 +217,26 @@ run_caddyfile_awk() {
       }
       return 0
     }
-    function split_comment_suffix(s,    i, ch, prev, in_dq, in_sq) {
-      in_dq = 0
-      in_sq = 0
-      prev = ""
-      for (i = 1; i <= length(s); i++) {
-        ch = substr(s, i, 1)
-        if (ch == "\"" && !in_sq && prev != "\\") {
-          in_dq = !in_dq
-        } else if (ch == "'"'"'" && !in_dq && prev != "\\") {
-          in_sq = !in_sq
-        } else if (ch == "#" && !in_dq && !in_sq) {
-          if (i == 1 || prev == " " || prev == "\t") {
-            c_before = substr(s, 1, i - 1)
-            c_after = substr(s, i)
-            return
-          }
-        }
-        prev = ch
+    function split_comment_suffix(s,    idx) {
+      idx = find_comment_start(s)
+      if (idx > 0) {
+        c_before = substr(s, 1, idx - 1)
+        c_after = substr(s, idx)
+        return
       }
       c_before = s
       c_after = ""
+    }
+    function apply_brace_delta() {
+      depth += brace_delta
+      if (depth < 0) {
+        printf("error: unbalanced braces near line %d\n", NR) > "/dev/stderr"
+        exit 2
+      }
+      if (depth == 0) {
+        in_global = 0
+        cur_site = ""
+      }
     }
     {
       lines[NR] = $0
@@ -247,15 +257,7 @@ run_caddyfile_awk() {
             in_global = 0
             cur_site = hdr
           }
-          depth += brace_delta
-          if (depth < 0) {
-            printf("error: unbalanced braces near line %d\n", NR) > "/dev/stderr"
-            exit 2
-          }
-          if (depth == 0) {
-            in_global = 0
-            cur_site = ""
-          }
+          apply_brace_delta()
         }
         next
       }
@@ -266,15 +268,7 @@ run_caddyfile_awk() {
         allow_site[allow_count] = cur_site
       }
 
-      depth += brace_delta
-      if (depth < 0) {
-        printf("error: unbalanced braces near line %d\n", NR) > "/dev/stderr"
-        exit 2
-      }
-      if (depth == 0) {
-        in_global = 0
-        cur_site = ""
-      }
+      apply_brace_delta()
     }
     END {
       if (depth != 0) {
@@ -557,7 +551,7 @@ cmd_allow_modify() {
 
   local list_out list_joined
   list_out="$(run_caddyfile_awk list "$CADDYFILE_PATH" "$SITE_NAME" "")"
-  list_joined="$(awk 'NR == 1 { s = $0; next } { s = s "; " $0 } END { print s }' <<< "$list_out")"
+  list_joined="$(join_lines_semicolon "$list_out")"
   if [[ "$action" == "add" ]]; then
     printf 'added: %s (%s)\n' "$ip" "$list_joined"
   else
@@ -602,20 +596,15 @@ validate_loopback_listen_addr() {
   if [[ -z "$addr" ]] || [[ "$addr" =~ [[:space:]] ]]; then
     return 1
   fi
-  awk -v addr="$addr" '
+  awk -v addr="$addr" "${AWK_IPV4_HELPERS}"'
     function valid_port(p) {
-      if (p !~ /^[0-9]+$/) return 0
+      if (!is_digits(p)) return 0
       if (length(p) > 1 && substr(p, 1, 1) == "0") return 0
       return (p + 0 >= 1 && p + 0 <= 65535)
     }
-    function valid_loopback_ipv4(ip,    parts, n, i) {
-      n = split(ip, parts, ".")
-      if (n != 4) return 0
-      for (i = 1; i <= 4; i++) {
-        if (parts[i] !~ /^[0-9]+$/) return 0
-        if (length(parts[i]) > 1 && substr(parts[i], 1, 1) == "0") return 0
-        if (parts[i] + 0 < 0 || parts[i] + 0 > 255) return 0
-      }
+    function valid_loopback_ipv4(ip,    parts) {
+      if (!valid_ipv4(ip)) return 0
+      split(ip, parts, ".")
       return (parts[1] + 0 == 127)
     }
     BEGIN {
@@ -641,25 +630,28 @@ validate_loopback_listen_addr() {
   '
 }
 
+check_systemd_unit() {
+  local unit="$1"
+  local state
+  state="$("$SYSTEMCTL_CMD" is-active "$unit" 2>/dev/null || true)"
+  if [[ "$state" == "active" ]]; then
+    printf '[OK] systemd %s: active\n' "$unit"
+    return 0
+  fi
+  printf '[FAIL] systemd %s: %s\n' "$unit" "${state:-unknown}"
+  return 1
+}
+
 cmd_status() {
   local log_lines="$1"
   local fail_count=0
   local warn_count=0
 
-  local gitrelay_state caddy_state
-  gitrelay_state="$("$SYSTEMCTL_CMD" is-active gitrelay 2>/dev/null || true)"
-  if [[ "$gitrelay_state" == "active" ]]; then
-    printf '[OK] systemd gitrelay: active\n'
-  else
-    printf '[FAIL] systemd gitrelay: %s\n' "${gitrelay_state:-unknown}"
+  if ! check_systemd_unit gitrelay; then
     fail_count=$((fail_count + 1))
   fi
 
-  caddy_state="$("$SYSTEMCTL_CMD" is-active caddy 2>/dev/null || true)"
-  if [[ "$caddy_state" == "active" ]]; then
-    printf '[OK] systemd caddy: active\n'
-  else
-    printf '[FAIL] systemd caddy: %s\n' "${caddy_state:-unknown}"
+  if ! check_systemd_unit caddy; then
     fail_count=$((fail_count + 1))
   fi
 
@@ -731,7 +723,7 @@ cmd_status() {
     local allow_summary allow_err
     allow_err="$(mktemp)"
     if allow_summary="$(run_caddyfile_awk list "$CADDYFILE_PATH" "$SITE_NAME" "" 2>"$allow_err")"; then
-      printf '[OK] allowlist: %s\n' "$(awk 'NR == 1 { s = $0; next } { s = s "; " $0 } END { print s }' <<< "$allow_summary")"
+      printf '[OK] allowlist: %s\n' "$(join_lines_semicolon "$allow_summary")"
     else
       printf '[FAIL] Caddyfile allowlist (%s): %s\n' "$CADDYFILE_PATH" "$(tr '\n' ' ' < "$allow_err" | sed 's/ $//')"
       fail_count=$((fail_count + 1))
