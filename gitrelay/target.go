@@ -142,7 +142,7 @@ func normalizeUpstreamPrefix(escapedPath string) string {
 	if rest, ok := cutPrefixFold(raw, "https:/"); ok && !strings.HasPrefix(rest, "/") {
 		return "https://" + rest
 	}
-	if strings.HasPrefix(raw, allowedUpstreamHost+"/") {
+	if _, ok := cutPrefixFold(raw, allowedUpstreamHost+"/"); ok {
 		return "https://" + raw
 	}
 	return raw

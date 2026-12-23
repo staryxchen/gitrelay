@@ -232,10 +232,22 @@ func TestParseTargetBoundaries(t *testing.T) {
 		},
 		{"GET", "/github.com/o/r/releases/download/v1.0.0/app.tar.gz", false, 0, "", "", "", false, false},
 		{"GET", "/github.com", false, 0, "", "", "", false, false},
+		{"GET", "/GitHub.com", false, 0, "", "", "", false, false},
 		{"GET", "/github.com.evil.test/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{"GET", "/GitHub.com.evil.test/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
 		{"GET", "/github.com:443/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
 		{"GET", "/github.com@evil.test/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
-		{"GET", "/GITHUB.COM/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, false},
+		{
+			"GET", "/GitHub.com/o/r.git/info/refs?service=git-upload-pack",
+			true, actionUploadPackRefs, "o", "r",
+			"https://github.com/o/r.git/info/refs?service=git-upload-pack", false, false,
+		},
+		{
+			"GET", "/GITHUB.COM/o/r/releases/download/v1.0.0/app.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/download/v1.0.0/app.tar.gz", false, true,
+		},
+		{"GET", "/GitHub.com/o/r/RELEASES/download/v1/a.zip", false, 0, "", "", "", false, true},
 	}
 	for _, tt := range tests {
 		name := tt.method + " " + tt.path
@@ -383,9 +395,12 @@ func TestParseArchiveTargetBoundaries(t *testing.T) {
 		{"GET", "/github.com/o/r/archive/refs/heads/main.tar.gz", true, "https://github.com/o/r/archive/refs/heads/main.tar.gz", true},
 		{"HEAD", "/github.com/o/r/archive/refs/tags/v1.0.0.zip", true, "https://github.com/o/r/archive/refs/tags/v1.0.0.zip", true},
 		{"GET", "/github.com.evil.test/o/r/archive/refs/heads/main.tar.gz", false, "", true},
+		{"GET", "/GitHub.com.evil.test/o/r/archive/refs/heads/main.tar.gz", false, "", true},
 		{"GET", "/github.com:443/o/r/archive/refs/heads/main.tar.gz", false, "", true},
 		{"GET", "/github.com@evil.test/o/r/archive/refs/heads/main.tar.gz", false, "", true},
-		{"GET", "/GITHUB.COM/o/r/archive/refs/heads/main.tar.gz", false, "", true},
+		{"GET", "/GitHub.com/o/r/archive/refs/heads/main.tar.gz", true, "https://github.com/o/r/archive/refs/heads/main.tar.gz", true},
+		{"HEAD", "/GITHUB.COM/o/r/archive/refs/tags/v1.0.0.zip", true, "https://github.com/o/r/archive/refs/tags/v1.0.0.zip", true},
+		{"GET", "/GitHub.com/o/r/ARCHIVE/refs/heads/main.tar.gz", false, "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {

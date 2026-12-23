@@ -1956,11 +1956,15 @@ func TestSchemeLessGitHubPaths(t *testing.T) {
 		method, path, wantBody string
 	}{
 		{http.MethodGet, "/github.com/o/r.git/info/refs?service=git-upload-pack", gitBody},
+		{http.MethodGet, "/GitHub.com/o/r.git/info/refs?service=git-upload-pack", gitBody},
 		{http.MethodGet, "/github.com/o/r/releases/download/v1/app.tar.gz", releaseBody},
+		{http.MethodGet, "/GITHUB.COM/o/r/releases/download/v1/app.tar.gz", releaseBody},
 		{http.MethodHead, "/github.com/o/r/releases/download/v1/app.tar.gz", ""},
+		{http.MethodHead, "/GitHub.com/o/r/releases/download/v1/app.tar.gz", ""},
 		{http.MethodHead, "/github.com/o/r/releases/latest/download/app.tar.gz", ""},
 		{http.MethodGet, "/github.com/o/r/archive/refs/heads/main.tar.gz", archiveBody},
 		{http.MethodHead, "/github.com/o/r/archive/refs/heads/main.tar.gz", ""},
+		{http.MethodHead, "/GitHub.com/o/r/archive/refs/heads/main.tar.gz", ""},
 	} {
 		rec := proxyRequest(t, h, tc.method, tc.path, nil, "")
 		if rec.Code != http.StatusOK || rec.Body.String() != tc.wantBody {
@@ -1986,9 +1990,10 @@ func TestSchemeLessGitHubPaths(t *testing.T) {
 		"/github.com/o/r/archive/refs/heads/main.tar.gz", // archive disabled
 		"/github.com",
 		"/github.com.evil.test/o/r/releases/download/v1/app.tar.gz",
+		"/GitHub.com.evil.test/o/r/releases/download/v1/app.tar.gz",
 		"/github.com:443/o/r/releases/download/v1/app.tar.gz",
 		"/github.com@evil.test/o/r/releases/download/v1/app.tar.gz",
-		"/GITHUB.COM/o/r/releases/download/v1/app.tar.gz",
+		"/GitHub.com/o/r/RELEASES/download/v1/app.tar.gz",
 	} {
 		if head := proxyRequest(t, limited, http.MethodHead, path, nil, ""); head.Code != http.StatusMethodNotAllowed || head.Header().Get("Allow") != "GET, POST" {
 			t.Fatalf("rate-exhausted HEAD %s status=%d allow=%q, want 405 GET, POST", path, head.Code, head.Header().Get("Allow"))
