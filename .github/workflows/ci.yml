@@ -59,6 +59,7 @@ jobs:
       - uses: ./.github/actions/setup-go
       - run: bash -n scripts/*.sh
       - run: shellcheck scripts/*.sh
+      - run: ./scripts/test-ops.sh
       - uses: ./.github/actions/actionlint
       - env:
           GITRELAY_VERSION: dev

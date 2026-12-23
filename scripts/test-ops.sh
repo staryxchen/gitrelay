@@ -187,6 +187,9 @@ EOF
 
   cat > "${stubs}/journalctl" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${STUB_JOURNAL_LOG:-}" ]]; then
+  echo "$*" >> "$STUB_JOURNAL_LOG"
+fi
 if [[ -n "${STUB_JOURNAL_FILE:-}" && -f "$STUB_JOURNAL_FILE" ]]; then
   cat "$STUB_JOURNAL_FILE"
   exit 0
@@ -633,7 +636,78 @@ JSON
     return 1
   fi
 
-  # 3. --skip-caddy-check bypasses Caddy validation
+  # 3. Multi-site JSON where first occurrence uses non-delete filter and second uses delete must pass
+  cat > "$adapt_json" <<'JSON'
+{
+  "logging": {
+    "logs": {
+      "other_site": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request>headers>Authorization": { "filter": "replace", "value": "REDACTED" },
+            "request>headers>Cookie": { "filter": "replace", "value": "REDACTED" },
+            "request>headers>Proxy-Authorization": { "filter": "replace", "value": "REDACTED" },
+            "resp_headers>Set-Cookie": { "filter": "replace", "value": "REDACTED" }
+          }
+        }
+      },
+      "gitrelay_site": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request>headers>Authorization": { "filter": "delete" },
+            "request>headers>Cookie": { "filter": "delete" },
+            "request>headers>Proxy-Authorization": { "filter": "delete" },
+            "resp_headers>Set-Cookie": { "filter": "delete" }
+          }
+        }
+      }
+    }
+  }
+}
+JSON
+  STUB_ENV_FILE="$envf" \
+  STUB_CADDY_ADAPT_FILE="$adapt_json" \
+  CADDY_BIN="${dir}/stubs/caddy" \
+  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
+  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
+  HEALTHCHECK_ATTEMPTS=2 \
+  HEALTHCHECK_INTERVAL=0 \
+  "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null
+  grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
+
+  # 4. Multi-site JSON where matching headers only use non-delete filter must fail cleanly (no infinite loop)
+  cat > "$adapt_json" <<'JSON'
+{
+  "logging": {
+    "logs": {
+      "site0": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request>headers>Authorization": { "filter": "replace", "value": "REDACTED" },
+            "request>headers>Cookie": { "filter": "delete" },
+            "request>headers>Proxy-Authorization": { "filter": "delete" },
+            "resp_headers>Set-Cookie": { "filter": "delete" }
+          }
+        }
+      }
+    }
+  }
+}
+JSON
+  rm -f "$envf"
+  if STUB_ENV_FILE="$envf" \
+     STUB_CADDY_ADAPT_FILE="$adapt_json" \
+     CADDY_BIN="${dir}/stubs/caddy" \
+     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
+     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
+     "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null 2>&1; then
+    return 1
+  fi
+
+  # 5. --skip-caddy-check bypasses Caddy validation
   STUB_ENV_FILE="$envf" \
   STUB_CADDY_VALIDATE_FAIL=1 \
   CADDY_BIN="${dir}/stubs/caddy" \
@@ -643,6 +717,89 @@ JSON
   HEALTHCHECK_INTERVAL=0 \
   "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" --skip-caddy-check auth-passthrough >/dev/null
   grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
+}
+
+test_feature_empty_push_max_bytes_no_field_shift() {
+  local dir="$1"
+  make_common_stubs "$dir"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  mkdir -p "${dir}/bin"
+  make_stub_gitrelay "$bin" "v0.2.0" "pass"
+
+  cat > "$envf" <<'EOF'
+ENABLE_AUTH_PASSTHROUGH=true
+GIT_PUSH_MAX_BYTES=
+ENABLE_RELEASE_DOWNLOAD=true
+ENABLE_ARCHIVE_DOWNLOAD=false
+EOF
+
+  local out
+  out="$("$OPS_SH" feature list --env-file "$envf")"
+  grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' <<< "$out"
+  grep -q '^ENABLE_PUSH=false (default)$' <<< "$out"
+  grep -q '^GIT_PUSH_MAX_BYTES=$' <<< "$out"
+  grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' <<< "$out"
+  grep -q '^ENABLE_ARCHIVE_DOWNLOAD=false$' <<< "$out"
+
+  # Enabling archive-download should still preserve expected release_download=true for startup log verification
+  STUB_ENV_FILE="$envf" \
+  STUB_JOURNAL_LOG="${dir}/journal.args" \
+  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
+  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
+  HEALTHCHECK_ATTEMPTS=2 \
+  HEALTHCHECK_INTERVAL=0 \
+  "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" archive-download >/dev/null
+
+  grep -q '^ENABLE_ARCHIVE_DOWNLOAD=true$' "$envf"
+  grep -q -- '--since ' "${dir}/journal.args"
+}
+
+test_feature_rollback_env_file_on_failure() {
+  local dir="$1"
+  make_common_stubs "$dir"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  mkdir -p "${dir}/bin"
+  make_stub_gitrelay "$bin" "v0.2.0" "fail"
+
+  # Case 1: Existing ENV_FILE is restored with original content and permissions on healthcheck failure
+  cat > "$envf" <<'EOF'
+# Original config
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_RELEASE_DOWNLOAD=false
+EOF
+  chmod 0640 "$envf"
+
+  if STUB_ENV_FILE="$envf" \
+     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
+     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
+     HEALTHCHECK_ATTEMPTS=2 \
+     HEALTHCHECK_INTERVAL=0 \
+     "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" release-download >/dev/null 2>&1; then
+    return 1
+  fi
+
+  grep -q '^# Original config$' "$envf"
+  grep -q '^ENABLE_RELEASE_DOWNLOAD=false$' "$envf"
+  if grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' "$envf"; then
+    return 1
+  fi
+  local mode
+  mode="$(stat -c '%a' "$envf")"
+  [[ "$mode" == "640" ]]
+
+  # Case 2: Newly created ENV_FILE is removed on restart failure
+  local new_env="${dir}/fresh/gitrelay.env"
+  if STUB_SYSTEMCTL_RESTART_FAIL=1 \
+     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
+     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
+     HEALTHCHECK_ATTEMPTS=2 \
+     HEALTHCHECK_INTERVAL=0 \
+     "$OPS_SH" feature enable --env-file "$new_env" --bin "$bin" release-download >/dev/null 2>&1; then
+    return 1
+  fi
+  [[ ! -e "$new_env" ]]
 }
 
 test_feature_startup_log_mismatch_detected() {
@@ -687,6 +844,8 @@ run_test "feature list prints defaults and configured values" test_feature_list_
 run_test "feature enable/disable preserves env keys, comments, and permissions" test_feature_enable_disable_preserves_env_and_perms
 run_test "feature push enforces auth-passthrough dependency and max-bytes bounds" test_feature_push_auth_dependency_and_max_bytes
 run_test "feature enable validates Caddy log redaction and supports --skip-caddy-check" test_feature_caddy_log_redaction_checks
+run_test "feature commands handle empty GIT_PUSH_MAX_BYTES without field shifting and pass --since to journalctl" test_feature_empty_push_max_bytes_no_field_shift
+run_test "feature enable rolls back env file on restart or healthcheck failure" test_feature_rollback_env_file_on_failure
 run_test "feature enable detects startup log flag mismatch" test_feature_startup_log_mismatch_detected
 run_test "existing allow-list command continues to work" test_existing_allow_list_regression
 
