@@ -304,7 +304,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			http.Error(w, opErr.Error(), http.StatusBadRequest)
 			return
 		}
-		if op == "upload" && !h.cfg.EnablePush {
+		if op == "upload" {
 			errorKind = "feature_disabled"
 			http.Error(w, errLFSUploadDisabled.Error(), http.StatusForbidden)
 			return

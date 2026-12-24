@@ -467,7 +467,7 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 		t.Fatalf("upstream called %d times on invalid requests", upstreamCalls.Load())
 	}
 
-	// With ENABLE_PUSH=true, upload batch is not rejected with 403, while PUT to storage stays 405.
+	// Even with ENABLE_PUSH=true, upload batch is unconditionally rejected with 403 and PUT to storage stays 405.
 	cfgPush := cfg
 	cfgPush.AuthPassthrough = true
 	cfgPush.EnablePush = true
@@ -477,8 +477,14 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 	req.Header.Set("Content-Type", lfsBatchMediaType)
 	rec := httptest.NewRecorder()
 	hPush.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("upload batch with EnablePush=true status=%d body=%q, want 200", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("upload batch with EnablePush=true status=%d body=%q, want 403", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), errLFSUploadDisabled.Error()) {
+		t.Fatalf("upload batch with EnablePush=true body=%q, want %q", rec.Body.String(), errLFSUploadDisabled.Error())
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream called %d times on upload batch with EnablePush=true", upstreamCalls.Load())
 	}
 	putRec := httptest.NewRecorder()
 	hPush.ServeHTTP(putRec, httptest.NewRequest(http.MethodPut, "https://relay.example.com/https://objects.githubusercontent.com/lfs/obj", strings.NewReader("data")))
