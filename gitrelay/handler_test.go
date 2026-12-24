@@ -112,6 +112,63 @@ func scriptUpstream(status int, respHdr http.Header, body string, saw func(*http
 	}
 }
 
+func newTestLogger() (*slog.Logger, *bytes.Buffer) {
+	var logs bytes.Buffer
+	return slog.New(slog.NewJSONHandler(&logs, nil)), &logs
+}
+
+func noUpstreamClient(t *testing.T, calls *atomic.Int64) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		if calls != nil {
+			calls.Add(1)
+		}
+		t.Error("unexpected upstream call")
+		return nil, errors.New("unexpected upstream call")
+	})}
+}
+
+func errorClient(err error) *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, err
+	})}
+}
+
+func readerClient(contentType string, contentLength int64, body io.Reader) *http.Client {
+	return &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var hdr http.Header
+			if contentType != "" {
+				hdr = http.Header{"Content-Type": {contentType}}
+			}
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        hdr,
+				Body:          io.NopCloser(body),
+				ContentLength: contentLength,
+				Request:       r,
+			}, nil
+		}),
+	}
+}
+
+func chunkedStreamClient(totalSize, chunkSize int, contentType string) *http.Client {
+	chunk := bytes.Repeat([]byte("x"), chunkSize)
+	return &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{"Content-Type": {contentType}},
+				Body:          io.NopCloser(&chunkedReader{remaining: totalSize, chunkSize: chunkSize, chunk: chunk}),
+				ContentLength: int64(totalSize),
+				Request:       r,
+			}, nil
+		}),
+	}
+}
+
 func TestProxyStripsCredentialsAndForwardsCompressionOpaquely(t *testing.T) {
 	var gzBody bytes.Buffer
 	gzw := gzip.NewWriter(&gzBody)
@@ -139,10 +196,10 @@ func TestProxyStripsCredentialsAndForwardsCompressionOpaquely(t *testing.T) {
 		w.Header().Set("X-Secret", "upstream-secret")
 		w.Write(wantRaw)
 	})
-	var logs bytes.Buffer
+	logger, logs := newTestLogger()
 	h := newHandler(testConfig(), handlerOptions{
 		Client: client,
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Logger: logger,
 	})
 	headers := http.Header{
 		"Authorization": {"Bearer secret"}, "Cookie": {"session=secret"},
@@ -188,10 +245,10 @@ func TestRejectRedirectAndRedactLogs(t *testing.T) {
 		w.Header().Set("Location", "https://github.com/o/new.git/info/refs?sig=TOPSECRET")
 		w.WriteHeader(302)
 	})
-	var logs bytes.Buffer
+	logger, logs := newTestLogger()
 	h := newHandler(testConfig(), handlerOptions{
 		Client: client,
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Logger: logger,
 	})
 	out := proxyRequest(t, h, "GET", infoRefsPath, nil, "")
 	blob := logs.String() + out.Body.String() + out.Header().Get("Location")
@@ -203,10 +260,7 @@ func TestRejectRedirectAndRedactLogs(t *testing.T) {
 }
 
 func TestEndpointsMethodsMetricsAndLimits(t *testing.T) {
-	noUpstream := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		t.Fatal("unexpected upstream call")
-		return nil, nil
-	})}
+	noUpstream := noUpstreamClient(t, nil)
 	now := time.Unix(1700000000, 0)
 	h := newHandler(testConfig(), handlerOptions{
 		Client: noUpstream,
@@ -493,13 +547,8 @@ func TestForwardHeadersRejectsUntrustedUpstream(t *testing.T) {
 
 func TestSentinelCredentialAbsentFromLogsAndErrors(t *testing.T) {
 	auth := http.Header{"Authorization": {sentinelAuthorization}}
-	noUpstream := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		t.Error("unexpected upstream call")
-		return nil, errors.New("unexpected upstream call")
-	})}
-	sentinelErr := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return nil, errors.New("dial " + sentinelToken + " " + sentinelEncoded)
-	})}
+	noUpstream := noUpstreamClient(t, nil)
+	sentinelErr := errorClient(errors.New("dial " + sentinelToken + " " + sentinelEncoded))
 	const rewritten = "/https://github.com/o/new.git/info/refs?service=git-upload-pack"
 	const crossHost = "https://evil.example/o/new.git/info/refs?service=git-upload-pack"
 	for _, tt := range []struct {
@@ -518,8 +567,8 @@ func TestSentinelCredentialAbsentFromLogsAndErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := testConfig()
 			cfg.AuthPassthrough = true
-			var logs bytes.Buffer
-			h := newHandler(cfg, handlerOptions{Client: tt.client, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+			logger, logs := newTestLogger()
+			h := newHandler(cfg, handlerOptions{Client: tt.client, Logger: logger})
 			got := proxyRequest(t, h, http.MethodGet, tt.path, auth, "")
 			if got.Code != tt.want || (tt.body != "" && got.Body.String() != tt.body) {
 				t.Fatalf("code=%d body=%q", got.Code, got.Body.String())
@@ -531,12 +580,12 @@ func TestSentinelCredentialAbsentFromLogsAndErrors(t *testing.T) {
 			if !strings.Contains(text, `"msg":"request"`) || (tt.log != "" && !strings.Contains(text, tt.log)) {
 				t.Fatalf("logs=%s", text)
 			}
-			blob := text + got.Body.String() + fmt.Sprint(got.Header())
-			if strings.Contains(blob, sentinelToken) || strings.Contains(blob, sentinelEncoded) {
-				t.Fatalf("credential leaked status=%d logs=%s body=%q headers=%v", got.Code, text, got.Body.String(), got.Header())
-			}
-			if tt.absent != "" && (strings.Contains(blob, tt.absent) || got.Header().Get("Location") != "") {
-				t.Fatalf("location leaked status=%d logs=%s body=%q headers=%v", got.Code, text, got.Body.String(), got.Header())
+			assertNoSentinel(t, text, got)
+			if tt.absent != "" {
+				blob := text + got.Body.String() + fmt.Sprint(got.Header())
+				if strings.Contains(blob, tt.absent) || got.Header().Get("Location") != "" {
+					t.Fatalf("location leaked status=%d logs=%s body=%q headers=%v", got.Code, text, got.Body.String(), got.Header())
+				}
 			}
 		})
 	}
@@ -575,8 +624,8 @@ func TestRedirectRewriteAndRejections(t *testing.T) {
 			}),
 		}
 	}
-	var logs bytes.Buffer
-	h := newHandler(testConfig(), handlerOptions{Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+	logger, logs := newTestLogger()
+	h := newHandler(testConfig(), handlerOptions{Logger: logger})
 	errorsOf := func(t *testing.T) string {
 		t.Helper()
 		out := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
@@ -676,14 +725,11 @@ func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
 	pushCfg.EnablePush = true
 	pushCfg.AuthPassthrough = true
 	var upstreamCalls atomic.Int64
-	noUpstream := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		upstreamCalls.Add(1)
-		return nil, errors.New("unexpected upstream call")
-	})}
+	noUpstream := noUpstreamClient(t, &upstreamCalls)
 
 	t.Run("disabled", func(t *testing.T) {
-		var logs bytes.Buffer
-		h := newHandler(testConfig(), handlerOptions{Client: noUpstream, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+		logger, logs := newTestLogger()
+		h := newHandler(testConfig(), handlerOptions{Client: noUpstream, Logger: logger})
 		refsOut := proxyRequest(t, h, http.MethodGet, receiveRefs, recvHdr, "")
 		if refsOut.Code != http.StatusForbidden || refsOut.Body.String() != "git push is disabled on this relay\n" || refsOut.Header().Get("WWW-Authenticate") != "" {
 			t.Fatalf("refs code=%d body=%q www-auth=%q", refsOut.Code, refsOut.Body.String(), refsOut.Header().Get("WWW-Authenticate"))
@@ -728,8 +774,8 @@ func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
 			w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
 			io.WriteString(w, "0000")
 		})
-		var logs bytes.Buffer
-		h := newHandler(pushCfg, handlerOptions{Client: client, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+		logger, logs := newTestLogger()
+		h := newHandler(pushCfg, handlerOptions{Client: client, Logger: logger})
 		refs := proxyRequest(t, h, http.MethodGet, receiveRefs, recvHdr, "")
 		if refs.Code != http.StatusOK {
 			t.Fatalf("refs code=%d body=%s", refs.Code, refs.Body.String())
@@ -759,8 +805,8 @@ func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
 	})
 
 	t.Run("media_type", func(t *testing.T) {
-		var logs bytes.Buffer
-		h := newHandler(pushCfg, handlerOptions{Client: noUpstream, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+		logger, logs := newTestLogger()
+		h := newHandler(pushCfg, handlerOptions{Client: noUpstream, Logger: logger})
 		wrong := proxyRequest(t, h, http.MethodPost, receivePack, uploadHdr, "0000")
 		if wrong.Code != http.StatusUnsupportedMediaType {
 			t.Fatalf("wrong type code=%d", wrong.Code)
@@ -777,8 +823,8 @@ func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
 	})
 
 	t.Run("unexpected_body", func(t *testing.T) {
-		var logs bytes.Buffer
-		h := newHandler(pushCfg, handlerOptions{Client: noUpstream, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+		logger, logs := newTestLogger()
+		h := newHandler(pushCfg, handlerOptions{Client: noUpstream, Logger: logger})
 		out := proxyRequest(t, h, http.MethodGet, receiveRefs, recvHdr, "x")
 		if out.Code != http.StatusBadRequest || upstreamCalls.Load() != 0 || !strings.Contains(logs.String(), `"error_kind":"unexpected_body"`) {
 			t.Fatalf("code=%d calls=%d logs=%s", out.Code, upstreamCalls.Load(), logs.String())
@@ -793,8 +839,8 @@ func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
 			io.Copy(io.Discard, r.Body)
 			w.WriteHeader(http.StatusOK)
 		})
-		var logs bytes.Buffer
-		h := newHandler(pushCfg, handlerOptions{Client: client, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+		logger, logs := newTestLogger()
+		h := newHandler(pushCfg, handlerOptions{Client: client, Logger: logger})
 		proxyChunked := func(path string, hdr http.Header, n int) *httptest.ResponseRecorder {
 			t.Helper()
 			r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(bytes.Repeat([]byte("x"), n)))
@@ -857,8 +903,8 @@ func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				client := scriptUpstream(tt.status, http.Header{"Location": {loc}}, "redirected", nil)
-				var logs bytes.Buffer
-				h := newHandler(pushCfg, handlerOptions{Client: client, Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+				logger, logs := newTestLogger()
+				h := newHandler(pushCfg, handlerOptions{Client: client, Logger: logger})
 				out := proxyRequest(t, h, tt.method, tt.path, tt.hdr, tt.body)
 				blob := logs.String() + out.Body.String() + fmt.Sprint(out.Header())
 				if out.Code != http.StatusBadGateway || out.Header().Get("Location") != "" ||
@@ -935,12 +981,12 @@ func TestMustUpstreamRequestPanics(t *testing.T) {
 func TestClientAbortAndUpstreamTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	var logs bytes.Buffer
+	logger, logs := newTestLogger()
 	h := newHandler(testConfig(), handlerOptions{
 		Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			return nil, r.Context().Err()
 		})},
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Logger: logger,
 	})
 	req := httptest.NewRequest(http.MethodGet, infoRefsPath, nil).WithContext(ctx)
 	out := httptest.NewRecorder()
@@ -956,10 +1002,8 @@ func TestClientAbortAndUpstreamTimeout(t *testing.T) {
 
 	logs.Reset()
 	h = newHandler(testConfig(), handlerOptions{
-		Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-			return nil, os.ErrDeadlineExceeded
-		})},
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Client: errorClient(os.ErrDeadlineExceeded),
+		Logger: logger,
 	})
 	out = proxyRequest(t, h, http.MethodGet, infoRefsPath, nil, "")
 	if out.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_timeout"`) {
@@ -971,28 +1015,11 @@ func TestClientAbortAndUpstreamTimeout(t *testing.T) {
 	}
 }
 
-type flushFailWriter struct {
-	header http.Header
-}
-
-func (w *flushFailWriter) Header() http.Header {
-	if w.header == nil {
-		w.header = make(http.Header)
-	}
-	return w.header
-}
-
-func (w *flushFailWriter) Write(p []byte) (int, error) { return len(p), nil }
-
-func (w *flushFailWriter) WriteHeader(int) {}
-
-func (w *flushFailWriter) FlushError() error { return errors.New("flush failed") }
-
 func TestFlushErrorAbortsStream(t *testing.T) {
-	var logs bytes.Buffer
+	logger, logs := newTestLogger()
 	h := newHandler(testConfig(), handlerOptions{
 		Client: scriptUpstream(http.StatusOK, nil, "pack", nil),
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Logger: logger,
 	})
 	func() {
 		defer func() {
@@ -1001,7 +1028,7 @@ func TestFlushErrorAbortsStream(t *testing.T) {
 				t.Fatalf("panic=%v", rec)
 			}
 		}()
-		h.ServeHTTP(&flushFailWriter{}, httptest.NewRequest(http.MethodGet, infoRefsPath, nil))
+		h.ServeHTTP(&discardFlushWriter{failOn: 1}, httptest.NewRequest(http.MethodGet, infoRefsPath, nil))
 	}()
 	if !strings.Contains(logs.String(), `"error_kind":"stream_interrupted"`) {
 		t.Fatal(logs.String())
@@ -1013,12 +1040,12 @@ func TestFlushErrorAbortsStream(t *testing.T) {
 }
 
 func TestReleaseDownloadDisabledByDefault(t *testing.T) {
-	var logs bytes.Buffer
+	logger, logs := newTestLogger()
 	h := newHandler(testConfig(), handlerOptions{
 		Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 			t.Fatal("upstream called when release download disabled")
 		}),
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Logger: logger,
 	})
 	for _, path := range []string{
 		"/https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz",
@@ -1099,10 +1126,10 @@ func TestReleaseDownloadStreamingAndGuardrails(t *testing.T) {
 	cfg := testConfig()
 	cfg.AuthPassthrough = true
 	cfg.EnableReleaseDownload = true
-	var logs bytes.Buffer
+	logger, logs := newTestLogger()
 	h := newHandler(cfg, handlerOptions{
 		Client: upstream,
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Logger: logger,
 	})
 
 	// 1-hop GET with Range/If-Range and credentials that must be stripped.
@@ -1202,9 +1229,9 @@ func TestReleaseDownloadRedirectErrors(t *testing.T) {
 	cfg.EnableReleaseDownload = true
 
 	t.Run("too_many_hops", func(t *testing.T) {
-		var logs bytes.Buffer
+		logger, logs := newTestLogger()
 		h := newHandler(cfg, handlerOptions{
-			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			Logger: logger,
 			Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/o/r/releases/latest/download/a.bin":
@@ -1224,9 +1251,9 @@ func TestReleaseDownloadRedirectErrors(t *testing.T) {
 	})
 
 	t.Run("disallowed_host", func(t *testing.T) {
-		var logs bytes.Buffer
+		logger, logs := newTestLogger()
 		h := newHandler(cfg, handlerOptions{
-			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			Logger: logger,
 			Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Location", "https://evil.example/asset?sig=LEAK")
 				w.WriteHeader(http.StatusFound)
@@ -1242,9 +1269,9 @@ func TestReleaseDownloadRedirectErrors(t *testing.T) {
 	})
 
 	t.Run("redirect_loop", func(t *testing.T) {
-		var logs bytes.Buffer
+		logger, logs := newTestLogger()
 		h := newHandler(cfg, handlerOptions{
-			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			Logger: logger,
 			Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Location", "https://github.com/o/r/releases/download/v1/a.bin")
 				w.WriteHeader(http.StatusFound)
@@ -1257,12 +1284,10 @@ func TestReleaseDownloadRedirectErrors(t *testing.T) {
 	})
 
 	t.Run("upstream_network_error", func(t *testing.T) {
-		var logs bytes.Buffer
+		logger, logs := newTestLogger()
 		h := newHandler(cfg, handlerOptions{
-			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
-			Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-				return nil, errors.New("dial failed")
-			})},
+			Logger: logger,
+			Client: errorClient(errors.New("dial failed")),
 		})
 		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.bin", nil, "")
 		if rec.Code != http.StatusBadGateway || rec.Body.String() != "upstream request failed\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_error"`) {
@@ -1300,10 +1325,10 @@ func TestArchiveDownloadStreamingAndGuardrails(t *testing.T) {
 	})
 
 	// Disabled by default.
-	var disabledLogs bytes.Buffer
+	disabledLogger, disabledLogs := newTestLogger()
 	disabled := newHandler(testConfig(), handlerOptions{
 		Client: upstream,
-		Logger: slog.New(slog.NewJSONHandler(&disabledLogs, nil)),
+		Logger: disabledLogger,
 	})
 	if r := proxyRequest(t, disabled, http.MethodGet, archivePath, nil, ""); r.Code != http.StatusForbidden ||
 		r.Body.String() != "archive downloads are disabled on this relay\n" ||
@@ -1329,10 +1354,10 @@ func TestArchiveDownloadStreamingAndGuardrails(t *testing.T) {
 	cfg := testConfig()
 	cfg.AuthPassthrough = true
 	cfg.EnableArchiveDownload = true
-	var logs bytes.Buffer
+	logger, logs := newTestLogger()
 	h := newHandler(cfg, handlerOptions{
 		Client: upstream,
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Logger: logger,
 	})
 
 	// Streamed GET without Content-Length and with credentials stripped.
@@ -1461,26 +1486,12 @@ func TestFlushWriterCoalesces16MiBIn4KiBChunks(t *testing.T) {
 		totalSize = 16 << 20
 		chunkSize = 4 << 10
 	)
-	chunk := bytes.Repeat([]byte("x"), chunkSize)
-	newClient := func() *http.Client {
-		return &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode:    http.StatusOK,
-					Header:        http.Header{"Content-Type": {"application/octet-stream"}},
-					Body:          io.NopCloser(&chunkedReader{remaining: totalSize, chunkSize: chunkSize, chunk: chunk}),
-					ContentLength: totalSize,
-					Request:       r,
-				}, nil
-			}),
-		}
-	}
+	client := chunkedStreamClient(totalSize, chunkSize, "application/octet-stream")
 
 	t.Run("git_smart_http", func(t *testing.T) {
 		now := time.Unix(1700000000, 0)
 		h := newHandler(testConfig(), handlerOptions{
-			Client: newClient(),
+			Client: client,
 			Now:    func() time.Time { return now },
 		})
 		out := &discardFlushWriter{}
@@ -1499,7 +1510,7 @@ func TestFlushWriterCoalesces16MiBIn4KiBChunks(t *testing.T) {
 		cfg := testConfig()
 		cfg.EnableReleaseDownload = true
 		h := newHandler(cfg, handlerOptions{
-			Client: newClient(),
+			Client: client,
 			Now: func() time.Time {
 				nowCalls.Add(1)
 				return now
@@ -1562,18 +1573,7 @@ func TestFlushWriterGitIntervalFlush(t *testing.T) {
 		},
 	}
 
-	client := &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				Header:        http.Header{"Content-Type": {"application/x-git-upload-pack-advertisement"}},
-				Body:          io.NopCloser(reader),
-				ContentLength: -1,
-				Request:       r,
-			}, nil
-		}),
-	}
+	client := readerClient("application/x-git-upload-pack-advertisement", -1, reader)
 
 	h := newHandler(testConfig(), handlerOptions{Client: client, Now: nowFn})
 	h.ServeHTTP(cw, httptest.NewRequest(http.MethodGet, infoRefsPath, nil))
@@ -1607,21 +1607,11 @@ func TestFlushWriterTrailingFlushErrorAndEmptyBody(t *testing.T) {
 				{data: "tail"},
 			},
 		}
-		client := &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode:    http.StatusOK,
-					Body:          io.NopCloser(reader),
-					ContentLength: 8,
-					Request:       r,
-				}, nil
-			}),
-		}
-		var logs bytes.Buffer
+		client := readerClient("", 8, reader)
+		logger, logs := newTestLogger()
 		h := newHandler(testConfig(), handlerOptions{
 			Client: client,
-			Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+			Logger: logger,
 			Now:    func() time.Time { return now },
 		})
 		out := &discardFlushWriter{failOn: 2} // first write flush succeeds; EOF trailing flush fails
@@ -1661,19 +1651,7 @@ func BenchmarkStream16MiB(b *testing.B) {
 	const totalSize = 16 << 20
 	for _, chunkSize := range []int{4 << 10, 16 << 10} {
 		b.Run(fmt.Sprintf("%dKiB", chunkSize>>10), func(b *testing.B) {
-			chunk := bytes.Repeat([]byte("a"), chunkSize)
-			client := &http.Client{
-				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-					return &http.Response{
-						StatusCode:    http.StatusOK,
-						Header:        http.Header{"Content-Type": {"application/x-git-upload-pack-result"}},
-						Body:          io.NopCloser(&chunkedReader{remaining: totalSize, chunkSize: chunkSize, chunk: chunk}),
-						ContentLength: totalSize,
-						Request:       r,
-					}, nil
-				}),
-			}
+			client := chunkedStreamClient(totalSize, chunkSize, "application/x-git-upload-pack-result")
 			cfg := testConfig()
 			cfg.RequestsPerSec = 1_000_000
 			cfg.Burst = 1_000_000
