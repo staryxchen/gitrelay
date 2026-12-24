@@ -324,10 +324,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		next, redirErr := parseRedirectTarget(target, resp.StatusCode, resp.Header.Values("Location"))
 		if redirErr != nil {
 			h.stats.upstreamErrors.Add(1)
-			kind, msg, ok := redirectErrorDetails(redirErr)
-			if !ok {
-				kind, msg = "upstream_redirect", errUnsupportedRedirect.Error()
-			}
+			kind, msg, _ := redirectErrorDetails(redirErr)
 			errorKind = kind
 			http.Error(w, msg, http.StatusBadGateway)
 			return
@@ -338,7 +335,6 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		return
 	}
 	copyResponseHeaders(w.Header(), resp.Header, resp.StatusCode, target.Action, h.cfg.AuthPassthrough)
-	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(resp.StatusCode)
 	if r.Method == http.MethodHead {
 		return
