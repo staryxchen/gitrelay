@@ -13,6 +13,8 @@ const (
 	allowedUpstreamHost       = "github.com"
 	releaseAssetsUpstreamHost = "release-assets.githubusercontent.com"
 	objectsUpstreamHost       = "objects.githubusercontent.com"
+	lfsS3UpstreamHost         = "github-cloud.s3.amazonaws.com"
+	lfsMediaUpstreamHost      = "media.githubusercontent.com"
 	codeloadUpstreamHost      = "codeload.github.com"
 	maxDownloadRedirects      = 2
 	maxArchivePathSegments    = 16
@@ -33,6 +35,7 @@ var (
 	errPushDisabled        = featureDisabledError("git push is disabled on this relay")
 	errReleaseDisabled     = featureDisabledError("release downloads are disabled on this relay")
 	errArchiveDisabled     = featureDisabledError("archive downloads are disabled on this relay")
+	errLFSDisabled         = featureDisabledError("git lfs is disabled on this relay")
 )
 
 func isASCIIAlphaNum(b byte) bool {
@@ -73,10 +76,12 @@ const (
 	actionReceivePack
 	actionReleaseDownload
 	actionArchiveDownload
+	actionLFSBatch
+	actionLFSObjectDownload
 )
 
 func (a gitAction) hasRequestBody() bool {
-	return a == actionUploadPack || a == actionReceivePack
+	return a == actionUploadPack || a == actionReceivePack || a == actionLFSBatch
 }
 
 func (a gitAction) requestContentType() string {
@@ -104,6 +109,10 @@ func (a gitAction) isPublicDownload() bool {
 	return a == actionReleaseDownload || a == actionArchiveDownload
 }
 
+func (a gitAction) isObjectDownload() bool {
+	return a.isPublicDownload() || a == actionLFSObjectDownload
+}
+
 func (a gitAction) logName() string {
 	switch a {
 	case actionUploadPack:
@@ -114,6 +123,10 @@ func (a gitAction) logName() string {
 		return "release_download"
 	case actionArchiveDownload:
 		return "archive_download"
+	case actionLFSBatch:
+		return "lfs_batch"
+	case actionLFSObjectDownload:
+		return "lfs_download"
 	default:
 		return "info_refs"
 	}
@@ -148,7 +161,7 @@ func normalizeUpstreamPrefix(escapedPath string) string {
 	return raw
 }
 
-func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive bool) (target, error) {
+func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive, allowLFS bool) (target, error) {
 	raw := normalizeUpstreamPrefix(escapedPath)
 	if rawQuery != "" {
 		raw += "?" + rawQuery
@@ -157,7 +170,7 @@ func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, 
 	if err != nil {
 		return target{}, errors.New("invalid upstream URL")
 	}
-	return parseUpstreamURL(method, u, allowPush, allowRelease, allowArchive)
+	return parseUpstreamURL(method, u, allowPush, allowRelease, allowArchive, allowLFS)
 }
 
 func decodePathSegment(escaped string) (string, bool) {
@@ -226,10 +239,28 @@ func parseArchivePath(owner, repo, rawRepo string, escapedParts []string) (strin
 	return path, true
 }
 
-func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive bool) (target, error) {
+func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive, allowLFS bool) (target, error) {
 	if !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" || u.User != nil ||
-		u.Fragment != "" || !strings.EqualFold(u.Host, allowedUpstreamHost) ||
-		strings.ContainsAny(u.Path, "\\\x00\r\n") {
+		u.Fragment != "" || strings.ContainsAny(u.Path, "\\\x00\r\n") {
+		return target{}, errors.New("invalid upstream URL")
+	}
+	if !strings.EqualFold(u.Host, allowedUpstreamHost) {
+		host := strings.ToLower(u.Host)
+		if allowLFS && isLFSStorageHost(host) {
+			if method != http.MethodGet || !hasSafeAssetPath(u) {
+				return target{}, errors.New("invalid upstream URL")
+			}
+			return target{
+				Action: actionLFSObjectDownload,
+				UpstreamURL: &url.URL{
+					Scheme:   "https",
+					Host:     host,
+					Path:     u.Path,
+					RawPath:  u.RawPath,
+					RawQuery: u.RawQuery,
+				},
+			}, nil
+		}
 		return target{}, errors.New("invalid upstream URL")
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
@@ -261,6 +292,12 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 			return target{}, errPushDisabled
 		}
 		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/git-receive-pack", "", actionReceivePack), nil
+	case len(parts) == 6 && parts[2] == "info" && parts[3] == "lfs" && parts[4] == "objects" && parts[5] == "batch" &&
+		method == http.MethodPost && u.RawQuery == "":
+		if !allowLFS {
+			return target{}, errLFSDisabled
+		}
+		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/info/lfs/objects/batch", "", actionLFSBatch), nil
 	}
 	downloadMethod := method == http.MethodGet || method == http.MethodHead
 	if downloadMethod && u.RawQuery == "" && (parts[2] == "releases" || parts[2] == "archive") {
@@ -333,7 +370,7 @@ func parseRedirectTarget(current target, statusCode int, locations []string) (ta
 	if err != nil {
 		return target{}, err
 	}
-	next, err := parseUpstreamURL(http.MethodGet, u, false, false, false)
+	next, err := parseUpstreamURL(http.MethodGet, u, false, false, false, false)
 	if err != nil {
 		return target{}, errUnsupportedRedirect
 	}
@@ -345,6 +382,10 @@ func parseRedirectTarget(current target, statusCode int, locations []string) (ta
 
 func isReleaseAssetHost(host string) bool {
 	return host == releaseAssetsUpstreamHost || host == objectsUpstreamHost
+}
+
+func isLFSStorageHost(host string) bool {
+	return host == objectsUpstreamHost || host == lfsS3UpstreamHost || host == lfsMediaUpstreamHost
 }
 
 func hasSafeAssetPath(u *url.URL) bool {
@@ -385,7 +426,7 @@ func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode 
 	var nextURL *url.URL
 	switch {
 	case u.Host == allowedUpstreamHost:
-		next, err := parseUpstreamURL(http.MethodGet, u, false, action == actionReleaseDownload, action == actionArchiveDownload)
+		next, err := parseUpstreamURL(http.MethodGet, u, false, action == actionReleaseDownload, action == actionArchiveDownload, false)
 		if err != nil || next.Action != action {
 			return nil, errUnsupportedRedirect
 		}

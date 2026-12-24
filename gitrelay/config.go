@@ -21,6 +21,7 @@ type config struct {
 	EnablePush            bool
 	EnableReleaseDownload bool
 	EnableArchiveDownload bool
+	EnableLFS             bool
 }
 
 func loadConfig() (config, error) {
@@ -69,6 +70,7 @@ func loadConfig() (config, error) {
 		{"ENABLE_PUSH", &c.EnablePush},
 		{"ENABLE_RELEASE_DOWNLOAD", &c.EnableReleaseDownload},
 		{"ENABLE_ARCHIVE_DOWNLOAD", &c.EnableArchiveDownload},
+		{"ENABLE_LFS", &c.EnableLFS},
 	} {
 		if value, ok := os.LookupEnv(b.name); ok {
 			enabled, err := strconv.ParseBool(value)

@@ -9,7 +9,7 @@ func cleanConfigEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
 		"LISTEN_ADDR", "MAX_CONCURRENT", "REQUESTS_PER_SECOND", "REQUEST_BURST", "GIT_REQUEST_MAX_BYTES",
-		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH", "ENABLE_RELEASE_DOWNLOAD", "ENABLE_ARCHIVE_DOWNLOAD",
+		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH", "ENABLE_RELEASE_DOWNLOAD", "ENABLE_ARCHIVE_DOWNLOAD", "ENABLE_LFS",
 	} {
 		old, present := os.LookupEnv(name)
 		os.Unsetenv(name)
@@ -43,6 +43,9 @@ func TestConfigurationValidation(t *testing.T) {
 	}
 	if c.EnableArchiveDownload {
 		t.Fatal("default EnableArchiveDownload = true, want false")
+	}
+	if c.EnableLFS {
+		t.Fatal("default EnableLFS = true, want false")
 	}
 	if c.GitPushBytes != 128<<20 {
 		t.Fatalf("default GitPushBytes = %d, want %d", c.GitPushBytes, 128<<20)
@@ -84,6 +87,9 @@ func TestConfigurationValidation(t *testing.T) {
 		{"ENABLE_ARCHIVE_DOWNLOAD", ""},
 		{"ENABLE_ARCHIVE_DOWNLOAD", "yes"},
 		{"ENABLE_ARCHIVE_DOWNLOAD", "2"},
+		{"ENABLE_LFS", ""},
+		{"ENABLE_LFS", "yes"},
+		{"ENABLE_LFS", "2"},
 	} {
 		t.Run(tt.name+"="+tt.value, func(t *testing.T) {
 			t.Setenv(tt.name, tt.value)
@@ -143,6 +149,13 @@ func TestConfigurationValidation(t *testing.T) {
 		got, err := loadConfig()
 		if err != nil || got.EnableArchiveDownload != (value == "true" || value == "1") {
 			t.Fatalf("ENABLE_ARCHIVE_DOWNLOAD=%q err=%v EnableArchiveDownload=%v", value, err, got.EnableArchiveDownload)
+		}
+	}
+	for _, value := range []string{"true", "false", "1", "0"} {
+		t.Setenv("ENABLE_LFS", value)
+		got, err := loadConfig()
+		if err != nil || got.EnableLFS != (value == "true" || value == "1") {
+			t.Fatalf("ENABLE_LFS=%q err=%v EnableLFS=%v", value, err, got.EnableLFS)
 		}
 	}
 	t.Run("limits", func(t *testing.T) {

@@ -1,0 +1,625 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestParseLFSTargetBoundaries(t *testing.T) {
+	tests := []struct {
+		method, path string
+		allowLFS     bool
+		ok           bool
+		action       gitAction
+		owner, repo  string
+		wantURL      string
+	}{
+		{
+			"POST", "/https://github.com/o/r.git/info/lfs/objects/batch",
+			true, true, actionLFSBatch, "o", "r",
+			"https://github.com/o/r.git/info/lfs/objects/batch",
+		},
+		{
+			"POST", "/https://github.com/o/r/info/lfs/objects/batch",
+			true, true, actionLFSBatch, "o", "r",
+			"https://github.com/o/r.git/info/lfs/objects/batch",
+		},
+		{
+			"POST", "/https:/github.com/o/my.repo/info/lfs/objects/batch",
+			true, true, actionLFSBatch, "o", "my.repo",
+			"https://github.com/o/my.repo.git/info/lfs/objects/batch",
+		},
+		{
+			"POST", "/github.com/o/r.git/info/lfs/objects/batch",
+			true, true, actionLFSBatch, "o", "r",
+			"https://github.com/o/r.git/info/lfs/objects/batch",
+		},
+		{"POST", "/https://github.com/o/r.git/info/lfs/objects/batch", false, false, 0, "", "", ""},
+		{"GET", "/https://github.com/o/r.git/info/lfs/objects/batch", true, false, 0, "", "", ""},
+		{"POST", "/https://github.com/o/r.git/info/lfs/objects/batch?foo=1", true, false, 0, "", "", ""},
+		{
+			"GET", "/https://objects.githubusercontent.com/github-production-lfs-object-1/abc?X-Amz-Signature=sig1&X-Amz-Expires=300",
+			true, true, actionLFSObjectDownload, "", "",
+			"https://objects.githubusercontent.com/github-production-lfs-object-1/abc?X-Amz-Signature=sig1&X-Amz-Expires=300",
+		},
+		{
+			"GET", "/https:/github-cloud.s3.amazonaws.com/alambic/media/1234/oid?X-Amz-Signature=sig2",
+			true, true, actionLFSObjectDownload, "", "",
+			"https://github-cloud.s3.amazonaws.com/alambic/media/1234/oid?X-Amz-Signature=sig2",
+		},
+		{
+			"GET", "/https://media.githubusercontent.com/media/o/r/main/large.bin",
+			true, true, actionLFSObjectDownload, "", "",
+			"https://media.githubusercontent.com/media/o/r/main/large.bin",
+		},
+		{
+			"GET", "/HTTPS://Objects.GitHubUserContent.com/bucket/item?sig=1",
+			true, true, actionLFSObjectDownload, "", "",
+			"https://objects.githubusercontent.com/bucket/item?sig=1",
+		},
+		{"GET", "/https://objects.githubusercontent.com/bucket/item?sig=1", false, false, 0, "", "", ""},
+		{"POST", "/https://objects.githubusercontent.com/bucket/item?sig=1", true, false, 0, "", "", ""},
+		{"PUT", "/https://objects.githubusercontent.com/bucket/item?sig=1", true, false, 0, "", "", ""},
+		{"GET", "/https://objects.githubusercontent.com/", true, false, 0, "", "", ""},
+		{"GET", "/https://objects.githubusercontent.com/a/../b", true, false, 0, "", "", ""},
+		{"GET", "/https://objects.githubusercontent.com/a/%2e%2e/b", true, false, 0, "", "", ""},
+		{"GET", "/https://objects.githubusercontent.com/a/%252e%252e/b", true, false, 0, "", "", ""},
+		{"GET", "/http://objects.githubusercontent.com/bucket/item", true, false, 0, "", "", ""},
+		{"GET", "/https://objects.githubusercontent.com:443/bucket/item", true, false, 0, "", "", ""},
+		{"GET", "/https://u:p@objects.githubusercontent.com/bucket/item", true, false, 0, "", "", ""},
+		{"GET", "/https://release-assets.githubusercontent.com/bucket/item", true, false, 0, "", "", ""},
+		{"GET", "/https://codeload.github.com/o/r/tar.gz/main", true, false, 0, "", "", ""},
+		{"GET", "/https://evil.example/bucket/item", true, false, 0, "", "", ""},
+		{"GET", "/https://127.0.0.1/bucket/item", true, false, 0, "", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.path, nil)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, tt.allowLFS)
+			if (err == nil) != tt.ok {
+				t.Fatalf("allowLFS=%v got=%+v err=%v", tt.allowLFS, got, err)
+			}
+			if tt.ok && (got.Action != tt.action || got.Owner != tt.owner || got.Repo != tt.repo || got.UpstreamURL.String() != tt.wantURL) {
+				t.Fatalf("got=%+v url=%q want action=%d owner=%q repo=%q url=%q",
+					got, got.UpstreamURL.String(), tt.action, tt.owner, tt.repo, tt.wantURL)
+			}
+		})
+	}
+}
+
+func TestLFSDisabledByDefault(t *testing.T) {
+	var logs bytes.Buffer
+	var upstreamCalls atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			upstreamCalls.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+		}),
+	}
+	cfg := config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20}
+	h := newHandler(cfg, handlerOptions{
+		Client: client,
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch", strings.NewReader(`{"operation":"download"}`))
+	req.Header.Set("Content-Type", lfsBatchMediaType)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status=%d body=%q, want 403", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), `"error_kind":"feature_disabled"`) {
+		t.Fatalf("logs=%s, want error_kind=feature_disabled", logs.String())
+	}
+
+	reqObj := httptest.NewRequest(http.MethodGet, "/https://objects.githubusercontent.com/lfs/obj1?sig=abc", nil)
+	recObj := httptest.NewRecorder()
+	h.ServeHTTP(recObj, reqObj)
+	if recObj.Code != http.StatusBadRequest {
+		t.Fatalf("object status=%d, want 400", recObj.Code)
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream called %d times when ENABLE_LFS=false", upstreamCalls.Load())
+	}
+}
+
+func TestLFSBatchAndObjectDownloadEndToEnd(t *testing.T) {
+	const (
+		sentinelAuth  = "Basic U0VOVElORUxfTEZTX0FVVEg="
+		sentinelSig   = "SENTINEL_PRESIGNED_SIG_XYZ"
+		sentinelPath  = "SENTINEL_OBJECT_PATH_999"
+		objectPayload = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	)
+
+	var (
+		logs           bytes.Buffer
+		batchAcceptEnc string
+		batchAuth      string
+		objAuth        string
+		objCookie      string
+		objRange       string
+		objIfRange     string
+	)
+	storageURLs := []string{
+		"https://objects.githubusercontent.com/lfs/" + sentinelPath + "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=" + sentinelSig,
+		"https://github-cloud.s3.amazonaws.com/alambic/media/1/" + sentinelPath + "?X-Amz-Signature=" + sentinelSig,
+		"https://media.githubusercontent.com/media/o/r/main/" + sentinelPath + "?token=" + sentinelSig,
+	}
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Host {
+			case allowedUpstreamHost:
+				batchAcceptEnc = r.Header.Get("Accept-Encoding")
+				batchAuth = r.Header.Get("Authorization")
+				respJSON := `{"transfer":"basic","hash_algo":"sha256","objects":[` +
+					`{"oid":"oid1","size":62,"authenticated":true,"actions":{"download":{"href":"` + storageURLs[0] + `","header":{"Accept":"application/octet-stream"},"expires_in":3600}}},` +
+					`{"oid":"oid2","size":62,"actions":{"download":{"href":"` + storageURLs[1] + `"}}},` +
+					`{"oid":"oid3","size":62,"actions":{"download":{"href":"` + storageURLs[2] + `"}}},` +
+					`{"oid":"oid4","size":10,"error":{"code":404,"message":"not found"}}` +
+					`]}`
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
+					Body:          io.NopCloser(strings.NewReader(respJSON)),
+					ContentLength: int64(len(respJSON)),
+				}, nil
+			case objectsUpstreamHost, lfsS3UpstreamHost, lfsMediaUpstreamHost:
+				objAuth = r.Header.Get("Authorization")
+				objCookie = r.Header.Get("Cookie")
+				objRange = r.Header.Get("Range")
+				objIfRange = r.Header.Get("If-Range")
+				hdr := http.Header{
+					"Content-Type":     {"application/octet-stream"},
+					"Accept-Ranges":    {"bytes"},
+					"ETag":             {`"etag-123"`},
+					"Www-Authenticate": {`Basic realm="storage"`},
+					"Set-Cookie":       {"storage_session=secret"},
+				}
+				if objRange == "bytes=0-9" {
+					hdr.Set("Content-Range", "bytes 0-9/62")
+					return &http.Response{
+						StatusCode:    http.StatusPartialContent,
+						Header:        hdr,
+						Body:          io.NopCloser(strings.NewReader(objectPayload[:10])),
+						ContentLength: 10,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        hdr,
+					Body:          io.NopCloser(strings.NewReader(objectPayload)),
+					ContentLength: int64(len(objectPayload)),
+				}, nil
+			default:
+				t.Fatalf("unexpected upstream host: %s", r.URL.Host)
+				return nil, nil
+			}
+		}),
+	}
+
+	cfg := config{
+		Concurrency:     4,
+		RequestsPerSec:  100,
+		Burst:           100,
+		GitRequestBytes: 1 << 20,
+		AuthPassthrough: true,
+		EnableLFS:       true,
+	}
+	h := newHandler(cfg, handlerOptions{
+		Client: client,
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+
+	// 1. Batch download request
+	batchReq := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
+		strings.NewReader(`{"operation":"download","transfers":["basic"],"objects":[{"oid":"oid1","size":62}]}`))
+	batchReq.Header.Set("Content-Type", lfsBatchMediaType+"; charset=utf-8")
+	batchReq.Header.Set("Accept-Encoding", "gzip")
+	batchReq.Header.Set("Authorization", sentinelAuth)
+	batchRec := httptest.NewRecorder()
+	h.ServeHTTP(batchRec, batchReq)
+
+	if batchRec.Code != http.StatusOK {
+		t.Fatalf("batch status=%d body=%q", batchRec.Code, batchRec.Body.String())
+	}
+	if batchAcceptEnc != "identity" {
+		t.Fatalf("upstream Accept-Encoding=%q, want identity", batchAcceptEnc)
+	}
+	if batchAuth != sentinelAuth {
+		t.Fatalf("upstream batch Authorization=%q, want %q", batchAuth, sentinelAuth)
+	}
+
+	var parsed struct {
+		Transfer string `json:"transfer"`
+		HashAlgo string `json:"hash_algo"`
+		Objects  []struct {
+			OID           string `json:"oid"`
+			Size          int64  `json:"size"`
+			Authenticated bool   `json:"authenticated"`
+			Actions       *struct {
+				Download *struct {
+					Href      string            `json:"href"`
+					Header    map[string]string `json:"header"`
+					ExpiresIn int               `json:"expires_in"`
+				} `json:"download"`
+			} `json:"actions"`
+			Error *struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		} `json:"objects"`
+	}
+	if err := json.Unmarshal(batchRec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal batch response: %v (body=%s)", err, batchRec.Body.String())
+	}
+	if parsed.Transfer != "basic" || parsed.HashAlgo != "sha256" || len(parsed.Objects) != 4 {
+		t.Fatalf("unexpected parsed batch response: %+v", parsed)
+	}
+	for i, wantOrig := range storageURLs {
+		wantRewritten := "https://relay.example.com/" + wantOrig
+		gotHref := parsed.Objects[i].Actions.Download.Href
+		if gotHref != wantRewritten {
+			t.Fatalf("object[%d] href=%q, want %q", i, gotHref, wantRewritten)
+		}
+	}
+	if parsed.Objects[0].Actions.Download.Header["Accept"] != "application/octet-stream" ||
+		parsed.Objects[0].Actions.Download.ExpiresIn != 3600 {
+		t.Fatalf("object[0] extra download fields lost: %+v", parsed.Objects[0].Actions.Download)
+	}
+	if parsed.Objects[3].Error == nil || parsed.Objects[3].Error.Code != 404 {
+		t.Fatalf("object[3] error field lost: %+v", parsed.Objects[3])
+	}
+
+	// 2. Fetch rewritten href (with Range & If-Range + credentials that must be stripped)
+	for i := range storageURLs {
+		href := parsed.Objects[i].Actions.Download.Href
+		objReq := httptest.NewRequest(http.MethodGet, href, nil)
+		objReq.Header.Set("Authorization", sentinelAuth)
+		objReq.Header.Set("Cookie", "session=secret_cookie")
+		if i == 0 {
+			objReq.Header.Set("Range", "bytes=0-9")
+			objReq.Header.Set("If-Range", `"etag-123"`)
+		}
+		objRec := httptest.NewRecorder()
+		h.ServeHTTP(objRec, objReq)
+
+		if objAuth != "" || objCookie != "" {
+			t.Fatalf("credentials leaked to storage host: auth=%q cookie=%q", objAuth, objCookie)
+		}
+		if objRec.Header().Get("WWW-Authenticate") != "" || objRec.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("sensitive headers copied from storage host: www-auth=%q set-cookie=%q",
+				objRec.Header().Get("WWW-Authenticate"), objRec.Header().Get("Set-Cookie"))
+		}
+		if i == 0 {
+			if objRec.Code != http.StatusPartialContent || objRec.Body.String() != objectPayload[:10] {
+				t.Fatalf("range download status=%d body=%q", objRec.Code, objRec.Body.String())
+			}
+			if objRange != "bytes=0-9" || objIfRange != `"etag-123"` {
+				t.Fatalf("range headers not forwarded: range=%q if-range=%q", objRange, objIfRange)
+			}
+			if objRec.Header().Get("Content-Range") != "bytes 0-9/62" {
+				t.Fatalf("Content-Range=%q", objRec.Header().Get("Content-Range"))
+			}
+		} else {
+			if objRec.Code != http.StatusOK || objRec.Body.String() != objectPayload {
+				t.Fatalf("download[%d] status=%d body=%q", i, objRec.Code, objRec.Body.String())
+			}
+		}
+	}
+
+	// 3. Verify /metrics counters
+	metricsRec := httptest.NewRecorder()
+	h.ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	metricsBody := metricsRec.Body.String()
+	for _, want := range []string{
+		"gitrelay_lfs_batch_total 1\n",
+		"gitrelay_lfs_downloads_total 3\n",
+	} {
+		if !strings.Contains(metricsBody, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, metricsBody)
+		}
+	}
+
+	// 4. Verify structured logs contain no sensitive data
+	logOut := logs.String()
+	for _, forbidden := range []string{
+		sentinelAuth,
+		sentinelSig,
+		sentinelPath,
+		"storage_session",
+		"secret_cookie",
+		"objects.githubusercontent.com",
+		"github-cloud.s3.amazonaws.com",
+		"media.githubusercontent.com",
+	} {
+		if strings.Contains(logOut, forbidden) {
+			t.Fatalf("logs leaked %q:\n%s", forbidden, logOut)
+		}
+	}
+	if !strings.Contains(logOut, `"action":"lfs_batch"`) || !strings.Contains(logOut, `"repo":"o/r"`) {
+		t.Fatalf("logs missing lfs_batch action/repo:\n%s", logOut)
+	}
+	if !strings.Contains(logOut, `"action":"lfs_download"`) {
+		t.Fatalf("logs missing lfs_download action:\n%s", logOut)
+	}
+}
+
+func TestLFSAuth401AndPassthroughOff(t *testing.T) {
+	for _, allowAuth := range []bool{false, true} {
+		t.Run("auth_"+map[bool]string{false: "off", true: "on"}[allowAuth], func(t *testing.T) {
+			var gotAuth string
+			client := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					gotAuth = r.Header.Get("Authorization")
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header: http.Header{
+							"Www-Authenticate": {`Basic realm="GitHub"`},
+							"Content-Type":     {lfsBatchMediaType},
+						},
+						Body:          io.NopCloser(strings.NewReader(`{"message":"Credentials needed"}`)),
+						ContentLength: -1,
+					}, nil
+				}),
+			}
+			cfg := config{
+				Concurrency:     4,
+				RequestsPerSec:  100,
+				Burst:           100,
+				GitRequestBytes: 1 << 20,
+				AuthPassthrough: allowAuth,
+				EnableLFS:       true,
+			}
+			h := newHandler(cfg, handlerOptions{Client: client})
+			req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
+				strings.NewReader(`{"operation":"download"}`))
+			req.Header.Set("Content-Type", lfsBatchMediaType)
+			req.Header.Set("Authorization", "Basic dGVzdDp0b2tlbg==")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status=%d, want 401", rec.Code)
+			}
+			if allowAuth {
+				if gotAuth != "Basic dGVzdDp0b2tlbg==" {
+					t.Fatalf("gotAuth=%q, want forwarded", gotAuth)
+				}
+				if rec.Header().Get("WWW-Authenticate") != `Basic realm="GitHub"` {
+					t.Fatalf("WWW-Authenticate=%q, want forwarded", rec.Header().Get("WWW-Authenticate"))
+				}
+			} else {
+				if gotAuth != "" {
+					t.Fatalf("gotAuth=%q, want stripped", gotAuth)
+				}
+				if rec.Header().Get("WWW-Authenticate") != "" {
+					t.Fatalf("WWW-Authenticate=%q, want stripped", rec.Header().Get("WWW-Authenticate"))
+				}
+			}
+		})
+	}
+}
+
+func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			upstreamCalls.Add(1)
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
+				Body:          io.NopCloser(strings.NewReader(`{"transfer":"basic","objects":[]}`)),
+				ContentLength: -1,
+			}, nil
+		}),
+	}
+	cfg := config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20, EnableLFS: true}
+	h := newHandler(cfg, handlerOptions{Client: client})
+
+	cases := []struct {
+		name            string
+		contentType     string
+		contentEncoding string
+		body            string
+		chunked         bool
+		wantCode        int
+	}{
+		{"wrong_content_type", "application/json", "", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType},
+		{"missing_content_type", "", "", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType},
+		{"compressed_body", lfsBatchMediaType, "gzip", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType},
+		{"invalid_json", lfsBatchMediaType, "", `{not-json`, false, http.StatusBadRequest},
+		{"missing_operation", lfsBatchMediaType, "", `{"objects":[]}`, false, http.StatusBadRequest},
+		{"unknown_operation", lfsBatchMediaType, "", `{"operation":"verify"}`, false, http.StatusBadRequest},
+		{"upload_disabled", lfsBatchMediaType, "", `{"operation":"upload"}`, false, http.StatusForbidden},
+		{"too_large_known_len", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), false, http.StatusRequestEntityTooLarge},
+		{"too_large_chunked", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), true, http.StatusRequestEntityTooLarge},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var body io.Reader = strings.NewReader(tc.body)
+			req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch", body)
+			if tc.chunked {
+				req.ContentLength = -1
+			}
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			if tc.contentEncoding != "" {
+				req.Header.Set("Content-Encoding", tc.contentEncoding)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status=%d body=%q, want %d", rec.Code, rec.Body.String(), tc.wantCode)
+			}
+		})
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream called %d times on invalid requests", upstreamCalls.Load())
+	}
+
+	// Even with ENABLE_PUSH=true, upload batch is unconditionally rejected with 403 and PUT to storage stays 405.
+	cfgPush := cfg
+	cfgPush.AuthPassthrough = true
+	cfgPush.EnablePush = true
+	hPush := newHandler(cfgPush, handlerOptions{Client: client})
+	req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
+		strings.NewReader(`{"operation":"upload"}`))
+	req.Header.Set("Content-Type", lfsBatchMediaType)
+	rec := httptest.NewRecorder()
+	hPush.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("upload batch with EnablePush=true status=%d body=%q, want 403", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), errLFSUploadDisabled.Error()) {
+		t.Fatalf("upload batch with EnablePush=true body=%q, want %q", rec.Body.String(), errLFSUploadDisabled.Error())
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream called %d times on upload batch with EnablePush=true", upstreamCalls.Load())
+	}
+	putRec := httptest.NewRecorder()
+	hPush.ServeHTTP(putRec, httptest.NewRequest(http.MethodPut, "https://relay.example.com/https://objects.githubusercontent.com/lfs/obj", strings.NewReader("data")))
+	if putRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT to storage host status=%d, want 405", putRec.Code)
+	}
+}
+
+func TestLFSBatchResponseFailClosed(t *testing.T) {
+	badHrefs := []struct {
+		name string
+		href string
+	}{
+		{"non_allowlisted_host", "https://evil.example/lfs/obj"},
+		{"release_assets_host", "https://release-assets.githubusercontent.com/lfs/obj"},
+		{"private_ip_loopback", "https://127.0.0.1/lfs/obj"},
+		{"private_ip_rfc1918", "https://10.0.0.1/lfs/obj"},
+		{"http_scheme", "http://objects.githubusercontent.com/lfs/obj"},
+		{"userinfo", "https://user:pass@objects.githubusercontent.com/lfs/obj"},
+		{"fragment", "https://objects.githubusercontent.com/lfs/obj#frag"},
+		{"explicit_port", "https://objects.githubusercontent.com:443/lfs/obj"},
+		{"path_traversal", "https://objects.githubusercontent.com/lfs/../secret"},
+		{"encoded_traversal", "https://objects.githubusercontent.com/lfs/%2e%2e/secret"},
+		{"double_encoded_traversal", "https://objects.githubusercontent.com/lfs/%252e%252e/secret"},
+		{"empty_href", ""},
+	}
+
+	for _, tc := range badHrefs {
+		t.Run(tc.name, func(t *testing.T) {
+			var dialedInvalid atomic.Int32
+			client := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Host != allowedUpstreamHost {
+						dialedInvalid.Add(1)
+					}
+					respJSON := `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"download":{"href":` + mustJSONString(t, tc.href) + `}}}]}`
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
+						Body:          io.NopCloser(strings.NewReader(respJSON)),
+						ContentLength: int64(len(respJSON)),
+					}, nil
+				}),
+			}
+			cfg := config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20, EnableLFS: true}
+			h := newHandler(cfg, handlerOptions{Client: client})
+			req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
+				strings.NewReader(`{"operation":"download"}`))
+			req.Header.Set("Content-Type", lfsBatchMediaType)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status=%d body=%q, want 502", rec.Code, rec.Body.String())
+			}
+			if dialedInvalid.Load() != 0 {
+				t.Fatalf("invalid host was dialed %d times", dialedInvalid.Load())
+			}
+		})
+	}
+
+	t.Run("compressed_upstream_response", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header: http.Header{
+						"Content-Type":     {lfsBatchMediaType},
+						"Content-Encoding": {"gzip"},
+					},
+					Body: io.NopCloser(strings.NewReader(`{"objects":[]}`)),
+				}, nil
+			}),
+		}
+		h := newHandler(config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20, EnableLFS: true}, handlerOptions{Client: client})
+		req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
+			strings.NewReader(`{"operation":"download"}`))
+		req.Header.Set("Content-Type", lfsBatchMediaType)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d, want 502", rec.Code)
+		}
+	})
+
+	t.Run("response_exceeds_4mib_cap", func(t *testing.T) {
+		oversized := `{"pad":"` + strings.Repeat("a", int(lfsBatchMaxResponseBytes)) + `"}`
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
+					Body:          io.NopCloser(strings.NewReader(oversized)),
+					ContentLength: int64(len(oversized)),
+				}, nil
+			}),
+		}
+		h := newHandler(config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20, EnableLFS: true}, handlerOptions{Client: client})
+		req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
+			strings.NewReader(`{"operation":"download"}`))
+		req.Header.Set("Content-Type", lfsBatchMediaType)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d, want 502", rec.Code)
+		}
+	})
+
+	t.Run("malformed_upstream_json", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
+					Body:          io.NopCloser(strings.NewReader(`not json`)),
+					ContentLength: -1,
+				}, nil
+			}),
+		}
+		h := newHandler(config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20, EnableLFS: true}, handlerOptions{Client: client})
+		req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
+			strings.NewReader(`{"operation":"download"}`))
+		req.Header.Set("Content-Type", lfsBatchMediaType)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d, want 502", rec.Code)
+		}
+	})
+}
+
+func mustJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}

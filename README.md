@@ -42,6 +42,7 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 | `git push` 推送 | `ENABLE_PUSH` | `false` | 放行 `git-receive-pack`（启动时要求同时开启 `ENABLE_AUTH_PASSTHROUGH=true`） |
 | 公开 Release 资产下载 | `ENABLE_RELEASE_DOWNLOAD` | `false` | 放行 `GET`/`HEAD`，支持 `Range` 断点续传与最多 2 跳白名单域名流式跟随，零凭据透传 |
 | 公开 Archive 源码包下载 | `ENABLE_ARCHIVE_DOWNLOAD` | `false` | 放行 `GET`/`HEAD`（`.tar.gz`/`.zip`），最多 2 跳跟随至 `codeload.github.com`，零凭据透传 |
+| 只读 Git LFS 拉取 | `ENABLE_LFS` | `false` | 放行 LFS batch 下载并改写 `href` 至中继，流式代理白名单对象存储下载（零存储凭据透传） |
 
 ## 工作原理
 
@@ -79,9 +80,9 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 
 ## 不支持
 
-- 客户端直接访问除 `github.com` 以外的任意域名（服务端仅在显式开启对应下载开关时，对 Release / Archive 重定向按隔离白名单放行 `release-assets.githubusercontent.com`、`objects.githubusercontent.com` 或 `codeload.github.com`）。
+- 客户端直接访问除 `github.com` 以外的任意域名（服务端仅在显式开启对应开关时，按隔离白名单放行 Release/Archive 重定向或 `ENABLE_LFS=true` 时的 GitHub LFS 对象存储主机）。
 - 私有仓库的 Release 附件或源码 Archive、`raw.githubusercontent.com` 文件和 GitHub 网页镜像。
-- HTTP `CONNECT` 正向隧道和 Git LFS。
+- HTTP `CONNECT` 正向隧道、Git LFS 对象上传（`PUT`）与非 GitHub 第三方 LFS 服务器。
 - 本地磁盘缓存与服务端常驻 GitHub 凭据存储。
 
 ## 文档
