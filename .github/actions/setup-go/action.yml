@@ -1,6 +1,12 @@
 name: Setup Go
 description: Set up Go 1.26 with pinned actions/setup-go settings and per-job Go caching.
 
+inputs:
+  cache-scope:
+    description: Optional cache key scope override (defaults to github.job).
+    required: false
+    default: ''
+
 runs:
   using: composite
   steps:
@@ -15,6 +21,6 @@ runs:
         path: |
           ${{ steps.go.outputs.GOCACHE }}
           ${{ steps.go.outputs.GOMODCACHE }}
-        key: go-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', '.github/actions/govulncheck/action.yml') }}
+        key: go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope || github.job }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', '.github/actions/govulncheck/action.yml', '.github/actions/actionlint/action.yml') }}
         restore-keys: |
-          go-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ steps.go.outputs.go-version }}-
+          go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-scope || github.job }}-${{ steps.go.outputs.go-version }}-
