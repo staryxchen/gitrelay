@@ -71,6 +71,29 @@ func (h *gitTestHarness) commitFile(t *testing.T, dir, name, content, msg string
 		"-c", "core.hooksPath="+os.DevNull, "commit", "--no-gpg-sign", "-m", msg)
 }
 
+func (h *gitTestHarness) initSeedRepo(t *testing.T, initialContent string) string {
+	t.Helper()
+	seed := t.TempDir()
+	h.run(t, true, "init", "--template=", seed)
+	h.run(t, true, "-C", seed, "checkout", "-b", "main")
+	if initialContent != "" {
+		h.commitFile(t, seed, "file.txt", initialContent, "init")
+	}
+	return seed
+}
+
+func (h *gitTestHarness) initBareFromSeed(t *testing.T, root, seed, relPath string, pushArgs ...string) string {
+	t.Helper()
+	bare := filepath.Join(root, filepath.FromSlash(relPath))
+	h.run(t, true, "init", "--bare", "--template=", bare)
+	if len(pushArgs) == 0 {
+		pushArgs = []string{"HEAD:main"}
+	}
+	h.run(t, true, append([]string{"-C", seed, "push", bare}, pushArgs...)...)
+	h.run(t, true, "--git-dir="+bare, "symbolic-ref", "HEAD", "refs/heads/main")
+	return bare
+}
+
 func (h *gitTestHarness) serveGitCGI(w http.ResponseWriter, r *http.Request, root string, extraEnv ...string) {
 	env := make([]string, 0, 3+len(extraEnv))
 	env = append(env,
@@ -103,17 +126,12 @@ func assertNoCredentials(t *testing.T, text, user string, pats ...string) {
 
 func TestRealGitCloneFetchAndCompatibility(t *testing.T) {
 	h := newGitTestHarness(t)
-	root, seed := t.TempDir(), t.TempDir()
-	bare := filepath.Join(root, "o", "r.git")
-	h.run(t, true, "init", "--bare", "--template=", bare)
-	h.run(t, true, "init", "--template=", seed)
-	h.run(t, true, "-C", seed, "checkout", "-b", "main")
+	root, seed := t.TempDir(), h.initSeedRepo(t, "")
 	for i := range 60 {
 		h.commitFile(t, seed, "file.txt", fmt.Sprintf("v-%d", i), fmt.Sprintf("commit-%d", i))
 		h.run(t, true, "-C", seed, "branch", fmt.Sprintf("branch-with-long-negotiation-name-%03d", i))
 	}
-	h.run(t, true, "-C", seed, "push", "--all", bare)
-	h.run(t, true, "--git-dir="+bare, "symbolic-ref", "HEAD", "refs/heads/main")
+	bare := h.initBareFromSeed(t, root, seed, "o/r.git", "--all")
 
 	var sawGzipUploadPack atomic.Bool
 	var sawPushAttempt atomic.Bool
@@ -197,18 +215,51 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
+type hitRecorder[T any] struct {
+	mu   sync.Mutex
+	hits []T
+}
+
+func (r *hitRecorder[T]) record(hit T) {
+	r.mu.Lock()
+	r.hits = append(r.hits, hit)
+	r.mu.Unlock()
+}
+
+func (r *hitRecorder[T]) reset() {
+	r.mu.Lock()
+	r.hits = nil
+	r.mu.Unlock()
+}
+
+func (r *hitRecorder[T]) snapshot() []T {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.hits)
+}
+
+func startIntegrationProxy(t *testing.T, client *http.Client, mutate func(*config)) (*httptest.Server, *syncBuffer) {
+	t.Helper()
+	logs := &syncBuffer{}
+	cfg := testConfig()
+	cfg.GitRequestBytes = 1 << 20
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	proxy := httptest.NewServer(newHandler(cfg, handlerOptions{
+		Client: client,
+		Logger: slog.New(slog.NewJSONHandler(logs, nil)),
+	}))
+	t.Cleanup(proxy.Close)
+	return proxy, logs
+}
+
 func TestRealGitAuthPassthrough(t *testing.T) {
 	const authUser, authPAT, wrongPAT = "x-access-token", "ghp_integration_secret", "ghp_wrong_secret"
 	validAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(authUser+":"+authPAT))
 	h := newGitTestHarness(t, "TEST_PAT="+authPAT, "TEST_WRONG_PAT="+wrongPAT)
-	root, seed := t.TempDir(), t.TempDir()
-	bare := filepath.Join(root, "o", "priv.git")
-	h.run(t, true, "init", "--bare", "--template=", bare)
-	h.run(t, true, "init", "--template=", seed)
-	h.run(t, true, "-C", seed, "checkout", "-b", "main")
-	h.commitFile(t, seed, "file.txt", "private-v1", "init")
-	h.run(t, true, "-C", seed, "push", bare, "HEAD:main")
-	h.run(t, true, "--git-dir="+bare, "symbolic-ref", "HEAD", "refs/heads/main")
+	root, seed := t.TempDir(), h.initSeedRepo(t, "private-v1")
+	bare := h.initBareFromSeed(t, root, seed, "o/priv.git")
 
 	var challenges, authedRefs, authedPack, leakedAuth, receivePack atomic.Int64
 	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
@@ -236,11 +287,6 @@ func TestRealGitAuthPassthrough(t *testing.T) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 	})
 	var proxy *httptest.Server
-	t.Cleanup(func() {
-		if proxy != nil {
-			proxy.Close()
-		}
-	})
 	serve := func(pass bool) *syncBuffer {
 		t.Helper()
 		if proxy != nil {
@@ -249,12 +295,10 @@ func TestRealGitAuthPassthrough(t *testing.T) {
 		for _, n := range []*atomic.Int64{&challenges, &authedRefs, &authedPack, &leakedAuth, &receivePack} {
 			n.Store(0)
 		}
-		logs := &syncBuffer{}
-		cfg := testConfig()
-		cfg.AuthPassthrough, cfg.GitRequestBytes = pass, 1<<20
-		proxy = httptest.NewServer(newHandler(cfg, handlerOptions{
-			Client: client, Logger: slog.New(slog.NewJSONHandler(logs, nil)),
-		}))
+		var logs *syncBuffer
+		proxy, logs = startIntegrationProxy(t, client, func(cfg *config) {
+			cfg.AuthPassthrough = pass
+		})
 		return logs
 	}
 	finish := func(logs *syncBuffer) string {
@@ -331,18 +375,9 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 	const authUser, authPAT = "x-access-token", "ghp_redirect_secret"
 	validAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(authUser+":"+authPAT))
 	h := newGitTestHarness(t, "TEST_PAT="+authPAT)
-	root, seed := t.TempDir(), t.TempDir()
-	newBare := filepath.Join(root, "neworg", "newrepo.git")
-	privBare := filepath.Join(root, "neworg", "priv.git")
-	h.run(t, true, "init", "--bare", "--template=", newBare)
-	h.run(t, true, "init", "--bare", "--template=", privBare)
-	h.run(t, true, "init", "--template=", seed)
-	h.run(t, true, "-C", seed, "checkout", "-b", "main")
-	h.commitFile(t, seed, "file.txt", "redirect-v1", "init")
-	h.run(t, true, "-C", seed, "push", newBare, "HEAD:main")
-	h.run(t, true, "-C", seed, "push", privBare, "HEAD:main")
-	h.run(t, true, "--git-dir="+newBare, "symbolic-ref", "HEAD", "refs/heads/main")
-	h.run(t, true, "--git-dir="+privBare, "symbolic-ref", "HEAD", "refs/heads/main")
+	root, seed := t.TempDir(), h.initSeedRepo(t, "redirect-v1")
+	newBare := h.initBareFromSeed(t, root, seed, "neworg/newrepo.git")
+	h.initBareFromSeed(t, root, seed, "neworg/priv.git")
 
 	redirects := map[string]struct {
 		status int
@@ -357,22 +392,9 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 		"/evil/r.git/info/refs":         {http.StatusFound, "https://evil.example/offhost/leak.git/info/refs?service=git-upload-pack"},
 		"/oldorg/priv.git/info/refs":    {http.StatusMovedPermanently, "https://github.com/neworg/priv.git/info/refs?service=git-upload-pack"},
 	}
-	var hitMu sync.Mutex
-	var hits []upstreamHit
-	resetHits := func() {
-		hitMu.Lock()
-		hits = nil
-		hitMu.Unlock()
-	}
-	snapshot := func() []upstreamHit {
-		hitMu.Lock()
-		defer hitMu.Unlock()
-		return slices.Clone(hits)
-	}
+	var hits hitRecorder[upstreamHit]
 	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		hitMu.Lock()
-		hits = append(hits, upstreamHit{r.Method, r.URL.Path, r.Host, r.Header.Get("Authorization")})
-		hitMu.Unlock()
+		hits.record(upstreamHit{r.Method, r.URL.Path, r.Host, r.Header.Get("Authorization")})
 		if spec, ok := redirects[r.URL.Path]; ok && r.URL.RawQuery == "service=git-upload-pack" {
 			w.Header().Set("Location", spec.loc)
 			w.WriteHeader(spec.status)
@@ -390,23 +412,9 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 		}
 		http.NotFound(w, r)
 	})
-	start := func(t *testing.T, mutate func(*config)) (*httptest.Server, *syncBuffer) {
-		t.Helper()
-		logs := &syncBuffer{}
-		cfg := testConfig()
-		cfg.GitRequestBytes = 1 << 20
-		if mutate != nil {
-			mutate(&cfg)
-		}
-		proxy := httptest.NewServer(newHandler(cfg, handlerOptions{
-			Client: client, Logger: slog.New(slog.NewJSONHandler(logs, nil)),
-		}))
-		t.Cleanup(proxy.Close)
-		return proxy, logs
-	}
 	assertPosts := func(t *testing.T, repo string) {
 		t.Helper()
-		got := snapshot()
+		got := hits.snapshot()
 		posts := 0
 		for _, hit := range got {
 			if hit.method != http.MethodPost {
@@ -422,7 +430,7 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 		}
 	}
 
-	proxy, _ := start(t, nil)
+	proxy, _ := startIntegrationProxy(t, client, nil)
 	work := t.TempDir()
 	reused := filepath.Join(work, "bare")
 	for _, tc := range []struct {
@@ -434,14 +442,14 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 		{"two_hop", "/https://github.com/hop1/r", []string{"/hop1/r.git/info/refs", "/hop2/r.git/info/refs"}},
 	} {
 		t.Run("clone/"+tc.name, func(t *testing.T) {
-			resetHits()
+			hits.reset()
 			dst := filepath.Join(work, tc.name)
 			h.run(t, true, "clone", "--quiet", proxy.URL+tc.raw, dst)
 			data, err := os.ReadFile(filepath.Join(dst, "file.txt"))
 			if err != nil || string(data) != "redirect-v1" {
 				t.Fatalf("content=%q err=%v", data, err)
 			}
-			got := snapshot()
+			got := hits.snapshot()
 			saw := make(map[string]bool, len(got))
 			for _, hit := range got {
 				if hit.method == http.MethodGet {
@@ -460,7 +468,7 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 	t.Run("fetch", func(t *testing.T) {
 		h.commitFile(t, seed, "file.txt", "redirect-v2", "update")
 		h.run(t, true, "-C", seed, "push", newBare, "HEAD:main")
-		resetHits()
+		hits.reset()
 		h.run(t, true, "-C", reused, "fetch", "origin")
 		if content := strings.TrimSpace(h.run(t, true, "-C", reused, "show", "origin/main:file.txt")); content != "redirect-v2" {
 			t.Fatalf("fetch content=%q", content)
@@ -469,10 +477,10 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 	})
 
 	t.Run("self_loop", func(t *testing.T) {
-		resetHits()
-		loopProxy, logs := start(t, nil)
+		hits.reset()
+		loopProxy, logs := startIntegrationProxy(t, client, nil)
 		out := h.run(t, false, "clone", loopProxy.URL+"/https://github.com/self/r", filepath.Join(t.TempDir(), "self"))
-		got := snapshot()
+		got := hits.snapshot()
 		if len(got) != 1 || got[0].method != http.MethodGet || got[0].path != "/self/r.git/info/refs" {
 			t.Fatalf("hits=%+v out=%s", got, out)
 		}
@@ -482,22 +490,22 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 	})
 
 	t.Run("cycle", func(t *testing.T) {
-		resetHits()
+		hits.reset()
 		out := h.run(t, false, "clone", proxy.URL+"/https://github.com/loopa/r", filepath.Join(t.TempDir(), "cycle"))
 		if !strings.Contains(strings.ToLower(out), "redirect") {
 			t.Fatalf("out=%s", out)
 		}
-		if n := len(snapshot()); n == 0 || n > 25 {
+		if n := len(hits.snapshot()); n == 0 || n > 25 {
 			t.Fatalf("upstream calls=%d out=%s", n, out)
 		}
 	})
 
 	t.Run("cross_host", func(t *testing.T) {
-		resetHits()
-		crossProxy, logs := start(t, func(cfg *config) { cfg.AuthPassthrough = true })
+		hits.reset()
+		crossProxy, logs := startIntegrationProxy(t, client, func(cfg *config) { cfg.AuthPassthrough = true })
 		out := h.run(t, false, "-c", "http.extraHeader=Authorization: "+validAuth,
 			"clone", crossProxy.URL+"/https://github.com/evil/r", filepath.Join(t.TempDir(), "evil"))
-		got := snapshot()
+		got := hits.snapshot()
 		if len(got) != 1 || got[0].method != http.MethodGet || got[0].path != "/evil/r.git/info/refs" || got[0].auth != validAuth || strings.Contains(got[0].host, "evil.example") {
 			t.Fatalf("hits=%+v out=%s", got, out)
 		}
@@ -512,8 +520,8 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 	})
 
 	t.Run("private_helper", func(t *testing.T) {
-		resetHits()
-		proxy, logs := start(t, func(cfg *config) { cfg.AuthPassthrough = true })
+		hits.reset()
+		proxy, logs := startIntegrationProxy(t, client, func(cfg *config) { cfg.AuthPassthrough = true })
 		dst := filepath.Join(t.TempDir(), "priv")
 		h.run(t, true, "-c", "credential.helper="+gitCredentialHelper(authUser, "TEST_PAT"), "clone", "--quiet", proxy.URL+"/https://github.com/oldorg/priv", dst)
 		data, err := os.ReadFile(filepath.Join(dst, "file.txt"))
@@ -521,7 +529,7 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 			t.Fatalf("content=%q err=%v", data, err)
 		}
 		var sawOld, sawChallenge, sawAuthed bool
-		for _, hit := range snapshot() {
+		for _, hit := range hits.snapshot() {
 			switch {
 			case hit.path == "/oldorg/priv.git/info/refs":
 				sawOld = true
@@ -532,7 +540,7 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 			}
 		}
 		if !sawOld || !sawChallenge || !sawAuthed {
-			t.Fatalf("hits=%+v", snapshot())
+			t.Fatalf("hits=%+v", hits.snapshot())
 		}
 		assertNoCredentials(t, logs.String(), authUser, authPAT)
 	})
@@ -542,14 +550,8 @@ func TestRealGitPush(t *testing.T) {
 	const authUser, authPAT, wrongPAT = "x-access-token", "ghp_push_secret", "ghp_push_wrong"
 	validAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(authUser+":"+authPAT))
 	h := newGitTestHarness(t, "TEST_PAT="+authPAT, "TEST_WRONG_PAT="+wrongPAT)
-	root, seed := t.TempDir(), t.TempDir()
-	bare := filepath.Join(root, "o", "r.git")
-	h.run(t, true, "init", "--bare", "--template=", bare)
-	h.run(t, true, "init", "--template=", seed)
-	h.run(t, true, "-C", seed, "checkout", "-b", "main")
-	h.commitFile(t, seed, "file.txt", "push-v1", "init")
-	h.run(t, true, "-C", seed, "push", bare, "HEAD:main")
-	h.run(t, true, "--git-dir="+bare, "symbolic-ref", "HEAD", "refs/heads/main")
+	root, seed := t.TempDir(), h.initSeedRepo(t, "push-v1")
+	bare := h.initBareFromSeed(t, root, seed, "o/r.git")
 	rev := func() string {
 		t.Helper()
 		return strings.TrimSpace(h.run(t, true, "--git-dir="+bare, "rev-parse", "refs/heads/main"))
@@ -566,22 +568,9 @@ func TestRealGitPush(t *testing.T) {
 		method, path, query, auth, proto string
 		clen                             int64
 	}
-	var hitMu sync.Mutex
-	var hits []pushHit
-	resetHits := func() {
-		hitMu.Lock()
-		hits = nil
-		hitMu.Unlock()
-	}
-	snapshot := func() []pushHit {
-		hitMu.Lock()
-		defer hitMu.Unlock()
-		return slices.Clone(hits)
-	}
+	var hits hitRecorder[pushHit]
 	record := func(r *http.Request) {
-		hitMu.Lock()
-		hits = append(hits, pushHit{r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"), r.Proto, r.ContentLength})
-		hitMu.Unlock()
+		hits.record(pushHit{r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"), r.Proto, r.ContentLength})
 	}
 	isReceive := func(r *http.Request) bool {
 		return strings.Contains(r.URL.Path, "git-receive-pack") || r.URL.RawQuery == "service=git-receive-pack"
@@ -617,26 +606,18 @@ func TestRealGitPush(t *testing.T) {
 	h.run(t, true, "clone", "--quiet", bare, work)
 
 	var proxy *httptest.Server
-	t.Cleanup(func() {
-		if proxy != nil {
-			proxy.Close()
-		}
-	})
 	start := func(up *http.Client, max int64) *syncBuffer {
 		t.Helper()
 		if proxy != nil {
 			proxy.Close()
 		}
-		resetHits()
-		logs := &syncBuffer{}
-		cfg := testConfig()
-		cfg.AuthPassthrough = true
-		cfg.EnablePush = true
-		cfg.GitRequestBytes = 1 << 20
-		cfg.GitPushBytes = max
-		proxy = httptest.NewServer(newHandler(cfg, handlerOptions{
-			Client: up, Logger: slog.New(slog.NewJSONHandler(logs, nil)),
-		}))
+		hits.reset()
+		var logs *syncBuffer
+		proxy, logs = startIntegrationProxy(t, up, func(cfg *config) {
+			cfg.AuthPassthrough = true
+			cfg.EnablePush = true
+			cfg.GitPushBytes = max
+		})
 		h.run(t, true, "-C", work, "remote", "set-url", "origin", proxy.URL+"/https://github.com/o/r.git")
 		return logs
 	}
@@ -648,7 +629,7 @@ func TestRealGitPush(t *testing.T) {
 	}
 	postCount := func() int {
 		n := 0
-		for _, hit := range snapshot() {
+		for _, hit := range hits.snapshot() {
 			if hit.method == http.MethodPost {
 				n++
 			}
@@ -664,7 +645,7 @@ func TestRealGitPush(t *testing.T) {
 		t.Fatal("small push did not update the ref")
 	}
 	var sawChallenge, sawAuthedGet, sawKnownPost, sawHTTP2 bool
-	for _, hit := range snapshot() {
+	for _, hit := range hits.snapshot() {
 		if hit.proto == "HTTP/2.0" {
 			sawHTTP2 = true
 		}
@@ -679,7 +660,7 @@ func TestRealGitPush(t *testing.T) {
 		}
 	}
 	if !sawChallenge || !sawAuthedGet || !sawKnownPost || !sawHTTP2 || !strings.Contains(logs.String(), `"action":"receive_pack"`) {
-		t.Fatalf("hits=%+v logs=%s out=%s", snapshot(), logs.String(), out)
+		t.Fatalf("hits=%+v logs=%s out=%s", hits.snapshot(), logs.String(), out)
 	}
 	metricsResp, err := proxy.Client().Get(proxy.URL + "/metrics")
 	if err != nil {
@@ -696,25 +677,25 @@ func TestRealGitPush(t *testing.T) {
 	assertNoCredentials(t, logs.String()+out, authUser, authPAT, wrongPAT)
 
 	before = rev()
-	resetHits()
+	hits.reset()
 	h.commitFile(t, work, "big.bin", pattern(32<<10, 17), "chunked")
 	out = push(true, "TEST_PAT", "-c", "http.postBuffer=4096")
 	if rev() == before {
 		t.Fatal("chunked push did not update the ref")
 	}
 	sawChunked := false
-	for _, hit := range snapshot() {
+	for _, hit := range hits.snapshot() {
 		if hit.method == http.MethodPost && hit.clen < 0 && hit.proto == "HTTP/2.0" {
 			sawChunked = true
 		}
 	}
 	if !sawChunked {
-		t.Fatalf("expected chunked HTTP/2 POST, hits=%+v out=%s", snapshot(), out)
+		t.Fatalf("expected chunked HTTP/2 POST, hits=%+v out=%s", hits.snapshot(), out)
 	}
 	assertNoCredentials(t, logs.String()+out, authUser, authPAT, wrongPAT)
 
 	before = rev()
-	resetHits()
+	hits.reset()
 	h.commitFile(t, work, "file.txt", "wrong-pat", "wrong")
 	out = push(false, "TEST_WRONG_PAT")
 	if rev() != before || !strings.Contains(logs.String(), `"status":401`) {
@@ -732,7 +713,7 @@ func TestRealGitPush(t *testing.T) {
 	assertNoCredentials(t, logs.String()+out, authUser, authPAT, wrongPAT)
 
 	before = rev()
-	resetHits()
+	hits.reset()
 	h.commitFile(t, work, "chunked.bin", pattern(16<<10, 13), "chunked-too-big")
 	out = push(false, "TEST_PAT", "-c", "http.postBuffer=2048")
 	if rev() != before || !strings.Contains(logs.String(), `"error_kind":"body_too_large"`) {
