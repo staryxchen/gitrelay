@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +43,8 @@ type counters struct {
 	receivePack         atomic.Int64
 	releaseDownloads    atomic.Int64
 	archiveDownloads    atomic.Int64
+	lfsBatch            atomic.Int64
+	lfsDownloads        atomic.Int64
 	reqBytes            atomic.Int64
 	respBytes           atomic.Int64
 	upstreamErrors      atomic.Int64
@@ -226,7 +230,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.metrics(w)
 		return
 	}
-	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload)
+	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableLFS)
 	if err != nil {
 		if errors.Is(err, errFeatureDisabled) {
 			errorKind = "feature_disabled"
@@ -237,7 +241,9 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	repo = target.Owner + "/" + target.Repo
+	if target.Owner != "" && target.Repo != "" {
+		repo = target.Owner + "/" + target.Repo
+	}
 	action = target.Action.logName()
 	switch target.Action {
 	case actionUploadPackRefs, actionReceivePackRefs:
@@ -250,14 +256,62 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.stats.releaseDownloads.Add(1)
 	case actionArchiveDownload:
 		h.stats.archiveDownloads.Add(1)
+	case actionLFSBatch:
+		h.stats.lfsBatch.Add(1)
+	case actionLFSObjectDownload:
+		h.stats.lfsDownloads.Add(1)
 	}
 	if !target.Action.hasRequestBody() && (r.ContentLength > 0 || len(r.TransferEncoding) > 0) {
 		errorKind = "unexpected_body"
 		http.Error(w, "request body is not supported", http.StatusBadRequest)
 		return
 	}
-	var body io.Reader
-	if target.Action.hasRequestBody() {
+	var (
+		body      io.Reader
+		bodyBytes int64 = -1
+	)
+	if target.Action == actionLFSBatch {
+		if !isValidLFSBatchRequestMedia(r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding")) {
+			errorKind = "unsupported_media_type"
+			http.Error(w, "expected uncompressed git-lfs json request", http.StatusUnsupportedMediaType)
+			return
+		}
+		if r.ContentLength > lfsBatchMaxRequestBytes {
+			errorKind = "body_too_large"
+			http.Error(w, "git lfs batch request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, lfsBatchMaxRequestBytes)}
+		reqBody, readErr := io.ReadAll(reqCounter)
+		if readErr != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](readErr); ok {
+				errorKind = "body_too_large"
+				http.Error(w, "git lfs batch request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if r.Context().Err() != nil {
+				h.stats.clientAborts.Add(1)
+				errorKind = "client_abort"
+				return
+			}
+			errorKind = "invalid_lfs_request"
+			http.Error(w, "failed to read git lfs batch request", http.StatusBadRequest)
+			return
+		}
+		op, opErr := parseLFSBatchOperation(reqBody)
+		if opErr != nil {
+			errorKind = "invalid_lfs_request"
+			http.Error(w, opErr.Error(), http.StatusBadRequest)
+			return
+		}
+		if op == "upload" && !h.cfg.EnablePush {
+			errorKind = "feature_disabled"
+			http.Error(w, errLFSUploadDisabled.Error(), http.StatusForbidden)
+			return
+		}
+		body = bytes.NewReader(reqBody)
+		bodyBytes = int64(len(reqBody))
+	} else if target.Action.hasRequestBody() {
 		ce := r.Header.Get("Content-Encoding")
 		if r.Header.Get("Content-Type") != target.Action.requestContentType() ||
 			(ce != "" && !strings.EqualFold(ce, "gzip")) {
@@ -273,6 +327,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		}
 		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, limit)}
 		body = reqCounter
+		bodyBytes = r.ContentLength
 	}
 	var resp *http.Response
 	if target.Action.isPublicDownload() {
@@ -281,7 +336,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		up := mustUpstreamRequest(r.Context(), r.Method, target.UpstreamURL.String(), body)
 		up.Header = forwardHeaders(r.Header, target.Action, target.UpstreamURL, h.cfg.AuthPassthrough)
 		if target.Action.hasRequestBody() {
-			up.ContentLength = r.ContentLength
+			up.ContentLength = bodyBytes
 		}
 		upstreamStart := h.now()
 		resp, err = h.client.Do(up)
@@ -334,6 +389,58 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
+	if target.Action == actionLFSBatch && resp.StatusCode == http.StatusOK {
+		if ce := resp.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+			h.stats.upstreamErrors.Add(1)
+			errorKind = "invalid_lfs_response"
+			http.Error(w, errInvalidLFSResponse.Error(), http.StatusBadGateway)
+			return
+		}
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, lfsBatchMaxResponseBytes+1))
+		if readErr != nil {
+			if r.Context().Err() != nil {
+				h.stats.clientAborts.Add(1)
+				errorKind = "client_abort"
+				return
+			}
+			h.stats.upstreamErrors.Add(1)
+			errorKind = "upstream_error"
+			http.Error(w, "upstream request failed", http.StatusBadGateway)
+			return
+		}
+		if int64(len(respBody)) > lfsBatchMaxResponseBytes {
+			h.stats.upstreamErrors.Add(1)
+			errorKind = "lfs_response_too_large"
+			http.Error(w, "upstream lfs batch response too large", http.StatusBadGateway)
+			return
+		}
+		if resp.ContentLength >= 0 && int64(len(respBody)) != resp.ContentLength {
+			h.stats.upstreamErrors.Add(1)
+			errorKind = "stream_interrupted"
+			http.Error(w, "upstream request failed", http.StatusBadGateway)
+			return
+		}
+		rewritten, rewriteErr := rewriteLFSBatchResponse(r.Host, respBody)
+		if rewriteErr != nil {
+			h.stats.upstreamErrors.Add(1)
+			if errors.Is(rewriteErr, errInvalidLFSHref) {
+				errorKind = "invalid_lfs_href"
+			} else {
+				errorKind = "invalid_lfs_response"
+			}
+			http.Error(w, rewriteErr.Error(), http.StatusBadGateway)
+			return
+		}
+		copyResponseHeaders(w.Header(), resp.Header, resp.StatusCode, target.Action, h.cfg.AuthPassthrough)
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", lfsBatchMediaType)
+		}
+		w.Header().Del("Content-Encoding")
+		w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(rewritten)
+		return
+	}
 	copyResponseHeaders(w.Header(), resp.Header, resp.StatusCode, target.Action, h.cfg.AuthPassthrough)
 	w.WriteHeader(resp.StatusCode)
 	if r.Method == http.MethodHead {
@@ -342,7 +449,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	bufp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufp)
 	flushInterval := gitFlushInterval
-	if target.Action.isPublicDownload() {
+	if target.Action.isObjectDownload() {
 		flushInterval = 0
 	}
 	writer := &flushWriter{
@@ -488,7 +595,7 @@ func forwardHeaders(src http.Header, action gitAction, upstream *url.URL, allowA
 			h.Add(name, v)
 		}
 	}
-	if action.isPublicDownload() {
+	if action.isObjectDownload() {
 		for _, name := range [...]string{"Accept", "Accept-Encoding", "Cache-Control", "Pragma", "Range", "If-Range"} {
 			copyHeader(name)
 		}
@@ -496,7 +603,9 @@ func forwardHeaders(src http.Header, action gitAction, upstream *url.URL, allowA
 		for _, name := range [...]string{"Content-Type", "Git-Protocol", "Accept", "Accept-Encoding", "Cache-Control", "Pragma"} {
 			copyHeader(name)
 		}
-		if action.hasRequestBody() {
+		if action == actionLFSBatch {
+			h.Set("Accept-Encoding", "identity")
+		} else if action.hasRequestBody() {
 			copyHeader("Content-Encoding")
 		}
 		if allowAuth && upstream != nil && upstream.Scheme == "https" && upstream.Host == allowedUpstreamHost {
@@ -518,7 +627,7 @@ func copyResponseHeaders(dst, src http.Header, statusCode int, action gitAction,
 	for _, name := range [...]string{"Content-Type", "Content-Length", "Content-Encoding"} {
 		copyHeader(name)
 	}
-	if action.isPublicDownload() {
+	if action.isObjectDownload() {
 		for _, name := range [...]string{"Accept-Ranges", "Content-Range", "Content-Disposition", "ETag", "Last-Modified"} {
 			copyHeader(name)
 		}
@@ -556,6 +665,8 @@ func (h *handler) metrics(w http.ResponseWriter) {
 		{"receive_pack_total", "counter", h.stats.receivePack.Load()},
 		{"release_downloads_total", "counter", h.stats.releaseDownloads.Load()},
 		{"archive_downloads_total", "counter", h.stats.archiveDownloads.Load()},
+		{"lfs_batch_total", "counter", h.stats.lfsBatch.Load()},
+		{"lfs_downloads_total", "counter", h.stats.lfsDownloads.Load()},
 		{"active_requests", "gauge", int64(len(h.slots))},
 		{"request_bytes_total", "counter", h.stats.reqBytes.Load()},
 		{"response_bytes_total", "counter", h.stats.respBytes.Load()},

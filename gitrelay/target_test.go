@@ -259,7 +259,7 @@ func TestParseTargetBoundaries(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush, tt.allowRelease, false)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush, tt.allowRelease, false, false)
 			if (err == nil) != tt.ok {
 				t.Fatalf("push=%v release=%v target=%+v err=%v", tt.allowPush, tt.allowRelease, got, err)
 			}
@@ -272,11 +272,11 @@ func TestParseTargetBoundaries(t *testing.T) {
 			}
 		})
 	}
-	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false, false)
+	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false, false, false)
 	if err == nil || err.Error() != "invalid upstream URL" {
 		t.Fatalf("newline path err=%v", err)
 	}
-	_, err = parseTarget(http.MethodGet, "//github.com/o/r.git/info/refs", "service=git-upload-pack", false, false, false)
+	_, err = parseTarget(http.MethodGet, "//github.com/o/r.git/info/refs", "service=git-upload-pack", false, false, false, false)
 	if err == nil || err.Error() != "invalid upstream URL" {
 		t.Fatalf("double-slash path err=%v", err)
 	}
@@ -288,7 +288,7 @@ func TestParseTargetBoundaries(t *testing.T) {
 		Host:     "GitHub.com",
 		Path:     "/o/r.git/info/refs",
 		RawQuery: "service=git-upload-pack",
-	}, false, false, false)
+	}, false, false, false, false)
 	if err != nil || direct.UpstreamURL.Scheme != "https" || direct.UpstreamURL.Host != allowedUpstreamHost {
 		t.Fatalf("direct parseUpstreamURL got=%+v err=%v", direct, err)
 	}
@@ -307,11 +307,13 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodGet, "/https://github.com/o/r/releases/latest/download/a.zip", "release downloads are disabled on this relay"},
 		{http.MethodGet, "/https://github.com/o/r/archive/refs/heads/main.tar.gz", "archive downloads are disabled on this relay"},
 		{http.MethodGet, "/https://github.com/o/r/archive/a52073a.zip", "archive downloads are disabled on this relay"},
+		{http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch", "git lfs is disabled on this relay"},
+		{http.MethodPost, "/https://github.com/o/r/info/lfs/objects/batch", "git lfs is disabled on this relay"},
 	}
 	for _, tt := range disabledCases {
 		t.Run("disabled_"+tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false)
 			if !errors.Is(err, errFeatureDisabled) {
 				t.Fatalf("err=%v, want errors.Is(err, errFeatureDisabled)", err)
 			}
@@ -339,11 +341,14 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodPost, "/https://github.com/o/r.git/git-receive-pack?extra=1"},
 		{http.MethodGet, "/https://github.com/o/r/blob/main/README.md"},
 		{http.MethodGet, "/https://raw.githubusercontent.com/o/r/main/a.txt"},
+		{http.MethodGet, "/https://github.com/o/r.git/info/lfs/objects/batch"},
+		{http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch?extra=1"},
+		{http.MethodGet, "/https://objects.githubusercontent.com/github-production-lfs-object-1/abc"},
 	}
 	for _, tt := range malformedCases {
 		t.Run("malformed_"+tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false)
 			if err == nil {
 				t.Fatal("expected error, got nil")
 			}
@@ -405,7 +410,7 @@ func TestParseArchiveTargetBoundaries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, tt.allowArchive)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, tt.allowArchive, false)
 			if (err == nil) != tt.ok {
 				t.Fatalf("allowArchive=%v got=%+v err=%v", tt.allowArchive, got, err)
 			}
@@ -419,7 +424,7 @@ func TestParseArchiveTargetBoundaries(t *testing.T) {
 func mustTarget(t *testing.T, allowPush bool, method, path string) target {
 	t.Helper()
 	r := httptest.NewRequest(method, path, nil)
-	got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, allowPush, false, false)
+	got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, allowPush, false, false, false)
 	if err != nil {
 		t.Fatalf("parse %s %s: %v", method, path, err)
 	}
@@ -710,7 +715,7 @@ func TestIsValidOwnerAndRepo(t *testing.T) {
 func BenchmarkParseTargetInfoRefs(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world.git/info/refs", "service=git-upload-pack", false, false, false)
+		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world.git/info/refs", "service=git-upload-pack", false, false, false, false)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -721,7 +726,7 @@ func BenchmarkParseTargetInfoRefs(b *testing.B) {
 func BenchmarkParseTargetUploadPack(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		got, err := parseTarget(http.MethodPost, "/https://github.com/octocat/hello-world.git/git-upload-pack", "", false, false, false)
+		got, err := parseTarget(http.MethodPost, "/https://github.com/octocat/hello-world.git/git-upload-pack", "", false, false, false, false)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -732,7 +737,7 @@ func BenchmarkParseTargetUploadPack(b *testing.B) {
 func BenchmarkParseTargetArchiveDisabled(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world/archive/refs/heads/main.tar.gz", "", false, false, false)
+		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world/archive/refs/heads/main.tar.gz", "", false, false, false, false)
 		if err == nil {
 			b.Fatalf("expected error, got %+v", got)
 		}

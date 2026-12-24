@@ -6,10 +6,10 @@
 
 ## ADR-1 仅做 Git Smart HTTP 中继，不做通用代理与文件镜像
 
-- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开；公开 GitHub Archive 源码包流式下载由 ADR-11 单独打开。
+- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、Git LFS、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开；公开 GitHub Archive 源码包流式下载由 ADR-11 单独打开；只读 Git LFS 代理（batch 元数据与白名单对象存储流式下载）由 ADR-12 单独打开。
 - **原因与取舍**：支持任意下载或 `CONNECT` 会立刻把个人小服务变成开放代理或高带宽大文件镜像，既放大 SSRF、滥用和滥发流量风险，也容易把低配 VPS 带宽和内存打满。把协议面收窄到 Git Smart HTTP，使目标解析、请求体校验和内容类型约束都可以精确白名单化。
 - **接受的代价**：无法直接用同一服务加速 `curl` 下载 GitHub Release 二进制或 Raw 脚本。
-- **重估条件**：如果未来确实需要代理 Git LFS 等大文件对象存储（见路线图远期调研项），需先单独完成域名白名单、流控和单文件上限的安全边界设计。
+- **重估条件**：已通过 ADR-12 完成只读 Git LFS 代理的域名白名单、大小上限与凭据隔离设计；若未来需要支持 Git LFS 上传（`PUT` 对象存储）或第三方自建 LFS 服务器，仍需单独评估上传限流、超时与主机边界。
 
 ## ADR-2 采用零第三方依赖的 Go 标准库，而非 Rust
 
@@ -87,3 +87,17 @@
 - **原因与取舍**：CMake FetchContent、Bazel、Homebrew 与容器构建脚本高频拉取 `/archive/refs/tags/<tag>.tar.gz`、`/archive/refs/heads/<branch>.tar.gz` 与 `/archive/<sha>.tar.gz`，其 1 跳 `302` 指向 `codeload.github.com`。与 `ENABLE_RELEASE_DOWNLOAD` 拆分为独立开关并隔离各自重定向/拨号白名单，确保最小权限与默认零攻击面变化。
 - **接受的代价**：不支持私有仓库 Archive 下载；`codeload.github.com` 实时打包无 `Content-Length` 且不支持 `Range` 断点续传；超大仓库实时打包首包耗时受现有 `ResponseHeaderTimeout`（60s）约束，下载期间共享全局 `MAX_CONCURRENT` 槽位。
 - **重估条件**：若高频拉取超大仓库 Archive 导致 `codeload` 首包超时或挤占 Git 槽位，再评估独立并发子槽或超时配置。
+
+## ADR-12 可选开启只读 Git LFS 代理（batch 改写与白名单对象流式下载）
+
+- **决策**：默认关闭 `ENABLE_LFS=false`，此时对结构合法的 `POST /https://github.com/<owner>/<repo>[.git]/info/lfs/objects/batch`（无查询参数）返回 `403 Forbidden`（`error_kind="feature_disabled"`），且 `isAllowedDialHost` 与默认部署完全一致、不放行任何 LFS 对象存储主机。仅当显式开启 `ENABLE_LFS=true` 时：
+  - 放行 `POST /<owner>/<repo>[.git]/info/lfs/objects/batch`（空查询字符串），使用 Go 标准库 `mime.ParseMediaType` 校验 `Content-Type` 为 `application/vnd.git-lfs+json`，拒绝携带 `Content-Encoding` 的压缩请求体，并以 `http.MaxBytesReader` 将 batch 请求体严格限制在 `1 MiB`。
+  - 使用 Go 标准库 `encoding/json` 解析有界请求体：放行 `operation: "download"`；当 `ENABLE_PUSH=false` 时对 `operation: "upload"` 返回 `403 Forbidden`（`error_kind="feature_disabled"`）；拒绝未知或缺失的 `operation`（`400`）。本阶段只覆盖只读 LFS 拉取，不包含对象存储 `PUT` 上传代理。
+  - 向上游 `https://github.com` 发起 batch 请求时固定发送 `Accept-Encoding: identity` 以避免进程内解压（遵守 ADR-3）。仅对 HTTP `200` 的未压缩响应按 `4 MiB` 硬上限缓冲并解析 JSON，保留所有其他字段的同时，将每个 `objects[].actions.download.href` 校验并改写为 `https://<request-host>/https://<storage-host>/<path>?<query>`。任一 `href` 若非 `https`、含用户信息/片段/显式端口、未通过 `hasSafeAssetPath` 路径安全检查，或主机不在白名单 `{objects.githubusercontent.com, github-cloud.s3.amazonaws.com, media.githubusercontent.com}` 内，均直接以 `502 Bad Gateway` 失败关闭，绝不拨号非法主机。
+  - 放行 `GET /https://<lfs-storage-host>/<path>?<query>` 到上述三个白名单存储主机（端口固定 `443`，经 `guardedDial` 公网 IP 固定拨号防 SSRF 与 DNS rebinding），复用 32 KiB `copyBufPool` 零落盘流式转发，支持 `Range` 与 `If-Range` 断点续传，并与 Git Smart HTTP 共享全局 `MAX_CONCURRENT` 与令牌桶限流。
+  - 凭据严格隔离（遵守 ADR-5）：`actionLFSBatch` 仅在 `ENABLE_AUTH_PASSTHROUGH=true` 且目标主机为 `https://github.com` 时透传客户端 `Authorization` 与上游 `401` `WWW-Authenticate`；`actionLFSObjectDownload` 无论 `ENABLE_AUTH_PASSTHROUGH` 是否开启，均绝不向上游发送 `Authorization` 或 `Cookie`，也不向下游转发 `WWW-Authenticate` 或 `Set-Cookie`。
+  - 观测保持 O(1) 与零泄漏（遵守 ADR-7）：`/metrics` 新增固定 `atomic.Int64` 标量 `gitrelay_lfs_batch_total` 与 `gitrelay_lfs_downloads_total`；结构化日志仅记录 `action`（`lfs_batch` / `lfs_download`）与 `repo`（batch 请求），绝不记录对象路径、改写前后的 `href` 或预签名查询参数。
+- **原因与取舍**：在受限网络下，仅转发 `/info/lfs/objects/batch` 而不改写 `actions.download.href` 时，客户端仍会直连被阻断的对象存储域名导致 `git clone` 失败。通过白名单校验与中继 URL 改写，让 GitHub 签发的预签名对象下载也走 `gitrelay` 的公网 IP 固定拨号与流式转发，同时借助 `1 MiB` 请求、`4 MiB` batch 响应硬上限和 32 KiB 固定缓冲池，使进程内存仍稳妥落在 `GOMEMLIMIT=128MiB` 与 `MemoryMax=192M` 预算内。
+- **接受的代价**：只读阶段不支持 LFS 对象上传（`PUT` 存储域名仍被 `405` 拒绝）与非 GitHub 第三方 LFS 服务器；超大单次 batch 响应超过 `4 MiB` 时直接返回 `502`；LFS 大对象下载与 Git Smart HTTP 共享全局并发槽位。
+- **重估条件**：若后续需要完整的 `git lfs push` 代理，需单独设计对象上传流式校验、`PUT` 方法按路径隔离、超时与单对象大小上限。
+

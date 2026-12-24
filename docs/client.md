@@ -101,7 +101,8 @@ curl -f -o commit.zip \
   https://relay.example.com/https://github.com/OWNER/REPO/archive/COMMIT_SHA.zip
 ```
 
-- **边界提醒**：`gitrelay` 默认仅代理 Git Smart HTTP，不代理 `raw.githubusercontent.com` 与 Git LFS；公开 Release 资产下载与公开 Archive 源码包下载需服务端分别显式开启 `ENABLE_RELEASE_DOWNLOAD=true` 与 `ENABLE_ARCHIVE_DOWNLOAD=true`。使用前确认目标仓库不依赖 LFS 大文件下载。
+- **Git LFS 只读拉取（需服务端开启 `ENABLE_LFS=true`）**：当服务端开启 `ENABLE_LFS=true` 后，客户端按常规方式通过中继克隆或拉取包含 Git LFS 资产的公开仓库即可；服务端会自动代理 `POST /info/lfs/objects/batch`、将响应中的 `actions.download.href` 改写为中继地址，并流式转发白名单对象存储（`objects.githubusercontent.com`、`github-cloud.s3.amazonaws.com`、`media.githubusercontent.com`）的下载流量（支持 `Range` 断点续传）。克隆私密 LFS 仓库需服务端同时开启 `ENABLE_AUTH_PASSTHROUGH=true`，客户端沿用第 3 节的本地 `credential.helper`，凭据仅在 batch 请求阶段发往 `github.com`，对象存储下载跳会自动剥离 `Authorization` 与 `Cookie`。本功能为只读模式，不支持 LFS 上传推送。
+- **边界提醒**：`gitrelay` 默认仅代理 Git Smart HTTP，不代理 `raw.githubusercontent.com`；公开 Release 资产下载、公开 Archive 源码包下载与只读 Git LFS 代理需服务端分别显式开启 `ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true` 与 `ENABLE_LFS=true`。默认未开启 `ENABLE_LFS` 时，克隆含 LFS 资产的仓库会返回 `403`。
 
 ## 5. 端到端自检与常见报错排查
 
@@ -133,6 +134,7 @@ E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz ./s
 | `401` 且报 `terminal prompts disabled` | 未给 `relay.example.com` 配置 `credential.helper`，或服务端未开认证透传 | 按第 3 节配置辅助器，用 `printf "protocol=https\nhost=relay.example.com\n\n" \| git credential fill` 自检 |
 | `git push` 返回 `403`（`git push is disabled on this relay`） | 服务端处于默认只读模式（未开启 `ENABLE_PUSH`） | 如需直推，按第 2 节配置 `pushInsteadOf` 或请服务端开启 `ENABLE_PUSH` |
 | 下载公开 Release / Archive 返回 `403`（`release downloads are disabled on this relay` / `archive downloads are disabled on this relay`） | 路径格式合法，但服务端未开启对应可选下载开关 | 联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true` 或 `ENABLE_ARCHIVE_DOWNLOAD=true` |
+| Git LFS 拉取或推送返回 `403`（`git lfs is disabled on this relay` / `git lfs upload is disabled on this relay`） | 服务端未开启 `ENABLE_LFS=true`，或在 `ENABLE_PUSH=false` 时触发了 LFS 上传 | 联系服务端开启 `ENABLE_LFS=true`；只读中继不支持 LFS 上传，推送请直连上游 |
 | 请求 Raw 或其他非法路径返回 `400`（`unsupported GitHub path or HTTP method`） | 路径格式错误、携带非法查询参数或属于不支持的 GitHub 路径（如 Raw） | 核对仓库地址与路径格式；Raw 不在中继支持范围内 |
 | 请求返回 `413` | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB） | 拆分提交历史后再推送，或按需由服务端调整上限 |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
