@@ -367,7 +367,7 @@ func TestCancellationReachesUpstream(t *testing.T) {
 	h := newHandler(testConfig(), handlerOptions{Client: client})
 	proxy := httptest.NewServer(h)
 	defer proxy.Close()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", proxy.URL+infoRefsPath, nil)
 	resp, err := proxy.Client().Do(req)
@@ -390,7 +390,7 @@ func TestLargeStreamWithoutWholeObjectBuffer(t *testing.T) {
 		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 		w.Header().Set("Content-Length", fmt.Sprint(size))
 		chunk := make([]byte, 32<<10)
-		for i := 0; i < size/len(chunk); i++ {
+		for range size / len(chunk) {
 			if _, err := w.Write(chunk); err != nil {
 				return
 			}
@@ -929,11 +929,11 @@ func TestMustUpstreamRequestPanics(t *testing.T) {
 			t.Fatal("mustUpstreamRequest did not panic")
 		}
 	}()
-	mustUpstreamRequest(context.Background(), "G ET", "https://github.com/o/r.git/info/refs?service=git-upload-pack", nil)
+	mustUpstreamRequest(t.Context(), "G ET", "https://github.com/o/r.git/info/refs?service=git-upload-pack", nil)
 }
 
 func TestClientAbortAndUpstreamTimeout(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	var logs bytes.Buffer
 	h := newHandler(testConfig(), handlerOptions{
@@ -1686,8 +1686,7 @@ func BenchmarkStream16MiB(b *testing.B) {
 
 			b.SetBytes(totalSize)
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				req, err := http.NewRequest(http.MethodGet, proxy.URL+infoRefsPath, nil)
 				if err != nil {
 					b.Fatal(err)
@@ -1702,7 +1701,6 @@ func BenchmarkStream16MiB(b *testing.B) {
 					b.Fatalf("n=%d err=%v", n, err)
 				}
 			}
-			b.StopTimer()
 			b.ReportMetric(float64(totalFlushes.Load())/float64(b.N), "flushes/op")
 		})
 	}

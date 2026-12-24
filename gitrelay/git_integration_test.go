@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,7 +47,7 @@ func newGitTestHarness(t *testing.T, extraEnv ...string) *gitTestHarness {
 
 func (h *gitTestHarness) run(t *testing.T, wantOK bool, args ...string) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, h.git, args...)
 	cmd.Env = h.env
@@ -366,9 +367,7 @@ func TestRealGitRedirectRenameAndSecurity(t *testing.T) {
 	snapshot := func() []upstreamHit {
 		hitMu.Lock()
 		defer hitMu.Unlock()
-		out := make([]upstreamHit, len(hits))
-		copy(out, hits)
-		return out
+		return slices.Clone(hits)
 	}
 	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		hitMu.Lock()
@@ -577,9 +576,7 @@ func TestRealGitPush(t *testing.T) {
 	snapshot := func() []pushHit {
 		hitMu.Lock()
 		defer hitMu.Unlock()
-		out := make([]pushHit, len(hits))
-		copy(out, hits)
-		return out
+		return slices.Clone(hits)
 	}
 	record := func(r *http.Request) {
 		hitMu.Lock()
