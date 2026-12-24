@@ -55,7 +55,7 @@ func isValidRepo(s string) bool {
 	if len(s) == 0 || len(s) > 100 {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		b := s[i]
 		if !isASCIIAlphaNum(b) && b != '.' && b != '_' && b != '-' {
 			return false

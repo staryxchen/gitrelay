@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -89,9 +90,7 @@ func (h *handler) allow() bool {
 	defer h.mu.Unlock()
 	now := h.now()
 	h.tokens += now.Sub(h.last).Seconds() * float64(h.cfg.RequestsPerSec)
-	if h.tokens > float64(h.cfg.Burst) {
-		h.tokens = float64(h.cfg.Burst)
-	}
+	h.tokens = min(h.tokens, float64(h.cfg.Burst))
 	h.last = now
 	if h.tokens < 1 {
 		return false
@@ -295,8 +294,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			http.Error(w, msg, http.StatusBadGateway)
 			return
 		}
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			errorKind = "body_too_large"
 			http.Error(w, "git request body too large", http.StatusRequestEntityTooLarge)
 			return
@@ -308,8 +306,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		}
 		h.stats.upstreamErrors.Add(1)
 		errorKind = "upstream_error"
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
+		if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
 			errorKind = "upstream_timeout"
 		}
 		h.log.Error("upstream request failed", "action", action, "repo", repo,
@@ -519,7 +516,7 @@ func copyResponseHeaders(dst, src http.Header, statusCode int, action gitAction,
 	copyHeader := func(name string) {
 		key := http.CanonicalHeaderKey(name)
 		if values, ok := src[key]; ok {
-			dst[key] = append([]string(nil), values...)
+			dst[key] = slices.Clone(values)
 		}
 	}
 	for _, name := range [...]string{"Content-Type", "Content-Length", "Content-Encoding"} {

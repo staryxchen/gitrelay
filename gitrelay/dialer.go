@@ -78,7 +78,7 @@ func interleaveIPs(ips []netip.Addr) []netip.Addr {
 		return ips
 	}
 	out := make([]netip.Addr, 0, len(ips))
-	for i := 0; i < len(primary) || i < len(secondary); i++ {
+	for i := range max(len(primary), len(secondary)) {
 		if i < len(primary) {
 			out = append(out, primary[i])
 		}
