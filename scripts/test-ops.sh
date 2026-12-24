@@ -212,6 +212,15 @@ EOF
   chmod 0755 "${stubs}/journalctl"
 }
 
+setup_stub_env() {
+  local dir="$1"
+  local ver="$2"
+  local hc_mode="$3"
+  make_common_stubs "$dir"
+  mkdir -p "${dir}/bin"
+  make_stub_gitrelay "${dir}/bin/gitrelay" "$ver" "$hc_mode"
+}
+
 prepare_release_dir() {
   local rel_dir="$1"
   local arch="$2"
@@ -228,6 +237,19 @@ prepare_release_dir() {
   fi
   printf '%s  %s\n' "$sum" "$bin_name" > "${rel_dir}/SHA256SUMS"
   printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  gitrelay-linux-other\n' >> "${rel_dir}/SHA256SUMS"
+}
+
+run_ops() {
+  local dir="$1"
+  shift
+  CURL_BIN="${CURL_BIN:-${dir}/stubs/curl}" \
+  UNAME_BIN="${UNAME_BIN:-${dir}/stubs/uname}" \
+  SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-${dir}/stubs/systemctl}" \
+  CADDY_BIN="${CADDY_BIN:-${dir}/stubs/caddy}" \
+  JOURNALCTL_BIN="${JOURNALCTL_BIN:-${dir}/stubs/journalctl}" \
+  HEALTHCHECK_ATTEMPTS="${HEALTHCHECK_ATTEMPTS:-2}" \
+  HEALTHCHECK_INTERVAL="${HEALTHCHECK_INTERVAL:-0}" \
+  "$OPS_SH" "$@"
 }
 
 test_help_output() {
@@ -248,11 +270,9 @@ test_help_output() {
 
 test_upgrade_success_amd64() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.1.0" "pass"
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.1.0" "pass"
   echo "LISTEN_ADDR=127.0.0.1:18080" > "$envf"
   prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
 
@@ -261,12 +281,8 @@ test_upgrade_success_amd64() {
     STUB_ARCH=x86_64 \
     STUB_RELEASE_DIR="${dir}/release" \
     STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
-    CURL_BIN="${dir}/stubs/curl" \
-    UNAME_BIN="${dir}/stubs/uname" \
-    SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
     HEALTHCHECK_ATTEMPTS=3 \
-    HEALTHCHECK_INTERVAL=0 \
-    "$OPS_SH" upgrade --bin "$bin" --env-file "$envf" --base-url "https://relay.example.com/releases/v0.2.0" v0.2.0
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" --base-url "https://relay.example.com/releases/v0.2.0" v0.2.0
   )"
   grep -q 'upgraded:' <<< "$out"
   grep -q 'v0.2.0' <<< "$out"
@@ -277,36 +293,24 @@ test_upgrade_success_amd64() {
 
 test_upgrade_success_arm64() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.1.0" "pass"
   local bin="${dir}/bin/gitrelay"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.1.0" "pass"
   prepare_release_dir "${dir}/release" "arm64" "nightly" "pass"
 
   STUB_ARCH=aarch64 \
   STUB_RELEASE_DIR="${dir}/release" \
-  CURL_BIN="${dir}/stubs/curl" \
-  UNAME_BIN="${dir}/stubs/uname" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" upgrade --bin "$bin" --env-file "${dir}/missing.env" nightly >/dev/null
+  run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" nightly >/dev/null
 
   "$bin" --version | grep -q 'nightly'
 }
 
 test_upgrade_unsupported_arch() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.1.0" "pass"
   local bin="${dir}/bin/gitrelay"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.1.0" "pass"
 
   if STUB_ARCH=riscv64 \
-     UNAME_BIN="${dir}/stubs/uname" \
-     CURL_BIN="${dir}/stubs/curl" \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     "$OPS_SH" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.2.0 >/dev/null 2>&1; then
+     run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.2.0 >/dev/null 2>&1; then
     return 1
   fi
   "$bin" --version | grep -q 'v0.1.0'
@@ -314,18 +318,13 @@ test_upgrade_unsupported_arch() {
 
 test_upgrade_checksum_mismatch() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.1.0" "pass"
   local bin="${dir}/bin/gitrelay"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.1.0" "pass"
   prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass" 1
 
   if STUB_ARCH=x86_64 \
      STUB_RELEASE_DIR="${dir}/release" \
-     CURL_BIN="${dir}/stubs/curl" \
-     UNAME_BIN="${dir}/stubs/uname" \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     "$OPS_SH" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.2.0 >/dev/null 2>&1; then
+     run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.2.0 >/dev/null 2>&1; then
     return 1
   fi
   "$bin" --version | grep -q 'v0.1.0'
@@ -334,10 +333,8 @@ test_upgrade_checksum_mismatch() {
 
 test_upgrade_auto_rollback_on_healthcheck_fail() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.1.0" "pass"
   local bin="${dir}/bin/gitrelay"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.1.0" "pass"
   prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "fail"
 
   local err_out=""
@@ -345,12 +342,7 @@ test_upgrade_auto_rollback_on_healthcheck_fail() {
     STUB_ARCH=x86_64 \
     STUB_RELEASE_DIR="${dir}/release" \
     STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
-    CURL_BIN="${dir}/stubs/curl" \
-    UNAME_BIN="${dir}/stubs/uname" \
-    SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-    HEALTHCHECK_ATTEMPTS=2 \
-    HEALTHCHECK_INTERVAL=0 \
-    "$OPS_SH" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.2.0 2>&1
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.2.0 2>&1
   )"; then
     return 1
   fi
@@ -363,20 +355,13 @@ test_upgrade_auto_rollback_on_healthcheck_fail() {
 
 test_upgrade_no_rollback_flag() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.1.0" "pass"
   local bin="${dir}/bin/gitrelay"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.1.0" "pass"
   prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "fail"
 
   if STUB_ARCH=x86_64 \
      STUB_RELEASE_DIR="${dir}/release" \
-     CURL_BIN="${dir}/stubs/curl" \
-     UNAME_BIN="${dir}/stubs/uname" \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     HEALTHCHECK_ATTEMPTS=2 \
-     HEALTHCHECK_INTERVAL=0 \
-     "$OPS_SH" upgrade --bin "$bin" --env-file "${dir}/missing.env" --no-rollback v0.2.0 >/dev/null 2>&1; then
+     run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --no-rollback v0.2.0 >/dev/null 2>&1; then
     return 1
   fi
   "$bin" --version | grep -q 'v0.2.0'
@@ -384,27 +369,17 @@ test_upgrade_no_rollback_flag() {
 
 test_rollback_recovery_and_missing_backup() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.2.0" "fail"
   local bin="${dir}/bin/gitrelay"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.2.0" "fail"
 
   # Missing backup should fail
-  if SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     HEALTHCHECK_ATTEMPTS=2 \
-     HEALTHCHECK_INTERVAL=0 \
-     "$OPS_SH" rollback --bin "$bin" --env-file "${dir}/missing.env" >/dev/null 2>&1; then
+  if run_ops "$dir" rollback --bin "$bin" --env-file "${dir}/missing.env" >/dev/null 2>&1; then
     return 1
   fi
 
   make_stub_gitrelay "${bin}.bak" "v0.1.0" "pass"
   local out
-  out="$(
-    SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-    HEALTHCHECK_ATTEMPTS=2 \
-    HEALTHCHECK_INTERVAL=0 \
-    "$OPS_SH" rollback --bin "$bin" --env-file "${dir}/missing.env"
-  )"
+  out="$(run_ops "$dir" rollback --bin "$bin" --env-file "${dir}/missing.env")"
   grep -q 'rolled back:' <<< "$out"
   grep -q 'v0.1.0' <<< "$out"
   "$bin" --version | grep -q 'v0.1.0'
@@ -436,19 +411,13 @@ EOF
 
 test_feature_enable_disable_preserves_env_and_perms() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.2.0" "pass"
   local bin="${dir}/bin/gitrelay"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.2.0" "pass"
 
   local envf="${dir}/nested/etc/gitrelay.env"
   # Parent dir does not exist yet
   STUB_ENV_FILE="$envf" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" release-download >/dev/null
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download >/dev/null
 
   grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' "$envf"
 
@@ -462,11 +431,7 @@ EOF
   chmod 0640 "$envf"
 
   STUB_ENV_FILE="$envf" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" archive-download >/dev/null
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" archive-download >/dev/null
 
   grep -q '^# Custom operator comment$' "$envf"
   grep -q '^LISTEN_ADDR=127.0.0.1:18080$' "$envf"
@@ -479,11 +444,7 @@ EOF
   [[ "$mode" == "640" ]]
 
   STUB_ENV_FILE="$envf" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" feature disable --env-file "$envf" --bin "$bin" release-download >/dev/null
+  run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" release-download >/dev/null
 
   grep -q '^ENABLE_RELEASE_DOWNLOAD=false$' "$envf"
   grep -q '^MAX_CONCURRENT=12$' "$envf"
@@ -491,23 +452,16 @@ EOF
 
 test_feature_push_auth_dependency_and_max_bytes() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.2.0" "pass"
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
   local caddyfile="${dir}/Caddyfile"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.2.0" "pass"
   cp "${repo_root}/deploy/gitrelay.caddy" "$caddyfile"
   echo "LISTEN_ADDR=127.0.0.1:8080" > "$envf"
 
   # Enabling push without auth-passthrough must fail
   if STUB_ENV_FILE="$envf" \
-     CADDY_BIN="${dir}/stubs/caddy" \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-     HEALTHCHECK_ATTEMPTS=2 \
-     HEALTHCHECK_INTERVAL=0 \
-     "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" push >/dev/null 2>&1; then
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" push >/dev/null 2>&1; then
     return 1
   fi
   if grep -q '^ENABLE_PUSH=true$' "$envf"; then
@@ -519,10 +473,7 @@ test_feature_push_auth_dependency_and_max_bytes() {
   for bad in 0 -1 1073741825 abc ""; do
     if [[ -n "$bad" ]]; then
       if STUB_ENV_FILE="$envf" \
-         CADDY_BIN="${dir}/stubs/caddy" \
-         SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-         JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-         "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --with-auth-passthrough --push-max-bytes "$bad" push >/dev/null 2>&1; then
+         run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --with-auth-passthrough --push-max-bytes "$bad" push >/dev/null 2>&1; then
         return 1
       fi
     fi
@@ -530,12 +481,7 @@ test_feature_push_auth_dependency_and_max_bytes() {
 
   # Enabling push with --with-auth-passthrough and valid lower bound (1) succeeds
   STUB_ENV_FILE="$envf" \
-  CADDY_BIN="${dir}/stubs/caddy" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --with-auth-passthrough --push-max-bytes 1 push >/dev/null
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --with-auth-passthrough --push-max-bytes 1 push >/dev/null
 
   grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
   grep -q '^ENABLE_PUSH=true$' "$envf"
@@ -543,37 +489,22 @@ test_feature_push_auth_dependency_and_max_bytes() {
 
   # Upper bound (1073741824) succeeds
   STUB_ENV_FILE="$envf" \
-  CADDY_BIN="${dir}/stubs/caddy" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --push-max-bytes 1073741824 push >/dev/null
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --push-max-bytes 1073741824 push >/dev/null
   grep -q '^GIT_PUSH_MAX_BYTES=1073741824$' "$envf"
 
   # Disabling auth-passthrough while push is enabled must fail
   if STUB_ENV_FILE="$envf" \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-     "$OPS_SH" feature disable --env-file "$envf" --bin "$bin" auth-passthrough >/dev/null 2>&1; then
+     run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" auth-passthrough >/dev/null 2>&1; then
     return 1
   fi
   grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
 
   # Disabling push first, then auth-passthrough succeeds
   STUB_ENV_FILE="$envf" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" feature disable --env-file "$envf" --bin "$bin" push >/dev/null
+  run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" push >/dev/null
 
   STUB_ENV_FILE="$envf" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" feature disable --env-file "$envf" --bin "$bin" auth-passthrough >/dev/null
+  run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" auth-passthrough >/dev/null
 
   grep -q '^ENABLE_PUSH=false$' "$envf"
   grep -q '^ENABLE_AUTH_PASSTHROUGH=false$' "$envf"
@@ -581,13 +512,11 @@ test_feature_push_auth_dependency_and_max_bytes() {
 
 test_feature_caddy_log_redaction_checks() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.2.0" "pass"
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
   local caddyfile="${dir}/Caddyfile"
   local adapt_json="${dir}/adapt.json"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.2.0" "pass"
   cp "${repo_root}/deploy/gitrelay.caddy" "$caddyfile"
 
   # 1. log_credentials: true must block
@@ -607,10 +536,7 @@ test_feature_caddy_log_redaction_checks() {
 JSON
   if STUB_ENV_FILE="$envf" \
      STUB_CADDY_ADAPT_FILE="$adapt_json" \
-     CADDY_BIN="${dir}/stubs/caddy" \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-     "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null 2>&1; then
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null 2>&1; then
     return 1
   fi
 
@@ -629,10 +555,7 @@ JSON
 JSON
   if STUB_ENV_FILE="$envf" \
      STUB_CADDY_ADAPT_FILE="$adapt_json" \
-     CADDY_BIN="${dir}/stubs/caddy" \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-     "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null 2>&1; then
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null 2>&1; then
     return 1
   fi
 
@@ -669,12 +592,7 @@ JSON
 JSON
   STUB_ENV_FILE="$envf" \
   STUB_CADDY_ADAPT_FILE="$adapt_json" \
-  CADDY_BIN="${dir}/stubs/caddy" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null
   grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
 
   # 4. Multi-site JSON where matching headers only use non-delete filter must fail cleanly (no infinite loop)
@@ -700,32 +618,22 @@ JSON
   rm -f "$envf"
   if STUB_ENV_FILE="$envf" \
      STUB_CADDY_ADAPT_FILE="$adapt_json" \
-     CADDY_BIN="${dir}/stubs/caddy" \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-     "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null 2>&1; then
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null 2>&1; then
     return 1
   fi
 
   # 5. --skip-caddy-check bypasses Caddy validation
   STUB_ENV_FILE="$envf" \
   STUB_CADDY_VALIDATE_FAIL=1 \
-  CADDY_BIN="${dir}/stubs/caddy" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" --skip-caddy-check auth-passthrough >/dev/null
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" --skip-caddy-check auth-passthrough >/dev/null
   grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
 }
 
 test_feature_empty_push_max_bytes_no_field_shift() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.2.0" "pass"
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.2.0" "pass"
 
   cat > "$envf" <<'EOF'
 ENABLE_AUTH_PASSTHROUGH=true
@@ -745,11 +653,7 @@ EOF
   # Enabling archive-download should still preserve expected release_download=true for startup log verification
   STUB_ENV_FILE="$envf" \
   STUB_JOURNAL_LOG="${dir}/journal.args" \
-  SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-  JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-  HEALTHCHECK_ATTEMPTS=2 \
-  HEALTHCHECK_INTERVAL=0 \
-  "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" archive-download >/dev/null
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" archive-download >/dev/null
 
   grep -q '^ENABLE_ARCHIVE_DOWNLOAD=true$' "$envf"
   grep -q -- '--since ' "${dir}/journal.args"
@@ -757,11 +661,9 @@ EOF
 
 test_feature_rollback_env_file_on_failure() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.2.0" "fail"
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.2.0" "fail"
 
   # Case 1: Existing ENV_FILE is restored with original content and permissions on healthcheck failure
   cat > "$envf" <<'EOF'
@@ -772,11 +674,7 @@ EOF
   chmod 0640 "$envf"
 
   if STUB_ENV_FILE="$envf" \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-     HEALTHCHECK_ATTEMPTS=2 \
-     HEALTHCHECK_INTERVAL=0 \
-     "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" release-download >/dev/null 2>&1; then
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download >/dev/null 2>&1; then
     return 1
   fi
 
@@ -792,11 +690,7 @@ EOF
   # Case 2: Newly created ENV_FILE is removed on restart failure
   local new_env="${dir}/fresh/gitrelay.env"
   if STUB_SYSTEMCTL_RESTART_FAIL=1 \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-     HEALTHCHECK_ATTEMPTS=2 \
-     HEALTHCHECK_INTERVAL=0 \
-     "$OPS_SH" feature enable --env-file "$new_env" --bin "$bin" release-download >/dev/null 2>&1; then
+     run_ops "$dir" feature enable --env-file "$new_env" --bin "$bin" release-download >/dev/null 2>&1; then
     return 1
   fi
   [[ ! -e "$new_env" ]]
@@ -804,20 +698,14 @@ EOF
 
 test_feature_startup_log_mismatch_detected() {
   local dir="$1"
-  make_common_stubs "$dir"
+  setup_stub_env "$dir" "v0.2.0" "pass"
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
   local jfile="${dir}/journal.log"
-  mkdir -p "${dir}/bin"
-  make_stub_gitrelay "$bin" "v0.2.0" "pass"
   echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false}' > "$jfile"
 
   if STUB_JOURNAL_FILE="$jfile" \
-     SYSTEMCTL_BIN="${dir}/stubs/systemctl" \
-     JOURNALCTL_BIN="${dir}/stubs/journalctl" \
-     HEALTHCHECK_ATTEMPTS=2 \
-     HEALTHCHECK_INTERVAL=0 \
-     "$OPS_SH" feature enable --env-file "$envf" --bin "$bin" release-download >/dev/null 2>&1; then
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download >/dev/null 2>&1; then
     return 1
   fi
 }
