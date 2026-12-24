@@ -117,6 +117,50 @@ join_lines_semicolon() {
   awk 'NR == 1 { s = $0; next } { s = s "; " $0 } END { print s }' <<< "$1"
 }
 
+OPS_LOCK_ACQUIRED=false
+
+acquire_ops_lock() {
+  local lock_file="$1"
+  OPS_LOCK_ACQUIRED=false
+  if command -v "$FLOCK_CMD" >/dev/null 2>&1 || [[ -x "$FLOCK_CMD" ]]; then
+    exec 9>"$lock_file"
+    if ! "$FLOCK_CMD" -w 30 9; then
+      exec 9>&- 2>/dev/null || true
+      echo "error: timed out waiting for lock ${lock_file}" >&2
+      return 1
+    fi
+    OPS_LOCK_ACQUIRED=true
+  fi
+  return 0
+}
+
+release_ops_lock() {
+  if [[ "$OPS_LOCK_ACQUIRED" == true ]]; then
+    exec 9>&- 2>/dev/null || true
+    OPS_LOCK_ACQUIRED=false
+  fi
+}
+
+read_binary_version() {
+  local bin="$1"
+  local capture_stderr="${2:-false}"
+  local raw=""
+  if [[ "$capture_stderr" == true ]]; then
+    if ! raw="$("$bin" --version 2>&1)"; then
+      printf '%s' "$raw"
+      return 1
+    fi
+  else
+    if ! raw="$("$bin" --version 2>/dev/null)" || [[ -z "$raw" ]]; then
+      return 1
+    fi
+  fi
+  local first_line=""
+  IFS= read -r first_line <<< "$raw"
+  first_line="${first_line%$'\r'}"
+  printf '%s' "$first_line"
+}
+
 validate_ip_or_cidr() {
   local input="$1"
   if [[ -z "$input" ]] || [[ "$input" =~ [[:space:]\#\{\}\;\"\'\\] ]]; then
@@ -534,27 +578,17 @@ cmd_allow_modify() {
     exit 1
   fi
 
-  local lock_file="${CADDYFILE_PATH}.ops.lock"
-  local lock_acquired=false
   local tmp_rendered=""
   local err_file=""
   cleanup_mod() {
     rm -f "$tmp_rendered" "$err_file"
-    if [[ "$lock_acquired" == true ]]; then
-      exec 9>&- 2>/dev/null || true
-    fi
+    release_ops_lock
     trap - RETURN
   }
   trap cleanup_mod RETURN
 
-  if command -v flock >/dev/null 2>&1; then
-    exec 9>"$lock_file"
-    if ! flock -w 30 9; then
-      exec 9>&- 2>/dev/null || true
-      echo "error: timed out waiting for lock ${lock_file}" >&2
-      return 1
-    fi
-    lock_acquired=true
+  if ! acquire_ops_lock "${CADDYFILE_PATH}.ops.lock"; then
+    return 1
   fi
 
   local rc
@@ -783,9 +817,7 @@ cmd_status() {
 
   if [[ -x "$BIN_PATH" ]]; then
     local bin_version=""
-    if bin_version="$("$BIN_PATH" --version 2>/dev/null)" && [[ -n "$bin_version" ]]; then
-      IFS= read -r bin_version <<< "$bin_version"
-      bin_version="${bin_version%$'\r'}"
+    if bin_version="$(read_binary_version "$BIN_PATH")"; then
       printf '[OK] version: %s\n' "$bin_version"
     else
       printf '[WARN] version: unavailable (%s --version failed)\n' "$BIN_PATH"
@@ -951,6 +983,18 @@ wait_for_gitrelay_healthy() {
   return 0
 }
 
+restart_gitrelay_and_wait() {
+  local listen_addr="$1"
+  local restart_err="${2:-}"
+  if ! "$SYSTEMCTL_CMD" restart gitrelay; then
+    if [[ -n "$restart_err" ]]; then
+      echo "$restart_err" >&2
+    fi
+    return 1
+  fi
+  wait_for_gitrelay_healthy "$listen_addr"
+}
+
 atomic_install_bin() {
   local src="$1"
   local dst="$2"
@@ -1039,12 +1083,10 @@ cmd_upgrade() {
 
   chmod 0755 "${tmp_dir}/${bin_name}"
   local new_version=""
-  if ! new_version="$("${tmp_dir}/${bin_name}" --version 2>&1)"; then
+  if ! new_version="$(read_binary_version "${tmp_dir}/${bin_name}" true)"; then
     echo "error: downloaded binary failed --version check: ${new_version}" >&2
     return 1
   fi
-  IFS= read -r new_version <<< "$new_version"
-  new_version="${new_version%$'\r'}"
 
   local backup_path="${BIN_PATH}.bak"
   local had_backup=false
@@ -1062,10 +1104,7 @@ cmd_upgrade() {
   fi
 
   local upgrade_ok=true
-  if ! "$SYSTEMCTL_CMD" restart gitrelay; then
-    echo "error: systemctl restart gitrelay failed" >&2
-    upgrade_ok=false
-  elif ! wait_for_gitrelay_healthy "$listen_addr"; then
+  if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
     upgrade_ok=false
   fi
 
@@ -1077,8 +1116,7 @@ cmd_upgrade() {
     if [[ "$had_backup" == true && -f "$backup_path" ]]; then
       echo "warn: upgrade verification failed; rolling back to ${backup_path}" >&2
       if atomic_install_bin "$backup_path" "$BIN_PATH" \
-        && "$SYSTEMCTL_CMD" restart gitrelay \
-        && wait_for_gitrelay_healthy "$listen_addr"; then
+        && restart_gitrelay_and_wait "$listen_addr"; then
         echo "warn: rollback to ${backup_path} succeeded and gitrelay is healthy" >&2
       else
         echo "error: automatic rollback from ${backup_path} failed; manual intervention required" >&2
@@ -1110,19 +1148,12 @@ cmd_rollback() {
     return 1
   fi
 
-  if ! "$SYSTEMCTL_CMD" restart gitrelay; then
-    echo "error: systemctl restart gitrelay failed during rollback" >&2
-    return 1
-  fi
-
-  if ! wait_for_gitrelay_healthy "$listen_addr"; then
+  if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed during rollback"; then
     return 1
   fi
 
   local restored_version=""
-  if restored_version="$("$BIN_PATH" --version 2>/dev/null)" && [[ -n "$restored_version" ]]; then
-    IFS= read -r restored_version <<< "$restored_version"
-    restored_version="${restored_version%$'\r'}"
+  if restored_version="$(read_binary_version "$BIN_PATH")"; then
     printf 'rolled back: %s (%s)\n' "$BIN_PATH" "$restored_version"
   else
     printf 'rolled back: %s\n' "$BIN_PATH"
@@ -1249,7 +1280,7 @@ validate_caddy_log_redaction() {
 update_env_file_keys() {
   local src_file="$1"
   local kv_spec="$2"
-  awk -v kv_spec="$kv_spec" '
+  awk -v kv_spec="$kv_spec" "${AWK_ENV_HELPERS}"'
     BEGIN {
       n_updates = split(kv_spec, pairs, "\n")
       u_count = 0
@@ -1266,19 +1297,9 @@ update_env_file_keys() {
     }
     {
       lines[NR] = $0
-      raw = $0
-      sub(/\r$/, "", raw)
-      trimmed = raw
-      sub(/^[ \t]+/, "", trimmed)
-      if (trimmed == "" || substr(trimmed, 1, 1) == "#" || substr(trimmed, 1, 1) == ";") next
-      sub(/^export[ \t]+/, "", trimmed)
-      eq = index(trimmed, "=")
-      if (eq > 1) {
-        k = substr(trimmed, 1, eq - 1)
-        if (k in is_target) {
-          line_key[NR] = k
-          last_line[k] = NR
-        }
+      if (parse_env_kv($0, kv) && kv["key"] in is_target) {
+        line_key[NR] = kv["key"]
+        last_line[kv["key"]] = NR
       }
     }
     END {
@@ -1453,28 +1474,18 @@ cmd_feature_modify() {
     return 1
   fi
 
-  local lock_file="${ENV_FILE}.ops.lock"
-  local lock_acquired=false
   local tmp_env=""
   local src_empty=""
   local backup_env=""
   cleanup_feature() {
     rm -f "$tmp_env" "$src_empty" "$backup_env"
-    if [[ "$lock_acquired" == true ]]; then
-      exec 9>&- 2>/dev/null || true
-    fi
+    release_ops_lock
     trap - RETURN
   }
   trap cleanup_feature RETURN
 
-  if command -v "$FLOCK_CMD" >/dev/null 2>&1 || [[ -x "$FLOCK_CMD" ]]; then
-    exec 9>"$lock_file"
-    if ! "$FLOCK_CMD" -w 30 9; then
-      exec 9>&- 2>/dev/null || true
-      echo "error: timed out waiting for lock ${lock_file}" >&2
-      return 1
-    fi
-    lock_acquired=true
+  if ! acquire_ops_lock "${ENV_FILE}.ops.lock"; then
+    return 1
   fi
 
   local state_line
@@ -1548,10 +1559,7 @@ cmd_feature_modify() {
   restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 
   local feature_ok=true
-  if ! "$SYSTEMCTL_CMD" restart gitrelay; then
-    echo "error: systemctl restart gitrelay failed" >&2
-    feature_ok=false
-  elif ! wait_for_gitrelay_healthy "$listen_addr"; then
+  if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
     feature_ok=false
   fi
 
@@ -1569,8 +1577,7 @@ cmd_feature_modify() {
       fi
     fi
     if [[ "$restored" == true ]] \
-      && "$SYSTEMCTL_CMD" restart gitrelay \
-      && wait_for_gitrelay_healthy "$listen_addr"; then
+      && restart_gitrelay_and_wait "$listen_addr"; then
       echo "warn: rolled back ${ENV_FILE} and gitrelay is healthy" >&2
     else
       echo "error: failed to roll back ${ENV_FILE} and recover gitrelay; manual intervention required" >&2

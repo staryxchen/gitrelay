@@ -720,6 +720,135 @@ test_existing_allow_list_regression() {
   grep -q 'allowlist: 203.0.113.10' <<< "$out"
 }
 
+test_allow_modify_honors_flock_bin() {
+  local dir="$1"
+  make_common_stubs "$dir"
+  local caddyfile="${dir}/Caddyfile"
+  sed 's/<ALLOWED_CLIENT_IP>/203.0.113.10/' "${repo_root}/deploy/gitrelay.caddy" > "$caddyfile"
+
+  local flock_stub="${dir}/stubs/flock"
+  cat > "$flock_stub" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${STUB_FLOCK_LOG:-}" ]]; then
+  echo "$*" >> "$STUB_FLOCK_LOG"
+fi
+if [[ "${STUB_FLOCK_FAIL:-0}" == "1" ]]; then
+  exit 1
+fi
+exit 0
+EOF
+  chmod 0755 "$flock_stub"
+
+  local out
+  out="$(
+    FLOCK_BIN="$flock_stub" \
+    STUB_FLOCK_LOG="${dir}/flock.log" \
+    run_ops "$dir" allow-add --caddyfile "$caddyfile" 198.51.100.20
+  )"
+  grep -q '^added: 198.51.100.20 ' <<< "$out"
+  grep -q '^-w 30 9$' "${dir}/flock.log"
+
+  local err_out=""
+  if err_out="$(
+    FLOCK_BIN="$flock_stub" \
+    STUB_FLOCK_FAIL=1 \
+    run_ops "$dir" allow-remove --caddyfile "$caddyfile" 198.51.100.20 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'timed out waiting for lock' <<< "$err_out"
+  # Caddyfile should still contain 198.51.100.20 after lock timeout
+  out="$("$OPS_SH" allow-list --caddyfile "$caddyfile")"
+  grep -q '198.51.100.20' <<< "$out"
+}
+
+test_feature_env_update_handles_export_and_crlf() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+
+  printf '# CRLF comment\r\nLISTEN_ADDR=127.0.0.1:18080\r\n  export   ENABLE_RELEASE_DOWNLOAD=false\r\nexport ENABLE_RELEASE_DOWNLOAD=0\r\n  export  ENABLE_ARCHIVE_DOWNLOAD=false\r\n' > "$envf"
+
+  STUB_ENV_FILE="$envf" \
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download >/dev/null
+
+  grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' "$envf"
+  local rel_count
+  rel_count="$(grep -c 'ENABLE_RELEASE_DOWNLOAD=' "$envf")"
+  [[ "$rel_count" == "1" ]]
+  # Untouched lines keep their original formatting and CRLF endings
+  grep -Fq $'# CRLF comment\r' "$envf"
+  grep -Fq $'LISTEN_ADDR=127.0.0.1:18080\r' "$envf"
+  grep -Fq $'  export  ENABLE_ARCHIVE_DOWNLOAD=false\r' "$envf"
+
+  local out
+  out="$("$OPS_SH" feature list --env-file "$envf")"
+  grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' <<< "$out"
+  grep -q '^ENABLE_ARCHIVE_DOWNLOAD=false$' <<< "$out"
+}
+
+test_version_and_rollback_restart_errors() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+
+  # 1. Multi-line + CRLF --version output is trimmed to first line without CR in rollback
+  cat > "${bin}.bak" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  --version)
+    printf 'gitrelay v0.1.5 (crlf)\r\nextra second line\n'
+    exit 0
+    ;;
+  healthcheck)
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+  chmod 0755 "${bin}.bak"
+
+  local out
+  out="$(run_ops "$dir" rollback --bin "$bin" --env-file "${dir}/missing.env")"
+  [[ "$out" == "rolled back: ${bin} (gitrelay v0.1.5 (crlf))" ]]
+
+  # 2. Rollback preserves distinct "during rollback" restart error message
+  local err_out=""
+  if err_out="$(
+    STUB_SYSTEMCTL_RESTART_FAIL=1 \
+    run_ops "$dir" rollback --bin "$bin" --env-file "${dir}/missing.env" 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'error: systemctl restart gitrelay failed during rollback' <<< "$err_out"
+
+  # 3. Upgrade preserves stderr capture when downloaded binary fails --version
+  local rel_dir="${dir}/release_bad_ver"
+  mkdir -p "$rel_dir"
+  local bin_name="gitrelay-linux-amd64"
+  cat > "${rel_dir}/${bin_name}" <<'EOF'
+#!/usr/bin/env bash
+echo "boom: exec format mismatch" >&2
+exit 1
+EOF
+  chmod 0755 "${rel_dir}/${bin_name}"
+  local sum
+  sum="$(sha256sum "${rel_dir}/${bin_name}" | awk '{print $1}')"
+  printf '%s  %s\n' "$sum" "$bin_name" > "${rel_dir}/SHA256SUMS"
+
+  if err_out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="$rel_dir" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.3.0 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'downloaded binary failed --version check: boom: exec format mismatch' <<< "$err_out"
+}
+
 run_test "help documents new commands and flags" test_help_output
 run_test "upgrade succeeds on x86_64/amd64 with backup and atomic swap" test_upgrade_success_amd64
 run_test "upgrade succeeds on aarch64/arm64" test_upgrade_success_arm64
@@ -736,6 +865,9 @@ run_test "feature commands handle empty GIT_PUSH_MAX_BYTES without field shiftin
 run_test "feature enable rolls back env file on restart or healthcheck failure" test_feature_rollback_env_file_on_failure
 run_test "feature enable detects startup log flag mismatch" test_feature_startup_log_mismatch_detected
 run_test "existing allow-list command continues to work" test_existing_allow_list_regression
+run_test "allow-add/remove honors FLOCK_BIN and handles lock timeout" test_allow_modify_honors_flock_bin
+run_test "feature env update handles export prefix and CRLF lines via AWK_ENV_HELPERS" test_feature_env_update_handles_export_and_crlf
+run_test "version helper strips CR/extra lines and rollback preserves restart error message" test_version_and_rollback_restart_errors
 
 printf '\nResults: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 if (( TESTS_FAILED > 0 )); then
