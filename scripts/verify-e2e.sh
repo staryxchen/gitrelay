@@ -35,24 +35,27 @@ validate_repo() {
   fi
 }
 
-validate_release_url() {
-  local var_name="$1"
-  local value="$2"
-  local LC_ALL=C
-  local seg='([^[:space:]/?#\\%]|%[0-9A-Fa-f]{2})+'
+github_url_seg='([^[:space:]/?#\\%]|%[0-9A-Fa-f]{2})+'
 
-  if [[ ! "$value" =~ ^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}/releases/(download/${seg}|latest/download)/${seg}$ ]] \
+validate_github_download_url() {
+  local var_name="$1" value="$2" kind="$3" tail_re="$4" expected="$5"
+  local LC_ALL=C
+  local full_re="^https://github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}/${kind}/${tail_re}\$"
+
+  if [[ ! "$value" =~ $full_re ]] \
     || [[ "$value" == *"/.git/"* ]] \
-    || [[ "$value" == *".git/releases/"* ]] \
+    || [[ "$value" == *".git/${kind}/"* ]] \
     || [[ "$value" =~ %([0][0]|2[Ff5]|5[Cc]) ]]; then
-    echo "error: ${var_name} must be a public https://github.com/OWNER/REPO/releases/(download/TAG|latest/download)/ASSET URL without query" >&2
+    echo "error: ${var_name} must be a public ${expected} URL without query" >&2
     exit 1
   fi
-  local tail="${value#https://github.com/*/*/releases/}"
-  local part norm
-  local -a rel_parts=()
-  IFS='/' read -r -a rel_parts <<<"$tail"
-  for part in "${rel_parts[@]}"; do
+}
+
+reject_dot_traversal() {
+  local var_name="$1" tail="$2" part norm
+  local -a parts=()
+  IFS='/' read -r -a parts <<<"$tail"
+  for part in "${parts[@]}"; do
     norm="${part//%2e/.}"
     norm="${norm//%2E/.}"
     if [[ "$norm" == "." || "$norm" == ".." ]]; then
@@ -62,23 +65,24 @@ validate_release_url() {
   done
 }
 
-validate_archive_url() {
-  local var_name="$1"
-  local value="$2"
-  local LC_ALL=C
-  local seg='([^[:space:]/?#\\%]|%[0-9A-Fa-f]{2})+'
+validate_release_url() {
+  validate_github_download_url "$1" "$2" "releases" \
+    "(download/${github_url_seg}|latest/download)/${github_url_seg}" \
+    "https://github.com/OWNER/REPO/releases/(download/TAG|latest/download)/ASSET"
+  reject_dot_traversal "$1" "${2#https://github.com/*/*/releases/}"
+}
 
-  if [[ ! "$value" =~ ^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}/archive/(${seg}/)*${seg}\.(tar\.gz|zip)$ ]] \
-    || [[ "$value" == *"/.git/"* ]] \
-    || [[ "$value" == *".git/archive/"* ]] \
-    || [[ "$value" =~ %([0][0]|2[Ff5]|5[Cc]) ]]; then
-    echo "error: ${var_name} must be a public https://github.com/OWNER/REPO/archive/...(.tar.gz|.zip) URL without query" >&2
-    exit 1
-  fi
+validate_archive_url() {
+  local var_name="$1" value="$2"
+  local LC_ALL=C
+
+  validate_github_download_url "$var_name" "$value" "archive" \
+    "(${github_url_seg}/)*${github_url_seg}\\.(tar\\.gz|zip)" \
+    "https://github.com/OWNER/REPO/archive/...(.tar.gz|.zip)"
   local path_part="${value#https://github.com}"
   local prefix="${path_part%%/archive/*}/archive"
   local tail="${path_part#*/archive/}"
-  local part norm stripped esc_count dec_len
+  local part stripped esc_count dec_len
   local total_len=${#prefix}
   local -a arc_parts=()
   IFS='/' read -r -a arc_parts <<<"$tail"
@@ -86,13 +90,8 @@ validate_archive_url() {
     echo "error: ${var_name} has too many path segments" >&2
     exit 1
   fi
+  reject_dot_traversal "$var_name" "$tail"
   for part in "${arc_parts[@]}"; do
-    norm="${part//%2e/.}"
-    norm="${norm//%2E/.}"
-    if [[ "$norm" == "." || "$norm" == ".." ]]; then
-      echo "error: ${var_name} must not contain dot traversal segments" >&2
-      exit 1
-    fi
     stripped="${part//%/}"
     esc_count=$(( ${#part} - ${#stripped} ))
     dec_len=$(( ${#part} - 2 * esc_count ))
@@ -263,21 +262,27 @@ fail() {
   printf '[FAIL] %s\n' "$1" >&2
 }
 
+probe_code=""
+probe_rc=0
+
+http_probe() {
+  local out_file="$1" err_file="$2" url="$3"
+  shift 3
+  set +e
+  probe_code="$(curl -q -sS --max-time "$curl_timeout" ${1+"$@"} -o "$out_file" -w '%{http_code}' "$url" 2>"$err_file")"
+  probe_rc=$?
+  set -e
+  [[ -n "$probe_code" ]] || probe_code="000"
+}
+
 http_status() {
   local extra_args=()
   while (( $# > 1 )); do
     extra_args+=("$1")
     shift
   done
-  local url="$1"
-  local code
-  set +e
-  code="$(curl -q -sS --max-time "$curl_timeout" -o /dev/null -w '%{http_code}' "${extra_args[@]}" "$url" 2>/dev/null)"
-  set -e
-  if [[ -z "$code" ]]; then
-    code="000"
-  fi
-  printf '%s' "$code"
+  http_probe /dev/null /dev/null "$1" ${extra_args[@]+"${extra_args[@]}"}
+  printf '%s' "$probe_code"
 }
 
 now_ms() {
@@ -390,16 +395,13 @@ fi
 
 # 5. Reject HTTP CONNECT tunnel
 connect_out="${tmp_dir}/connect.err"
-set +e
-connect_code="$(curl -q --http1.1 -sS --max-time "$curl_timeout" -o /dev/null -w '%{http_code}' -X CONNECT "${relay_url}/github.com:443" 2>"$connect_out")"
-connect_rc=$?
-set -e
-if [[ "$connect_code" == "405" || "$connect_code" == "400" || "$connect_code" == "403" ]]; then
-  pass "HTTP CONNECT rejected (HTTP ${connect_code})"
-elif (( connect_rc != 0 )) && grep -qiE 'PROTOCOL_ERROR|405|400' "$connect_out"; then
-  pass "HTTP CONNECT rejected at protocol layer (curl exit ${connect_rc})"
+http_probe /dev/null "$connect_out" "${relay_url}/github.com:443" --http1.1 -X CONNECT
+if [[ "$probe_code" == "405" || "$probe_code" == "400" || "$probe_code" == "403" ]]; then
+  pass "HTTP CONNECT rejected (HTTP ${probe_code})"
+elif (( probe_rc != 0 )) && grep -qiE 'PROTOCOL_ERROR|405|400' "$connect_out"; then
+  pass "HTTP CONNECT rejected at protocol layer (curl exit ${probe_rc})"
 else
-  fail "HTTP CONNECT unexpected result: code=${connect_code} rc=${connect_rc} err=$(read_err "$connect_out")"
+  fail "HTTP CONNECT unexpected result: code=${probe_code} rc=${probe_rc} err=$(read_err "$connect_out")"
 fi
 
 # 6. Reject default-disabled archive and release paths when corresponding E2E_*_URL is unset
@@ -434,19 +436,13 @@ if [[ -n "$private_repo" ]]; then
   priv_probe_url="${relay_url}/https://github.com/${private_repo}.git/info/refs?service=git-upload-pack"
   priv_headers="${tmp_dir}/private-probe.hdr"
   priv_probe_err="${tmp_dir}/private-probe.err"
-  set +e
-  priv_probe_code="$(curl -q -sS --max-time "$curl_timeout" -D "$priv_headers" -o /dev/null -w '%{http_code}' "$priv_probe_url" 2>"$priv_probe_err")"
-  priv_probe_rc=$?
-  set -e
-  if [[ -z "$priv_probe_code" ]]; then
-    priv_probe_code="000"
-  fi
-  if [[ "$priv_probe_code" == "401" ]] && (( priv_probe_rc == 0 )) && [[ -f "$priv_headers" ]] && tr -d '\r' <"$priv_headers" | grep -qiE '^www-authenticate:[[:space:]]*[^[:space:]]'; then
+  http_probe /dev/null "$priv_probe_err" "$priv_probe_url" -D "$priv_headers"
+  if [[ "$probe_code" == "401" ]] && (( probe_rc == 0 )) && [[ -f "$priv_headers" ]] && tr -d '\r' <"$priv_headers" | grep -qiE '^www-authenticate:[[:space:]]*[^[:space:]]'; then
     pass "private repo unauthenticated probe (${private_repo}): HTTP 401 with WWW-Authenticate"
-  elif [[ "$priv_probe_code" == "401" ]] && (( priv_probe_rc == 0 )); then
+  elif [[ "$probe_code" == "401" ]] && (( probe_rc == 0 )); then
     fail "private repo unauthenticated probe (${private_repo}): HTTP 401 missing WWW-Authenticate header"
   else
-    fail "private repo unauthenticated probe (${private_repo}): expected HTTP 401 with WWW-Authenticate, got HTTP ${priv_probe_code} (rc=${priv_probe_rc}) $(read_err "$priv_probe_err")"
+    fail "private repo unauthenticated probe (${private_repo}): expected HTTP 401 with WWW-Authenticate, got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$priv_probe_err")"
   fi
 
   t0="$(now_ms)"
@@ -535,39 +531,27 @@ if [[ -n "$release_url" ]]; then
   rel_head_hdr="${tmp_dir}/release-head.hdr"
   rel_head_err="${tmp_dir}/release-head.err"
   t0="$(now_ms)"
-  set +e
-  rel_head_code="$(curl -q -sS --max-time "$curl_timeout" -I -D "$rel_head_hdr" -o /dev/null -w '%{http_code}' "$rel_target" 2>"$rel_head_err")"
-  rel_head_rc=$?
-  set -e
-  if [[ -z "$rel_head_code" ]]; then
-    rel_head_code="000"
-  fi
+  http_probe /dev/null "$rel_head_err" "$rel_target" -I -D "$rel_head_hdr"
   rel_cl="$(tr -d '\r' <"$rel_head_hdr" 2>/dev/null | awk 'tolower($1)=="content-length:" { print $2; exit }' || true)"
-  if [[ "$rel_head_code" == "200" ]] && (( rel_head_rc == 0 )) && [[ "$rel_cl" =~ ^[0-9]+$ ]] && (( rel_cl > 0 )); then
+  if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )) && [[ "$rel_cl" =~ ^[0-9]+$ ]] && (( rel_cl > 0 )); then
     dt=$(( $(now_ms) - t0 ))
     pass "release HEAD (server-side redirect): HTTP 200, Content-Length=${rel_cl} (${dt}ms)"
   else
-    fail "release HEAD failed: expected HTTP 200 with Content-Length > 0, got HTTP ${rel_head_code} (rc=${rel_head_rc}, cl=${rel_cl:-none}) $(read_err "$rel_head_err")"
+    fail "release HEAD failed: expected HTTP 200 with Content-Length > 0, got HTTP ${probe_code} (rc=${probe_rc}, cl=${rel_cl:-none}) $(read_err "$rel_head_err")"
   fi
 
   rel_range_hdr="${tmp_dir}/release-range.hdr"
   rel_range_body="${tmp_dir}/release-range.bin"
   rel_range_err="${tmp_dir}/release-range.err"
   t0="$(now_ms)"
-  set +e
-  rel_range_code="$(curl -q -sS --max-time "$curl_timeout" -H 'Range: bytes=0-63' -D "$rel_range_hdr" -o "$rel_range_body" -w '%{http_code}' "$rel_target" 2>"$rel_range_err")"
-  rel_range_rc=$?
-  set -e
-  if [[ -z "$rel_range_code" ]]; then
-    rel_range_code="000"
-  fi
+  http_probe "$rel_range_body" "$rel_range_err" "$rel_target" -H 'Range: bytes=0-63' -D "$rel_range_hdr"
   rel_range_bytes="$(wc -c <"$rel_range_body" 2>/dev/null | tr -d ' ' || echo 0)"
-  if [[ "$rel_range_code" == "206" ]] && (( rel_range_rc == 0 )) && (( rel_range_bytes > 0 && rel_range_bytes <= 64 )) \
+  if [[ "$probe_code" == "206" ]] && (( probe_rc == 0 )) && (( rel_range_bytes > 0 && rel_range_bytes <= 64 )) \
     && tr -d '\r' <"$rel_range_hdr" | grep -qiE '^content-range:[[:space:]]*bytes[[:space:]]+0-'; then
     dt=$(( $(now_ms) - t0 ))
     pass "release Range GET: HTTP 206, ${rel_range_bytes} bytes (${dt}ms)"
   else
-    fail "release Range GET failed: expected HTTP 206 with Content-Range, got HTTP ${rel_range_code} (rc=${rel_range_rc}, bytes=${rel_range_bytes}) $(read_err "$rel_range_err")"
+    fail "release Range GET failed: expected HTTP 206 with Content-Range, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${rel_range_bytes}) $(read_err "$rel_range_err")"
   fi
 
   rel_query_code="$(http_status "${rel_target}?extra=1")"
@@ -584,36 +568,24 @@ if [[ -n "$archive_url" ]]; then
   arc_head_hdr="${tmp_dir}/archive-head.hdr"
   arc_head_err="${tmp_dir}/archive-head.err"
   t0="$(now_ms)"
-  set +e
-  arc_head_code="$(curl -q -sS --max-time "$curl_timeout" -I -D "$arc_head_hdr" -o /dev/null -w '%{http_code}' "$arc_target" 2>"$arc_head_err")"
-  arc_head_rc=$?
-  set -e
-  if [[ -z "$arc_head_code" ]]; then
-    arc_head_code="000"
-  fi
-  if [[ "$arc_head_code" == "200" ]] && (( arc_head_rc == 0 )) && tr -d '\r' <"$arc_head_hdr" | grep -qiE '^content-disposition:[[:space:]]*attachment'; then
+  http_probe /dev/null "$arc_head_err" "$arc_target" -I -D "$arc_head_hdr"
+  if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )) && tr -d '\r' <"$arc_head_hdr" | grep -qiE '^content-disposition:[[:space:]]*attachment'; then
     dt=$(( $(now_ms) - t0 ))
     pass "archive HEAD (server-side redirect): HTTP 200 (${dt}ms)"
   else
-    fail "archive HEAD failed: expected HTTP 200 with Content-Disposition, got HTTP ${arc_head_code} (rc=${arc_head_rc}) $(read_err "$arc_head_err")"
+    fail "archive HEAD failed: expected HTTP 200 with Content-Disposition, got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$arc_head_err")"
   fi
 
   arc_body="${tmp_dir}/archive.bin"
   arc_get_err="${tmp_dir}/archive-get.err"
   t0="$(now_ms)"
-  set +e
-  arc_get_code="$(curl -q -sS --max-time "$curl_timeout" -o "$arc_body" -w '%{http_code}' "$arc_target" 2>"$arc_get_err")"
-  arc_get_rc=$?
-  set -e
-  if [[ -z "$arc_get_code" ]]; then
-    arc_get_code="000"
-  fi
+  http_probe "$arc_body" "$arc_get_err" "$arc_target"
   arc_bytes="$(wc -c <"$arc_body" 2>/dev/null | tr -d ' ' || echo 0)"
-  if [[ "$arc_get_code" == "200" ]] && (( arc_get_rc == 0 )) && (( arc_bytes > 0 )); then
+  if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )) && (( arc_bytes > 0 )); then
     dt=$(( $(now_ms) - t0 ))
     pass "archive GET (server-side redirect): HTTP 200, ${arc_bytes} bytes (${dt}ms)"
   else
-    fail "archive GET failed: expected HTTP 200 with non-empty body, got HTTP ${arc_get_code} (rc=${arc_get_rc}, bytes=${arc_bytes}) $(read_err "$arc_get_err")"
+    fail "archive GET failed: expected HTTP 200 with non-empty body, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${arc_bytes}) $(read_err "$arc_get_err")"
   fi
 
   arc_query_code="$(http_status "${arc_target}?extra=1")"
