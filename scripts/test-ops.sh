@@ -255,6 +255,7 @@ run_ops() {
 test_help_output() {
   local out
   out="$("$OPS_SH" --help 2>&1)"
+  grep -q 'ops.sh status .*--skip-caddy-check' <<< "$out"
   grep -q 'ops.sh upgrade ' <<< "$out"
   grep -q 'ops.sh rollback ' <<< "$out"
   grep -q 'ops.sh feature list ' <<< "$out"
@@ -847,6 +848,129 @@ EOF
   grep -q 'downloaded binary failed --version check: boom: exec format mismatch' <<< "$err_out"
 }
 
+test_status_skip_caddy_check() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_AUTH_PASSTHROUGH=false
+EOF
+
+  # Custom systemctl stub: gitrelay is active, caddy is inactive/missing
+  local systemctl_stub="${dir}/stubs/systemctl_nocaddy"
+  cat > "$systemctl_stub" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "is-active" ]]; then
+  if [[ "${2:-}" == "gitrelay" ]]; then
+    echo "active"
+    exit 0
+  fi
+  echo "inactive"
+  exit 3
+fi
+exit 0
+EOF
+  chmod 0755 "$systemctl_stub"
+
+  # Custom curl stub serving loopback /metrics payload
+  local curl_stub="${dir}/stubs/curl_metrics"
+  cat > "$curl_stub" <<'EOF'
+#!/usr/bin/env bash
+cat <<'METRICS'
+gitrelay_requests_total 42
+gitrelay_active_requests 1
+gitrelay_upstream_errors_total 0
+gitrelay_uptime_seconds 3600
+METRICS
+EOF
+  chmod 0755 "$curl_stub"
+
+  # Custom ss stub that fails if invoked when Caddy checks are skipped
+  local ss_stub="${dir}/stubs/ss_fail"
+  cat > "$ss_stub" <<'EOF'
+#!/usr/bin/env bash
+echo "ss stub should not be called" >&2
+exit 1
+EOF
+  chmod 0755 "$ss_stub"
+
+  # 1. With --skip-caddy-check on a host without Caddy, status exits 0 and keeps all gitrelay checks
+  local out
+  out="$(
+    SYSTEMCTL_BIN="$systemctl_stub" \
+    CURL_BIN="$curl_stub" \
+    SS_BIN="$ss_stub" \
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" status --skip-caddy-check --bin "$bin" --env-file "$envf" --caddyfile "${dir}/missing.caddy"
+  )"
+  grep -q '^\[OK\] systemd gitrelay: active$' <<< "$out"
+  grep -q '^\[INFO\] caddy: skipped systemd unit, :443 listener, and Caddyfile allowlist checks (--skip-caddy-check)$' <<< "$out"
+  grep -q '^\[OK\] version: gitrelay v0.2.0 ' <<< "$out"
+  grep -q '^\[OK\] features: ' <<< "$out"
+  grep -q '^\[OK\] gitrelay healthcheck (127.0.0.1:8080): passed$' <<< "$out"
+  grep -q '^\[OK\] metrics (http://127.0.0.1:8080/metrics): requests=42 active=1 upstream_errors=0 uptime_s=3600$' <<< "$out"
+  grep -q '^\[OK\] journalctl (last 200 lines): 0 recent error/warn entries$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
+
+  # 2. Without --skip-caddy-check on the same host without Caddy, default status still fails
+  local fail_out=""
+  if fail_out="$(
+    SYSTEMCTL_BIN="$systemctl_stub" \
+    CURL_BIN="$curl_stub" \
+    SS_BIN="$ss_stub" \
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" status --bin "$bin" --env-file "$envf" --caddyfile "${dir}/missing.caddy" 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] systemd caddy: inactive$' <<< "$fail_out"
+  grep -q '^\[FAIL\] Caddyfile allowlist ' <<< "$fail_out"
+}
+
+test_skip_caddy_check_rejected_on_unsupported_subcommands() {
+  local dir="$1"
+  local caddyfile="${dir}/Caddyfile"
+  sed 's/<ALLOWED_CLIENT_IP>/203.0.113.10/' "${repo_root}/deploy/gitrelay.caddy" > "$caddyfile"
+
+  local err_out=""
+  if err_out="$("$OPS_SH" allow-list --caddyfile "$caddyfile" --skip-caddy-check 2>&1)"; then
+    return 1
+  fi
+  grep -q -- '--skip-caddy-check is only valid with status or feature enable' <<< "$err_out"
+
+  if err_out="$("$OPS_SH" allow-add --caddyfile "$caddyfile" --skip-caddy-check 198.51.100.20 2>&1)"; then
+    return 1
+  fi
+  grep -q -- '--skip-caddy-check is only valid with status or feature enable' <<< "$err_out"
+
+  if err_out="$("$OPS_SH" allow-remove --caddyfile "$caddyfile" --skip-caddy-check 203.0.113.10 2>&1)"; then
+    return 1
+  fi
+  grep -q -- '--skip-caddy-check is only valid with status or feature enable' <<< "$err_out"
+
+  if err_out="$("$OPS_SH" upgrade --skip-caddy-check v0.2.0 2>&1)"; then
+    return 1
+  fi
+  grep -q -- '--skip-caddy-check is only valid with status or feature enable' <<< "$err_out"
+
+  if err_out="$("$OPS_SH" rollback --skip-caddy-check 2>&1)"; then
+    return 1
+  fi
+  grep -q -- '--skip-caddy-check is only valid with status or feature enable' <<< "$err_out"
+
+  if err_out="$("$OPS_SH" feature list --skip-caddy-check 2>&1)"; then
+    return 1
+  fi
+  grep -q -- '--skip-caddy-check' <<< "$err_out"
+
+  if err_out="$("$OPS_SH" feature disable --skip-caddy-check auth-passthrough 2>&1)"; then
+    return 1
+  fi
+  grep -q -- '--skip-caddy-check' <<< "$err_out"
+}
+
 run_test "help documents new commands and flags" test_help_output
 run_test "upgrade succeeds on x86_64/amd64 with backup and atomic swap" test_upgrade_success_amd64
 run_test "upgrade succeeds on aarch64/arm64" test_upgrade_success_arm64
@@ -866,6 +990,8 @@ run_test "existing allow-list command continues to work" test_existing_allow_lis
 run_test "allow-add/remove honors FLOCK_BIN and handles lock timeout" test_allow_modify_honors_flock_bin
 run_test "feature env update handles export prefix and CRLF lines via AWK_ENV_HELPERS" test_feature_env_update_handles_export_and_crlf
 run_test "version helper strips CR/extra lines and rollback preserves restart error message" test_version_and_rollback_restart_errors
+run_test "status --skip-caddy-check succeeds without Caddy while default status still checks Caddy" test_status_skip_caddy_check
+run_test "--skip-caddy-check is rejected on unsupported subcommands" test_skip_caddy_check_rejected_on_unsupported_subcommands
 
 printf '\nResults: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 if (( TESTS_FAILED > 0 )); then
