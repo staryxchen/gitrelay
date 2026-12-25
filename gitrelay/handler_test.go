@@ -86,12 +86,73 @@ func proxyRequest(t *testing.T, h http.Handler, method, path string, headers htt
 }
 
 const (
-	infoRefsPath          = "/https://github.com/o/r.git/info/refs?service=git-upload-pack"
-	uploadPackPath        = "/https://github.com/o/r.git/git-upload-pack"
-	sentinelToken         = "ghp_sentinel"
-	sentinelEncoded       = "eC1hY2Nlc3MtdG9rZW46Z2hwX3NlbnRpbmVs"
-	sentinelAuthorization = "Basic " + sentinelEncoded
+	infoRefsPath             = "/https://github.com/o/r.git/info/refs?service=git-upload-pack"
+	uploadPackPath           = "/https://github.com/o/r.git/git-upload-pack"
+	sentinelToken            = "ghp_sentinel"
+	sentinelEncoded          = "eC1hY2Nlc3MtdG9rZW46Z2hwX3NlbnRpbmVs"
+	sentinelAuthorization    = "Basic " + sentinelEncoded
+	multiEndpointGitBody     = "0000"
+	multiEndpointReleaseBody = "release-data"
+	multiEndpointArchiveBody = "archive-data"
 )
+
+func newMultiEndpointUpstream(t *testing.T, wantAuth string) *http.Client {
+	t.Helper()
+	return localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != allowedUpstreamHost {
+			t.Errorf("upstream host = %q, want canonical %q", r.Host, allowedUpstreamHost)
+		}
+		switch r.URL.Path {
+		case "/o/r.git/info/refs":
+			if wantAuth != "" && r.Header.Get("Authorization") != wantAuth {
+				t.Errorf("Authorization = %q, want %q", r.Header.Get("Authorization"), wantAuth)
+			}
+			w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+			_, _ = io.WriteString(w, multiEndpointGitBody)
+		case "/o/r/releases/download/v1/app.tar.gz", "/o/r/releases/latest/download/app.tar.gz":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(multiEndpointReleaseBody)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, multiEndpointReleaseBody)
+			}
+		case "/o/r/archive/refs/heads/main.tar.gz":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(multiEndpointArchiveBody)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, multiEndpointArchiveBody)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+}
+
+func assertAbortAndUpstreamError(t *testing.T, h http.Handler, run func()) {
+	t.Helper()
+	func() {
+		defer func() {
+			if rec := recover(); rec != http.ErrAbortHandler {
+				t.Fatalf("panic=%v, want http.ErrAbortHandler", rec)
+			}
+		}()
+		run()
+	}()
+	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+	if !strings.Contains(metrics.Body.String(), "gitrelay_upstream_errors_total 1\n") {
+		t.Fatalf("metrics missing upstream error count:\n%s", metrics.Body.String())
+	}
+}
+
+func newExhaustedRateLimitHandler(t *testing.T, client *http.Client) http.Handler {
+	t.Helper()
+	cfg := testConfig()
+	cfg.EnableReleaseDownload = true
+	cfg.RequestsPerSec = 1
+	cfg.Burst = 1
+	h := newHandler(cfg, handlerOptions{Client: client})
+	_ = proxyRequest(t, h, http.MethodGet, "/metrics", nil, "") // exhaust burst
+	return h
+}
 
 func scriptUpstream(status int, respHdr http.Header, body string, saw func(*http.Request)) *http.Client {
 	return &http.Client{
@@ -394,18 +455,9 @@ func TestInterruptedUpstreamAborts(t *testing.T) {
 		io.WriteString(w, "short")
 	})
 	h := newHandler(testConfig(), handlerOptions{Client: client})
-	func() {
-		defer func() {
-			if err := recover(); err != http.ErrAbortHandler {
-				t.Fatalf("short response did not abort: %v", err)
-			}
-		}()
+	assertAbortAndUpstreamError(t, h, func() {
 		proxyRequest(t, h, "GET", infoRefsPath, nil, "")
-	}()
-	metrics := proxyRequest(t, h, "GET", "/metrics", nil, "")
-	if !strings.Contains(metrics.Body.String(), "gitrelay_upstream_errors_total 1\n") {
-		t.Fatalf("interrupted stream not counted as upstream error: %s", metrics.Body.String())
-	}
+	})
 }
 
 func TestCancellationReachesUpstream(t *testing.T) {
@@ -1021,21 +1073,11 @@ func TestFlushErrorAbortsStream(t *testing.T) {
 		Client: scriptUpstream(http.StatusOK, nil, "pack", nil),
 		Logger: logger,
 	})
-	func() {
-		defer func() {
-			rec := recover()
-			if rec != http.ErrAbortHandler {
-				t.Fatalf("panic=%v", rec)
-			}
-		}()
+	assertAbortAndUpstreamError(t, h, func() {
 		h.ServeHTTP(&discardFlushWriter{failOn: 1}, httptest.NewRequest(http.MethodGet, infoRefsPath, nil))
-	}()
+	})
 	if !strings.Contains(logs.String(), `"error_kind":"stream_interrupted"`) {
 		t.Fatal(logs.String())
-	}
-	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
-	if !strings.Contains(metrics.Body.String(), "gitrelay_upstream_errors_total 1\n") {
-		t.Fatal(metrics.Body.String())
 	}
 }
 
@@ -1198,12 +1240,7 @@ func TestReleaseDownloadStreamingAndGuardrails(t *testing.T) {
 		t.Fatalf("malformed release HEAD status=%d, want 400", r.Code)
 	}
 	// Verify unrecognized HEAD bypasses rate limiting (returns 405, not 429).
-	limitedCfg := testConfig()
-	limitedCfg.EnableReleaseDownload = true
-	limitedCfg.RequestsPerSec = 1
-	limitedCfg.Burst = 1
-	limited := newHandler(limitedCfg, handlerOptions{Client: upstream})
-	_ = proxyRequest(t, limited, http.MethodGet, "/metrics", nil, "") // exhaust burst
+	limited := newExhaustedRateLimitHandler(t, upstream)
 	if r := proxyRequest(t, limited, http.MethodHead, "/https://github.com/o/r/archive/refs/heads/main.tar.gz", nil, ""); r.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("rate-exhausted HEAD archive status=%d, want 405", r.Code)
 	}
@@ -1228,72 +1265,86 @@ func TestReleaseDownloadRedirectErrors(t *testing.T) {
 	cfg := testConfig()
 	cfg.EnableReleaseDownload = true
 
-	t.Run("too_many_hops", func(t *testing.T) {
-		logger, logs := newTestLogger()
-		h := newHandler(cfg, handlerOptions{
-			Logger: logger,
-			Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/o/r/releases/latest/download/a.bin":
+	cases := []struct {
+		name         string
+		path         string
+		newClient    func(*testing.T) *http.Client
+		wantBody     string
+		wantErrKind  string
+		forbidOutput string
+	}{
+		{
+			name: "too_many_hops",
+			path: "/https://github.com/o/r/releases/latest/download/a.bin",
+			newClient: func(t *testing.T) *http.Client {
+				return localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/o/r/releases/latest/download/a.bin":
+						w.Header().Set("Location", "https://github.com/o/r/releases/download/v1/a.bin")
+					case "/o/r/releases/download/v1/a.bin":
+						w.Header().Set("Location", "https://github.com/o/r/releases/download/v2/a.bin")
+					default:
+						w.Header().Set("Location", "https://release-assets.githubusercontent.com/asset/1")
+					}
+					w.WriteHeader(http.StatusFound)
+				})
+			},
+			wantBody:    "upstream redirect limit exceeded\n",
+			wantErrKind: "upstream_redirect_limit",
+		},
+		{
+			name: "disallowed_host",
+			path: "/https://github.com/o/r/releases/download/v1/a.bin",
+			newClient: func(t *testing.T) *http.Client {
+				return localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Location", "https://evil.example/asset?sig=LEAK")
+					w.WriteHeader(http.StatusFound)
+				})
+			},
+			wantBody:     "unsupported upstream redirect\n",
+			wantErrKind:  "upstream_redirect",
+			forbidOutput: "evil.example",
+		},
+		{
+			name: "redirect_loop",
+			path: "/https://github.com/o/r/releases/download/v1/a.bin",
+			newClient: func(t *testing.T) *http.Client {
+				return localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("Location", "https://github.com/o/r/releases/download/v1/a.bin")
-				case "/o/r/releases/download/v1/a.bin":
-					w.Header().Set("Location", "https://github.com/o/r/releases/download/v2/a.bin")
-				default:
-					w.Header().Set("Location", "https://release-assets.githubusercontent.com/asset/1")
-				}
-				w.WriteHeader(http.StatusFound)
-			}),
-		})
-		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/latest/download/a.bin", nil, "")
-		if rec.Code != http.StatusBadGateway || rec.Body.String() != "upstream redirect limit exceeded\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect_limit"`) {
-			t.Fatalf("status=%d body=%q logs=%s", rec.Code, rec.Body.String(), logs.String())
-		}
-	})
+					w.WriteHeader(http.StatusFound)
+				})
+			},
+			wantBody:    "upstream redirect loop\n",
+			wantErrKind: "upstream_redirect_loop",
+		},
+		{
+			name: "upstream_network_error",
+			path: "/https://github.com/o/r/releases/download/v1/a.bin",
+			newClient: func(*testing.T) *http.Client {
+				return errorClient(errors.New("dial failed"))
+			},
+			wantBody:    "upstream request failed\n",
+			wantErrKind: "upstream_error",
+		},
+	}
 
-	t.Run("disallowed_host", func(t *testing.T) {
-		logger, logs := newTestLogger()
-		h := newHandler(cfg, handlerOptions{
-			Logger: logger,
-			Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Location", "https://evil.example/asset?sig=LEAK")
-				w.WriteHeader(http.StatusFound)
-			}),
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, logs := newTestLogger()
+			h := newHandler(cfg, handlerOptions{
+				Logger: logger,
+				Client: tc.newClient(t),
+			})
+			rec := proxyRequest(t, h, http.MethodGet, tc.path, nil, "")
+			wantErrLog := fmt.Sprintf(`"error_kind":%q`, tc.wantErrKind)
+			if rec.Code != http.StatusBadGateway || rec.Body.String() != tc.wantBody || !strings.Contains(logs.String(), wantErrLog) {
+				t.Fatalf("status=%d body=%q logs=%s", rec.Code, rec.Body.String(), logs.String())
+			}
+			if tc.forbidOutput != "" && (strings.Contains(logs.String(), tc.forbidOutput) || strings.Contains(rec.Body.String(), tc.forbidOutput)) {
+				t.Fatalf("redirect target leaked: body=%q logs=%s", rec.Body.String(), logs.String())
+			}
 		})
-		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.bin", nil, "")
-		if rec.Code != http.StatusBadGateway || rec.Body.String() != "unsupported upstream redirect\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) {
-			t.Fatalf("status=%d body=%q logs=%s", rec.Code, rec.Body.String(), logs.String())
-		}
-		if strings.Contains(logs.String(), "evil.example") || strings.Contains(rec.Body.String(), "evil.example") {
-			t.Fatalf("redirect target leaked: body=%q logs=%s", rec.Body.String(), logs.String())
-		}
-	})
-
-	t.Run("redirect_loop", func(t *testing.T) {
-		logger, logs := newTestLogger()
-		h := newHandler(cfg, handlerOptions{
-			Logger: logger,
-			Client: localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Location", "https://github.com/o/r/releases/download/v1/a.bin")
-				w.WriteHeader(http.StatusFound)
-			}),
-		})
-		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.bin", nil, "")
-		if rec.Code != http.StatusBadGateway || rec.Body.String() != "upstream redirect loop\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_redirect_loop"`) {
-			t.Fatalf("status=%d body=%q logs=%s", rec.Code, rec.Body.String(), logs.String())
-		}
-	})
-
-	t.Run("upstream_network_error", func(t *testing.T) {
-		logger, logs := newTestLogger()
-		h := newHandler(cfg, handlerOptions{
-			Logger: logger,
-			Client: errorClient(errors.New("dial failed")),
-		})
-		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.bin", nil, "")
-		if rec.Code != http.StatusBadGateway || rec.Body.String() != "upstream request failed\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_error"`) {
-			t.Fatalf("status=%d body=%q logs=%s", rec.Code, rec.Body.String(), logs.String())
-		}
-	})
+	}
 }
 
 func TestArchiveDownloadStreamingAndGuardrails(t *testing.T) {
@@ -1615,23 +1666,14 @@ func TestFlushWriterTrailingFlushErrorAndEmptyBody(t *testing.T) {
 			Now:    func() time.Time { return now },
 		})
 		out := &discardFlushWriter{failOn: 2} // first write flush succeeds; EOF trailing flush fails
-		func() {
-			defer func() {
-				if rec := recover(); rec != http.ErrAbortHandler {
-					t.Fatalf("panic=%v, want http.ErrAbortHandler", rec)
-				}
-			}()
+		assertAbortAndUpstreamError(t, h, func() {
 			h.ServeHTTP(out, httptest.NewRequest(http.MethodGet, infoRefsPath, nil))
-		}()
+		})
 		if out.flushes.Load() != 2 {
 			t.Fatalf("flushes=%d, want 2", out.flushes.Load())
 		}
 		if !strings.Contains(logs.String(), `"error_kind":"stream_interrupted"`) {
 			t.Fatalf("logs=%s", logs.String())
-		}
-		metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
-		if !strings.Contains(metrics.Body.String(), "gitrelay_upstream_errors_total 1\n") {
-			t.Fatalf("metrics=%s", metrics.Body.String())
 		}
 	})
 
@@ -1814,38 +1856,7 @@ func TestReleaseDownloadRedirectDrainsBodyForKeepAlive(t *testing.T) {
 }
 
 func TestMixedCaseUpstreamSchemeAndHost(t *testing.T) {
-	const (
-		gitBody     = "0000"
-		releaseBody = "release-data"
-		archiveBody = "archive-data"
-	)
-	upstream := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != allowedUpstreamHost {
-			t.Errorf("upstream host = %q, want canonical %q", r.Host, allowedUpstreamHost)
-		}
-		switch r.URL.Path {
-		case "/o/r.git/info/refs":
-			if r.Header.Get("Authorization") != sentinelAuthorization {
-				t.Errorf("Authorization = %q, want %q", r.Header.Get("Authorization"), sentinelAuthorization)
-			}
-			w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
-			_, _ = io.WriteString(w, gitBody)
-		case "/o/r/releases/download/v1/app.tar.gz":
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(releaseBody)))
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				_, _ = io.WriteString(w, releaseBody)
-			}
-		case "/o/r/archive/refs/heads/main.tar.gz":
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(archiveBody)))
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				_, _ = io.WriteString(w, archiveBody)
-			}
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
+	upstream := newMultiEndpointUpstream(t, sentinelAuthorization)
 
 	cfg := testConfig()
 	cfg.AuthPassthrough = true
@@ -1859,7 +1870,7 @@ func TestMixedCaseUpstreamSchemeAndHost(t *testing.T) {
 		"/Https:/GitHub.com/o/r.git/info/refs?service=git-upload-pack",
 	} {
 		rec := proxyRequest(t, h, http.MethodGet, path, http.Header{"Authorization": {sentinelAuthorization}}, "")
-		if rec.Code != http.StatusOK || rec.Body.String() != gitBody {
+		if rec.Code != http.StatusOK || rec.Body.String() != multiEndpointGitBody {
 			t.Fatalf("GET %s status=%d body=%q", path, rec.Code, rec.Body.String())
 		}
 	}
@@ -1867,10 +1878,10 @@ func TestMixedCaseUpstreamSchemeAndHost(t *testing.T) {
 	for _, tc := range []struct {
 		method, path, wantBody string
 	}{
-		{http.MethodGet, "/HTTPS://GitHub.com/o/r/releases/download/v1/app.tar.gz", releaseBody},
+		{http.MethodGet, "/HTTPS://GitHub.com/o/r/releases/download/v1/app.tar.gz", multiEndpointReleaseBody},
 		{http.MethodHead, "/HTTPS://GitHub.com/o/r/releases/download/v1/app.tar.gz", ""},
 		{http.MethodHead, "/Https:/GITHUB.COM/o/r/releases/download/v1/app.tar.gz", ""},
-		{http.MethodGet, "/HTTPS://GitHub.com/o/r/archive/refs/heads/main.tar.gz", archiveBody},
+		{http.MethodGet, "/HTTPS://GitHub.com/o/r/archive/refs/heads/main.tar.gz", multiEndpointArchiveBody},
 		{http.MethodHead, "/HTTPS://GitHub.com/o/r/archive/refs/heads/main.tar.gz", ""},
 		{http.MethodHead, "/Https:/GITHUB.COM/o/r/archive/refs/heads/main.tar.gz", ""},
 	} {
@@ -1900,35 +1911,7 @@ func TestMixedCaseUpstreamSchemeAndHost(t *testing.T) {
 }
 
 func TestSchemeLessGitHubPaths(t *testing.T) {
-	const (
-		gitBody     = "0000"
-		releaseBody = "release-data"
-		archiveBody = "archive-data"
-	)
-	upstream := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != allowedUpstreamHost {
-			t.Errorf("upstream host = %q, want canonical %q", r.Host, allowedUpstreamHost)
-		}
-		switch r.URL.Path {
-		case "/o/r.git/info/refs":
-			w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
-			_, _ = io.WriteString(w, gitBody)
-		case "/o/r/releases/download/v1/app.tar.gz", "/o/r/releases/latest/download/app.tar.gz":
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(releaseBody)))
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				_, _ = io.WriteString(w, releaseBody)
-			}
-		case "/o/r/archive/refs/heads/main.tar.gz":
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(archiveBody)))
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				_, _ = io.WriteString(w, archiveBody)
-			}
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
+	upstream := newMultiEndpointUpstream(t, "")
 
 	cfg := testConfig()
 	cfg.EnableReleaseDownload = true
@@ -1938,14 +1921,14 @@ func TestSchemeLessGitHubPaths(t *testing.T) {
 	for _, tc := range []struct {
 		method, path, wantBody string
 	}{
-		{http.MethodGet, "/github.com/o/r.git/info/refs?service=git-upload-pack", gitBody},
-		{http.MethodGet, "/GitHub.com/o/r.git/info/refs?service=git-upload-pack", gitBody},
-		{http.MethodGet, "/github.com/o/r/releases/download/v1/app.tar.gz", releaseBody},
-		{http.MethodGet, "/GITHUB.COM/o/r/releases/download/v1/app.tar.gz", releaseBody},
+		{http.MethodGet, "/github.com/o/r.git/info/refs?service=git-upload-pack", multiEndpointGitBody},
+		{http.MethodGet, "/GitHub.com/o/r.git/info/refs?service=git-upload-pack", multiEndpointGitBody},
+		{http.MethodGet, "/github.com/o/r/releases/download/v1/app.tar.gz", multiEndpointReleaseBody},
+		{http.MethodGet, "/GITHUB.COM/o/r/releases/download/v1/app.tar.gz", multiEndpointReleaseBody},
 		{http.MethodHead, "/github.com/o/r/releases/download/v1/app.tar.gz", ""},
 		{http.MethodHead, "/GitHub.com/o/r/releases/download/v1/app.tar.gz", ""},
 		{http.MethodHead, "/github.com/o/r/releases/latest/download/app.tar.gz", ""},
-		{http.MethodGet, "/github.com/o/r/archive/refs/heads/main.tar.gz", archiveBody},
+		{http.MethodGet, "/github.com/o/r/archive/refs/heads/main.tar.gz", multiEndpointArchiveBody},
 		{http.MethodHead, "/github.com/o/r/archive/refs/heads/main.tar.gz", ""},
 		{http.MethodHead, "/GitHub.com/o/r/archive/refs/heads/main.tar.gz", ""},
 	} {
@@ -1961,12 +1944,7 @@ func TestSchemeLessGitHubPaths(t *testing.T) {
 	}
 
 	// Disallowed scheme-less HEAD paths must return 405 before rate-limit accounting.
-	limitedCfg := testConfig()
-	limitedCfg.EnableReleaseDownload = true
-	limitedCfg.RequestsPerSec = 1
-	limitedCfg.Burst = 1
-	limited := newHandler(limitedCfg, handlerOptions{Client: upstream})
-	_ = proxyRequest(t, limited, http.MethodGet, "/metrics", nil, "") // exhaust burst
+	limited := newExhaustedRateLimitHandler(t, upstream)
 
 	for _, path := range []string{
 		"/github.com/o/r.git/info/refs?service=git-upload-pack",
