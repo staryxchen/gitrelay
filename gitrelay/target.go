@@ -240,8 +240,7 @@ func parseArchivePath(owner, repo, rawRepo string, escapedParts []string) (strin
 }
 
 func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive, allowLFS bool) (target, error) {
-	if !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" || u.User != nil ||
-		u.Fragment != "" || strings.ContainsAny(u.Path, "\\\x00\r\n") {
+	if !isSafeHTTPSURL(u) {
 		return target{}, errors.New("invalid upstream URL")
 	}
 	if !strings.EqualFold(u.Host, allowedUpstreamHost) {
@@ -388,6 +387,15 @@ func isLFSStorageHost(host string) bool {
 	return host == objectsUpstreamHost || host == lfsS3UpstreamHost || host == lfsMediaUpstreamHost
 }
 
+func isSafeHTTPSURL(u *url.URL) bool {
+	return u != nil &&
+		strings.EqualFold(u.Scheme, "https") &&
+		u.Opaque == "" &&
+		u.User == nil &&
+		u.Fragment == "" &&
+		!strings.ContainsAny(u.Path, "\\\x00\r\n")
+}
+
 func hasSafeAssetPath(u *url.URL) bool {
 	if !strings.HasPrefix(u.Path, "/") {
 		return false
@@ -419,8 +427,7 @@ func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode 
 	if err != nil {
 		return nil, err
 	}
-	if u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
-		u.Fragment != "" || strings.ContainsAny(u.Path, "\\\x00\r\n") {
+	if !isSafeHTTPSURL(u) {
 		return nil, errUnsupportedRedirect
 	}
 	var nextURL *url.URL
