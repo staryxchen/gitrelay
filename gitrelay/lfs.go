@@ -22,10 +22,6 @@ var (
 	errInvalidLFSResponse = errors.New("invalid upstream lfs batch response")
 )
 
-type lfsBatchRequest struct {
-	Operation string `json:"operation"`
-}
-
 func isValidLFSBatchRequestMedia(contentType, contentEncoding string) bool {
 	if contentEncoding != "" {
 		return false
@@ -34,17 +30,96 @@ func isValidLFSBatchRequestMedia(contentType, contentEncoding string) bool {
 	return err == nil && mediaType == lfsBatchMediaType
 }
 
-func parseLFSBatchOperation(body []byte) (string, error) {
-	var req lfsBatchRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		return "", errors.New("invalid git lfs batch request")
+func parseLFSBatchRequest(body []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("invalid git lfs batch request")
 	}
-	switch req.Operation {
-	case "download", "upload":
-		return req.Operation, nil
-	default:
-		return "", errors.New("unsupported git lfs batch operation")
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, errors.New("invalid git lfs batch request")
 	}
+
+	root := make(map[string]any)
+	var (
+		hasExactOp bool
+		exactOp    string
+		sawUpload  bool
+		badKey     bool
+	)
+
+	for dec.More() {
+		keyStart := dec.InputOffset()
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("invalid git lfs batch request")
+		}
+		keyEnd := dec.InputOffset()
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("invalid git lfs batch request")
+		}
+
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			return nil, errors.New("invalid git lfs batch request")
+		}
+
+		if _, exists := root[key]; exists {
+			badKey = true
+		}
+
+		if strings.EqualFold(key, "operation") {
+			if s, ok := val.(string); ok && s == "upload" {
+				sawUpload = true
+			}
+			keyEscaped := keyStart >= 0 && keyEnd <= int64(len(body)) && keyStart < keyEnd &&
+				bytes.IndexByte(body[keyStart:keyEnd], '\\') >= 0
+			if key != "operation" || keyEscaped || hasExactOp {
+				badKey = true
+			} else {
+				hasExactOp = true
+				if s, ok := val.(string); ok {
+					exactOp = s
+				} else {
+					badKey = true
+				}
+			}
+		}
+
+		root[key] = val
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("invalid git lfs batch request")
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return nil, errors.New("invalid git lfs batch request")
+	}
+
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("invalid git lfs batch request")
+	}
+
+	if sawUpload {
+		return nil, errLFSUploadDisabled
+	}
+	if badKey {
+		return nil, errors.New("invalid git lfs batch request")
+	}
+	if !hasExactOp || exactOp != "download" {
+		return nil, errors.New("unsupported git lfs batch operation")
+	}
+
+	canonical, err := marshalJSONNoEscape(root, len(body)+1)
+	if err != nil {
+		return nil, errors.New("invalid git lfs batch request")
+	}
+	return canonical, nil
 }
 
 func rewriteLFSDownloadHref(requestHost, rawHref string) (string, error) {
@@ -109,6 +184,11 @@ func rewriteLFSBatchResponse(requestHost string, body []byte) ([]byte, error) {
 		actions, ok := rawActions.(map[string]any)
 		if !ok {
 			return nil, errInvalidLFSResponse
+		}
+		for actionName := range actions {
+			if actionName != "download" {
+				return nil, errInvalidLFSResponse
+			}
 		}
 		rawDownload, ok := actions["download"]
 		if !ok || rawDownload == nil {

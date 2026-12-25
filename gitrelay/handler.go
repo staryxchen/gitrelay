@@ -298,19 +298,19 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			http.Error(w, "failed to read git lfs batch request", http.StatusBadRequest)
 			return
 		}
-		op, opErr := parseLFSBatchOperation(reqBody)
-		if opErr != nil {
+		canonicalBody, reqErr := parseLFSBatchRequest(reqBody)
+		if reqErr != nil {
+			if errors.Is(reqErr, errLFSUploadDisabled) {
+				errorKind = "feature_disabled"
+				http.Error(w, errLFSUploadDisabled.Error(), http.StatusForbidden)
+				return
+			}
 			errorKind = "invalid_lfs_request"
-			http.Error(w, opErr.Error(), http.StatusBadRequest)
+			http.Error(w, reqErr.Error(), http.StatusBadRequest)
 			return
 		}
-		if op == "upload" {
-			errorKind = "feature_disabled"
-			http.Error(w, errLFSUploadDisabled.Error(), http.StatusForbidden)
-			return
-		}
-		body = bytes.NewReader(reqBody)
-		bodyBytes = int64(len(reqBody))
+		body = bytes.NewReader(canonicalBody)
+		bodyBytes = int64(len(canonicalBody))
 	} else if target.Action.hasRequestBody() {
 		ce := r.Header.Get("Content-Encoding")
 		if r.Header.Get("Content-Type") != target.Action.requestContentType() ||
