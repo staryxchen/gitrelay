@@ -36,18 +36,20 @@ func loadConfig() (config, error) {
 	if value, ok := os.LookupEnv("LISTEN_ADDR"); ok {
 		c.Listen = value
 	}
-	byteLimits := []struct {
+	for _, limit := range []struct {
 		name string
 		dest *int64
 	}{
 		{"GIT_REQUEST_MAX_BYTES", &c.GitRequestBytes},
 		{"GIT_PUSH_MAX_BYTES", &c.GitPushBytes},
-	}
-	for _, limit := range byteLimits {
+	} {
 		if value, ok := os.LookupEnv(limit.name); ok {
 			n, err := strconv.ParseInt(value, 10, 64)
 			if err != nil || n <= 0 {
 				return c, fmt.Errorf("%s must be a positive integer in bytes", limit.name)
+			}
+			if n > 1<<30 {
+				return c, fmt.Errorf("%s must be at most 1 GiB", limit.name)
 			}
 			*limit.dest = n
 		}
@@ -94,11 +96,6 @@ func loadConfig() (config, error) {
 		ip, err := netip.ParseAddr(host)
 		if err != nil || !ip.Unmap().IsLoopback() {
 			return c, errors.New("LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost)")
-		}
-	}
-	for _, limit := range byteLimits {
-		if *limit.dest > 1<<30 {
-			return c, fmt.Errorf("%s must be at most 1 GiB", limit.name)
 		}
 	}
 	if c.EnablePush && !c.AuthPassthrough {

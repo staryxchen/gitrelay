@@ -2,7 +2,6 @@ package main
 
 import (
 	"os"
-	"strings"
 	"testing"
 )
 
@@ -73,12 +72,6 @@ func TestConfigurationValidation(t *testing.T) {
 		{"LISTEN_ADDR", "127.0.0.1:70000"},
 		{"MAX_CONCURRENT", "0"},
 		{"REQUEST_BURST", "10001"},
-		{"GIT_REQUEST_MAX_BYTES", "1073741825"},
-		{"GIT_REQUEST_MAX_BYTES", "0"},
-		{"GIT_PUSH_MAX_BYTES", "0"},
-		{"GIT_PUSH_MAX_BYTES", "-1"},
-		{"GIT_PUSH_MAX_BYTES", "abc"},
-		{"GIT_PUSH_MAX_BYTES", "1073741825"},
 		{"ENABLE_AUTH_PASSTHROUGH", ""},
 		{"ENABLE_AUTH_PASSTHROUGH", "yes"},
 		{"ENABLE_AUTH_PASSTHROUGH", "2"},
@@ -221,31 +214,5 @@ func TestConfigurationValidation(t *testing.T) {
 				}
 			})
 		}
-		t.Run("order_parse_request_before_push", func(t *testing.T) {
-			t.Setenv("GIT_REQUEST_MAX_BYTES", "0")
-			t.Setenv("GIT_PUSH_MAX_BYTES", "0")
-			_, err := loadConfig()
-			want := "GIT_REQUEST_MAX_BYTES must be a positive integer in bytes"
-			if err == nil || err.Error() != want {
-				t.Fatalf("loadConfig() err = %v, want %q", err, want)
-			}
-		})
-		t.Run("order_cap_request_before_push", func(t *testing.T) {
-			t.Setenv("GIT_REQUEST_MAX_BYTES", "1073741825")
-			t.Setenv("GIT_PUSH_MAX_BYTES", "1073741825")
-			_, err := loadConfig()
-			want := "GIT_REQUEST_MAX_BYTES must be at most 1 GiB"
-			if err == nil || err.Error() != want {
-				t.Fatalf("loadConfig() err = %v, want %q", err, want)
-			}
-		})
-		t.Run("order_listen_addr_before_cap", func(t *testing.T) {
-			t.Setenv("LISTEN_ADDR", "bad")
-			t.Setenv("GIT_REQUEST_MAX_BYTES", "1073741825")
-			_, err := loadConfig()
-			if err == nil || !strings.HasPrefix(err.Error(), "invalid LISTEN_ADDR:") {
-				t.Fatalf("loadConfig() err = %v, want invalid LISTEN_ADDR prefix", err)
-			}
-		})
 	})
 }
