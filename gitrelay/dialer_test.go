@@ -12,6 +12,22 @@ import (
 	"time"
 )
 
+func staticLookup(ips ...netip.Addr) lookupFunc {
+	return func(context.Context, string, string) ([]netip.Addr, error) {
+		return ips, nil
+	}
+}
+
+func newTestPipe(t *testing.T) net.Conn {
+	t.Helper()
+	first, other := net.Pipe()
+	t.Cleanup(func() {
+		first.Close()
+		other.Close()
+	})
+	return first
+}
+
 func TestPublicAddresses(t *testing.T) {
 	for _, raw := range []string{
 		"127.0.0.1", "::1", "10.0.0.1", "172.16.0.1", "192.168.1.1",
@@ -33,9 +49,7 @@ func TestPublicAddresses(t *testing.T) {
 
 func TestGuardedDialPinsDNS(t *testing.T) {
 	called := 0
-	dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("140.82.112.3")}, nil
-	}, func(_ context.Context, _, addr string) (net.Conn, error) {
+	dial := guardedDial(staticLookup(netip.MustParseAddr("140.82.112.3")), func(_ context.Context, _, addr string) (net.Conn, error) {
 		called++
 		if addr != "140.82.112.3:443" {
 			t.Fatalf("dialed unresolved host: %s", addr)
@@ -50,7 +64,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 		{}, {netip.MustParseAddr("127.0.0.1")},
 		{netip.MustParseAddr("140.82.112.3"), netip.MustParseAddr("10.0.0.1")},
 	} {
-		dial = guardedDial(func(context.Context, string, string) ([]netip.Addr, error) { return ips, nil },
+		dial = guardedDial(staticLookup(ips...),
 			func(context.Context, string, string) (net.Conn, error) { t.Fatal("unsafe dial"); return nil, nil }, false, false, false)
 		if _, err := dial(t.Context(), "tcp", "github.com:443"); err == nil {
 			t.Fatal("unsafe DNS accepted")
@@ -70,15 +84,9 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 			t.Fatalf("disallowed dial address %s accepted", addr)
 		}
 	}
-	first, other := net.Pipe()
-	t.Cleanup(func() {
-		first.Close()
-		other.Close()
-	})
+	first := newTestPipe(t)
 	var dialed []string
-	dial = guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("140.82.112.3"), netip.MustParseAddr("140.82.113.4")}, nil
-	}, func(_ context.Context, _, addr string) (net.Conn, error) {
+	dial = guardedDial(staticLookup(netip.MustParseAddr("140.82.112.3"), netip.MustParseAddr("140.82.113.4")), func(_ context.Context, _, addr string) (net.Conn, error) {
 		dialed = append(dialed, addr)
 		return first, nil
 	}, false, false, false)
@@ -96,104 +104,97 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 
-	releaseDial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("185.199.108.133")}, nil
-	}, func(_ context.Context, _, addr string) (net.Conn, error) {
-		if addr != "185.199.108.133:443" {
-			t.Fatalf("dialed unexpected addr: %s", addr)
-		}
-		return first, nil
-	}, true, false, false)
-	for _, host := range []string{
-		"github.com:443",
-		"release-assets.githubusercontent.com:443",
-		"objects.githubusercontent.com:443",
+	for _, tc := range []struct {
+		name            string
+		allowRelease    bool
+		allowArchive    bool
+		allowLFS        bool
+		ip              netip.Addr
+		allowedHosts    []string
+		disallowedHosts []string
+		privateHost     string
+	}{
+		{
+			name:         "release",
+			allowRelease: true,
+			ip:           netip.MustParseAddr("185.199.108.133"),
+			allowedHosts: []string{
+				"github.com:443",
+				"release-assets.githubusercontent.com:443",
+				"objects.githubusercontent.com:443",
+			},
+			disallowedHosts: []string{
+				"codeload.github.com:443",
+				"raw.githubusercontent.com:443",
+				"api.github.com:443",
+				"release-assets.githubusercontent.com:80",
+			},
+			privateHost: "release-assets.githubusercontent.com:443",
+		},
+		{
+			name:         "archive",
+			allowArchive: true,
+			ip:           netip.MustParseAddr("140.82.121.10"),
+			allowedHosts: []string{
+				"github.com:443",
+				"codeload.github.com:443",
+			},
+			disallowedHosts: []string{
+				"release-assets.githubusercontent.com:443",
+				"codeload.github.com:80",
+			},
+		},
+		{
+			name:     "lfs",
+			allowLFS: true,
+			ip:       netip.MustParseAddr("185.199.108.133"),
+			allowedHosts: []string{
+				"github.com:443",
+				"objects.githubusercontent.com:443",
+				"github-cloud.s3.amazonaws.com:443",
+				"media.githubusercontent.com:443",
+			},
+			disallowedHosts: []string{
+				"release-assets.githubusercontent.com:443",
+				"codeload.github.com:443",
+				"raw.githubusercontent.com:443",
+				"api.github.com:443",
+				"objects.githubusercontent.com:80",
+				"github-cloud.s3.amazonaws.com:80",
+				"media.githubusercontent.com:80",
+			},
+			privateHost: "github-cloud.s3.amazonaws.com:443",
+		},
 	} {
-		conn, err := releaseDial(t.Context(), "tcp", host)
-		if err != nil || conn != first {
-			t.Fatalf("release dial %s: conn=%v err=%v", host, conn, err)
-		}
-	}
-	for _, host := range []string{
-		"codeload.github.com:443",
-		"raw.githubusercontent.com:443",
-		"api.github.com:443",
-		"release-assets.githubusercontent.com:80",
-	} {
-		if _, err := releaseDial(t.Context(), "tcp", host); err == nil {
-			t.Fatalf("disallowed release dial %s accepted", host)
-		}
-	}
-	privateReleaseDial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil
-	}, func(context.Context, string, string) (net.Conn, error) {
-		t.Fatal("unsafe private dial")
-		return nil, nil
-	}, true, false, false)
-	if _, err := privateReleaseDial(t.Context(), "tcp", "release-assets.githubusercontent.com:443"); err == nil {
-		t.Fatal("private IP for release-assets accepted")
-	}
-
-	archiveDial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("140.82.121.10")}, nil
-	}, func(_ context.Context, _, addr string) (net.Conn, error) {
-		if addr != "140.82.121.10:443" {
-			t.Fatalf("dialed unexpected addr: %s", addr)
-		}
-		return first, nil
-	}, false, true, false)
-	for _, host := range []string{"github.com:443", "codeload.github.com:443"} {
-		conn, err := archiveDial(t.Context(), "tcp", host)
-		if err != nil || conn != first {
-			t.Fatalf("archive dial %s: conn=%v err=%v", host, conn, err)
-		}
-	}
-	for _, host := range []string{"release-assets.githubusercontent.com:443", "codeload.github.com:80"} {
-		if _, err := archiveDial(t.Context(), "tcp", host); err == nil {
-			t.Fatalf("disallowed archive dial %s accepted", host)
-		}
-	}
-
-	lfsDial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("185.199.108.133")}, nil
-	}, func(_ context.Context, _, addr string) (net.Conn, error) {
-		if addr != "185.199.108.133:443" {
-			t.Fatalf("dialed unexpected addr: %s", addr)
-		}
-		return first, nil
-	}, false, false, true)
-	for _, host := range []string{
-		"github.com:443",
-		"objects.githubusercontent.com:443",
-		"github-cloud.s3.amazonaws.com:443",
-		"media.githubusercontent.com:443",
-	} {
-		conn, err := lfsDial(t.Context(), "tcp", host)
-		if err != nil || conn != first {
-			t.Fatalf("lfs dial %s: conn=%v err=%v", host, conn, err)
-		}
-	}
-	for _, host := range []string{
-		"release-assets.githubusercontent.com:443",
-		"codeload.github.com:443",
-		"raw.githubusercontent.com:443",
-		"api.github.com:443",
-		"objects.githubusercontent.com:80",
-		"github-cloud.s3.amazonaws.com:80",
-		"media.githubusercontent.com:80",
-	} {
-		if _, err := lfsDial(t.Context(), "tcp", host); err == nil {
-			t.Fatalf("disallowed lfs dial %s accepted", host)
-		}
-	}
-	privateLFSDial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil
-	}, func(context.Context, string, string) (net.Conn, error) {
-		t.Fatal("unsafe private lfs dial")
-		return nil, nil
-	}, false, false, true)
-	if _, err := privateLFSDial(t.Context(), "tcp", "github-cloud.s3.amazonaws.com:443"); err == nil {
-		t.Fatal("private IP for github-cloud.s3.amazonaws.com accepted")
+		t.Run(tc.name, func(t *testing.T) {
+			wantAddr := tc.ip.String() + ":443"
+			featureDial := guardedDial(staticLookup(tc.ip), func(_ context.Context, _, addr string) (net.Conn, error) {
+				if addr != wantAddr {
+					t.Fatalf("dialed unexpected addr: %s", addr)
+				}
+				return first, nil
+			}, tc.allowRelease, tc.allowArchive, tc.allowLFS)
+			for _, host := range tc.allowedHosts {
+				conn, err := featureDial(t.Context(), "tcp", host)
+				if err != nil || conn != first {
+					t.Fatalf("%s dial %s: conn=%v err=%v", tc.name, host, conn, err)
+				}
+			}
+			for _, host := range tc.disallowedHosts {
+				if _, err := featureDial(t.Context(), "tcp", host); err == nil {
+					t.Fatalf("disallowed %s dial %s accepted", tc.name, host)
+				}
+			}
+			if tc.privateHost != "" {
+				privateDial := guardedDial(staticLookup(netip.MustParseAddr("10.0.0.1")), func(context.Context, string, string) (net.Conn, error) {
+					t.Fatalf("unsafe private %s dial", tc.name)
+					return nil, nil
+				}, tc.allowRelease, tc.allowArchive, tc.allowLFS)
+				if _, err := privateDial(t.Context(), "tcp", tc.privateHost); err == nil {
+					t.Fatalf("private IP for %s accepted", tc.privateHost)
+				}
+			}
+		})
 	}
 }
 
@@ -272,20 +273,14 @@ func TestDialAttemptDeadline(t *testing.T) {
 }
 
 func TestGuardedDialStalledIPFailover(t *testing.T) {
-	first, other := net.Pipe()
-	t.Cleanup(func() {
-		first.Close()
-		other.Close()
-	})
+	first := newTestPipe(t)
 
 	v6 := netip.MustParseAddr("2606:50c0:8000::154")
 	v4 := netip.MustParseAddr("140.82.112.3")
 	var dialed []string
 	var attemptCtxs []context.Context
 
-	dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{v6, v4}, nil
-	}, func(ctx context.Context, _, addr string) (net.Conn, error) {
+	dial := guardedDial(staticLookup(v6, v4), func(ctx context.Context, _, addr string) (net.Conn, error) {
 		dialed = append(dialed, addr)
 		attemptCtxs = append(attemptCtxs, ctx)
 		if addr == "["+v6.String()+"]:443" {
@@ -326,20 +321,14 @@ func TestGuardedDialStalledIPFailover(t *testing.T) {
 }
 
 func TestGuardedDialInterleavesFamiliesOnFailover(t *testing.T) {
-	first, other := net.Pipe()
-	t.Cleanup(func() {
-		first.Close()
-		other.Close()
-	})
+	first := newTestPipe(t)
 
 	v6a := netip.MustParseAddr("2606:50c0:8000::154")
 	v6b := netip.MustParseAddr("2606:50c0:8001::154")
 	v4 := netip.MustParseAddr("140.82.112.3")
 	var dialed []string
 
-	dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{v6a, v6b, v4}, nil
-	}, func(ctx context.Context, _, addr string) (net.Conn, error) {
+	dial := guardedDial(staticLookup(v6a, v6b, v4), func(ctx context.Context, _, addr string) (net.Conn, error) {
 		dialed = append(dialed, addr)
 		if strings.HasPrefix(addr, "[") {
 			<-ctx.Done()
@@ -368,9 +357,7 @@ func TestGuardedDialStopsOnOuterContextCancel(t *testing.T) {
 	t.Run("canceled_during_first_dial", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		var dialed []string
-		dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-			return []netip.Addr{v4a, v4b}, nil
-		}, func(_ context.Context, _, addr string) (net.Conn, error) {
+		dial := guardedDial(staticLookup(v4a, v4b), func(_ context.Context, _, addr string) (net.Conn, error) {
 			dialed = append(dialed, addr)
 			cancel()
 			return nil, context.Canceled
@@ -389,9 +376,7 @@ func TestGuardedDialStopsOnOuterContextCancel(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		called := 0
-		dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-			return []netip.Addr{v4a, v4b}, nil
-		}, func(context.Context, string, string) (net.Conn, error) {
+		dial := guardedDial(staticLookup(v4a, v4b), func(context.Context, string, string) (net.Conn, error) {
 			called++
 			return nil, errors.New("should not be called")
 		}, false, false, false)
@@ -413,9 +398,7 @@ func TestGuardedDialAllFailWrapsError(t *testing.T) {
 	errSecond := errors.New("second failed")
 	var dialed []string
 
-	dial := guardedDial(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{v4a, v4b}, nil
-	}, func(_ context.Context, _, addr string) (net.Conn, error) {
+	dial := guardedDial(staticLookup(v4a, v4b), func(_ context.Context, _, addr string) (net.Conn, error) {
 		dialed = append(dialed, addr)
 		if addr == v4a.String()+":443" {
 			return nil, errFirst
