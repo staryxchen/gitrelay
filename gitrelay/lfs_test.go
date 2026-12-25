@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -611,6 +612,175 @@ func TestLFSBatchResponseFailClosed(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadGateway {
 			t.Fatalf("status=%d, want 502", rec.Code)
+		}
+	})
+}
+
+func TestRewriteLFSBatchResponse(t *testing.T) {
+	const (
+		relayHost = "relay.example.com"
+		validHref = "https://objects.githubusercontent.com/lfs/obj1?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=sig1"
+	)
+
+	t.Run("rewrites_href_preserves_unknown_keys_and_unescaped_ampersand", func(t *testing.T) {
+		input := `{
+			"transfer":"basic",
+			"root_extra":{"nested":true},
+			"objects":[
+				{
+					"oid":"oid1",
+					"size":42,
+					"obj_extra":[1,2,3],
+					"actions":{
+						"actions_extra":"keep-me",
+						"verify":{"href":"https://github.com/o/r.git/info/lfs/verify"},
+						"download":{
+							"href":"` + validHref + `",
+							"header":{"Accept":"application/octet-stream"},
+							"expires_in":3600,
+							"download_extra":"preserve-me"
+						}
+					}
+				},
+				{"oid":"oid2","size":10,"obj_untouched":true},
+				{"oid":"oid3","size":11,"actions": null },
+				{"oid":"oid4","size":12,"actions":{"verify":{"href":"https://example.com/v"}}},
+				{"oid":"oid5","size":13,"actions":{"download": null ,"keep":"yes"}}
+			]
+		}`
+
+		got, err := rewriteLFSBatchResponse(relayHost, []byte(input))
+		if err != nil {
+			t.Fatalf("rewriteLFSBatchResponse error = %v", err)
+		}
+
+		wantHref := "https://" + relayHost + "/" + validHref
+		if !bytes.Contains(got, []byte(`"href":"`+wantHref+`"`)) {
+			t.Fatalf("rewritten JSON missing unescaped href %q:\n%s", wantHref, string(got))
+		}
+		if bytes.Contains(got, []byte(`\u0026`)) {
+			t.Fatalf("rewritten JSON escaped '&' as \\u0026:\n%s", string(got))
+		}
+
+		var root map[string]any
+		if err := json.Unmarshal(got, &root); err != nil {
+			t.Fatalf("unmarshal rewritten output: %v", err)
+		}
+		rootExtra, ok := root["root_extra"].(map[string]any)
+		if !ok || rootExtra["nested"] != true {
+			t.Fatalf("root_extra not preserved: %#v", root["root_extra"])
+		}
+
+		objs, ok := root["objects"].([]any)
+		if !ok || len(objs) != 5 {
+			t.Fatalf("unexpected objects: %#v", root["objects"])
+		}
+
+		obj0 := objs[0].(map[string]any)
+		if objExtra, ok := obj0["obj_extra"].([]any); !ok || len(objExtra) != 3 {
+			t.Fatalf("obj_extra not preserved: %#v", obj0["obj_extra"])
+		}
+		actions0 := obj0["actions"].(map[string]any)
+		if actions0["actions_extra"] != "keep-me" {
+			t.Fatalf("actions_extra not preserved: %#v", actions0["actions_extra"])
+		}
+		if verify0, ok := actions0["verify"].(map[string]any); !ok || verify0["href"] != "https://github.com/o/r.git/info/lfs/verify" {
+			t.Fatalf("actions.verify not preserved: %#v", actions0["verify"])
+		}
+		download0 := actions0["download"].(map[string]any)
+		if download0["href"] != wantHref {
+			t.Fatalf("download.href = %q, want %q", download0["href"], wantHref)
+		}
+		if download0["download_extra"] != "preserve-me" {
+			t.Fatalf("download_extra not preserved: %#v", download0["download_extra"])
+		}
+
+		// Untouched objects (absent or null actions/download) remain intact.
+		obj1 := objs[1].(map[string]any)
+		if obj1["oid"] != "oid2" || obj1["obj_untouched"] != true {
+			t.Fatalf("obj1 altered: %#v", obj1)
+		}
+		obj2 := objs[2].(map[string]any)
+		if obj2["oid"] != "oid3" || obj2["actions"] != nil {
+			t.Fatalf("obj2 altered: %#v", obj2)
+		}
+		obj3 := objs[3].(map[string]any)
+		if actions3, ok := obj3["actions"].(map[string]any); !ok || actions3["verify"] == nil {
+			t.Fatalf("obj3 altered: %#v", obj3)
+		}
+		obj4 := objs[4].(map[string]any)
+		if actions4, ok := obj4["actions"].(map[string]any); !ok || actions4["download"] != nil || actions4["keep"] != "yes" {
+			t.Fatalf("obj4 altered: %#v", obj4)
+		}
+	})
+
+	t.Run("absent_or_null_objects", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"absent_objects", `{"transfer":"basic","extra":"a&b"}`},
+			{"null_objects", `{"transfer":"basic","objects":null,"extra":"a&b"}`},
+			{"null_objects_with_spaces", `{"transfer":"basic","objects":  null  ,"extra":"a&b"}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := rewriteLFSBatchResponse(relayHost, []byte(tc.body))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !bytes.Contains(got, []byte(`"extra":"a&b"`)) {
+					t.Fatalf("expected unescaped extra field in %s", string(got))
+				}
+			})
+		}
+	})
+
+	t.Run("invalid_response_structure", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"malformed_json", `{not json`},
+			{"null_root", `null`},
+			{"array_root", `[]`},
+			{"string_root", `"hello"`},
+			{"objects_not_array", `{"objects":{}}`},
+			{"object_is_null", `{"objects":[null]}`},
+			{"object_not_object", `{"objects":["bad"]}`},
+			{"actions_not_object", `{"objects":[{"oid":"1","actions":[]}]}`},
+			{"download_not_object", `{"objects":[{"oid":"1","actions":{"download":"bad"}}]}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := rewriteLFSBatchResponse(relayHost, []byte(tc.body))
+				if !errors.Is(err, errInvalidLFSResponse) {
+					t.Fatalf("err = %v, want %v", err, errInvalidLFSResponse)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid_href", func(t *testing.T) {
+		cases := []struct {
+			name string
+			host string
+			body string
+		}{
+			{"missing_href", relayHost, `{"objects":[{"oid":"1","actions":{"download":{"expires_in":60}}}]}`},
+			{"null_href", relayHost, `{"objects":[{"oid":"1","actions":{"download":{"href":null}}}]}`},
+			{"non_string_href_number", relayHost, `{"objects":[{"oid":"1","actions":{"download":{"href":123}}}]}`},
+			{"non_string_href_object", relayHost, `{"objects":[{"oid":"1","actions":{"download":{"href":{}}}}]}`},
+			{"disallowed_href_host", relayHost, `{"objects":[{"oid":"1","actions":{"download":{"href":"https://evil.example/lfs/obj"}}}]}`},
+			{"invalid_request_host", "bad host", `{"objects":[{"oid":"1","actions":{"download":{"href":"` + validHref + `"}}}]}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := rewriteLFSBatchResponse(tc.host, []byte(tc.body))
+				if !errors.Is(err, errInvalidLFSHref) {
+					t.Fatalf("err = %v, want %v", err, errInvalidLFSHref)
+				}
+			})
 		}
 	})
 }

@@ -75,13 +75,46 @@ func marshalJSONNoEscape(v any) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-func rewriteLFSBatchResponse(requestHost string, body []byte) ([]byte, error) {
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(body, &root); err != nil || root == nil {
+func unmarshalJSONObject(data []byte) (map[string]json.RawMessage, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil || obj == nil {
 		return nil, errInvalidLFSResponse
 	}
-	rawObjects, ok := root["objects"]
-	if !ok || bytes.Equal(bytes.TrimSpace(rawObjects), []byte("null")) {
+	return obj, nil
+}
+
+func lookupNonNullJSONField(obj map[string]json.RawMessage, key string) (json.RawMessage, bool) {
+	raw, ok := obj[key]
+	if !ok || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, false
+	}
+	return raw, true
+}
+
+func marshalLFSJSON(v any) (json.RawMessage, error) {
+	encoded, err := marshalJSONNoEscape(v)
+	if err != nil {
+		return nil, errInvalidLFSResponse
+	}
+	return encoded, nil
+}
+
+func setJSONField(obj map[string]json.RawMessage, key string, v any) error {
+	encoded, err := marshalLFSJSON(v)
+	if err != nil {
+		return err
+	}
+	obj[key] = encoded
+	return nil
+}
+
+func rewriteLFSBatchResponse(requestHost string, body []byte) ([]byte, error) {
+	root, err := unmarshalJSONObject(body)
+	if err != nil {
+		return nil, err
+	}
+	rawObjects, ok := lookupNonNullJSONField(root, "objects")
+	if !ok {
 		return marshalJSONNoEscape(root)
 	}
 	var objects []json.RawMessage
@@ -89,25 +122,25 @@ func rewriteLFSBatchResponse(requestHost string, body []byte) ([]byte, error) {
 		return nil, errInvalidLFSResponse
 	}
 	for i, rawObj := range objects {
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(rawObj, &obj); err != nil || obj == nil {
-			return nil, errInvalidLFSResponse
+		obj, err := unmarshalJSONObject(rawObj)
+		if err != nil {
+			return nil, err
 		}
-		rawActions, ok := obj["actions"]
-		if !ok || bytes.Equal(bytes.TrimSpace(rawActions), []byte("null")) {
+		rawActions, ok := lookupNonNullJSONField(obj, "actions")
+		if !ok {
 			continue
 		}
-		var actions map[string]json.RawMessage
-		if err := json.Unmarshal(rawActions, &actions); err != nil || actions == nil {
-			return nil, errInvalidLFSResponse
+		actions, err := unmarshalJSONObject(rawActions)
+		if err != nil {
+			return nil, err
 		}
-		rawDownload, ok := actions["download"]
-		if !ok || bytes.Equal(bytes.TrimSpace(rawDownload), []byte("null")) {
+		rawDownload, ok := lookupNonNullJSONField(actions, "download")
+		if !ok {
 			continue
 		}
-		var download map[string]json.RawMessage
-		if err := json.Unmarshal(rawDownload, &download); err != nil || download == nil {
-			return nil, errInvalidLFSResponse
+		download, err := unmarshalJSONObject(rawDownload)
+		if err != nil {
+			return nil, err
 		}
 		rawHref, ok := download["href"]
 		if !ok {
@@ -121,31 +154,23 @@ func rewriteLFSBatchResponse(requestHost string, body []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		encodedHref, err := marshalJSONNoEscape(rewritten)
-		if err != nil {
-			return nil, errInvalidLFSResponse
+		if err := setJSONField(download, "href", rewritten); err != nil {
+			return nil, err
 		}
-		download["href"] = encodedHref
-		encodedDownload, err := marshalJSONNoEscape(download)
-		if err != nil {
-			return nil, errInvalidLFSResponse
+		if err := setJSONField(actions, "download", download); err != nil {
+			return nil, err
 		}
-		actions["download"] = encodedDownload
-		encodedActions, err := marshalJSONNoEscape(actions)
-		if err != nil {
-			return nil, errInvalidLFSResponse
+		if err := setJSONField(obj, "actions", actions); err != nil {
+			return nil, err
 		}
-		obj["actions"] = encodedActions
-		encodedObj, err := marshalJSONNoEscape(obj)
+		encodedObj, err := marshalLFSJSON(obj)
 		if err != nil {
-			return nil, errInvalidLFSResponse
+			return nil, err
 		}
 		objects[i] = encodedObj
 	}
-	encodedObjects, err := marshalJSONNoEscape(objects)
-	if err != nil {
-		return nil, errInvalidLFSResponse
+	if err := setJSONField(root, "objects", objects); err != nil {
+		return nil, err
 	}
-	root["objects"] = encodedObjects
 	return marshalJSONNoEscape(root)
 }
