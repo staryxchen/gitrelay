@@ -34,15 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-go
-      - name: Check gofmt
-        run: |
-          set -euo pipefail
-          unformatted="$(gofmt -l .)"
-          if [[ -n "$unformatted" ]]; then
-            echo "error: gofmt found unformatted Go files:" >&2
-            gofmt -d . >&2 || true
-            exit 1
-          fi
+      - run: gofmt -d .
       - run: go vet ./...
       - run: test -x "$(git --exec-path)/git-http-backend"
       - run: go test -race -count=1 ./...
