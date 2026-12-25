@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -792,4 +794,180 @@ func mustJSONString(t *testing.T, s string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
+	t.Run("errors", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			body    string
+			wantErr error
+		}{
+			{"empty_body", "", errInvalidLFSResponse},
+			{"root_null", "null", errInvalidLFSResponse},
+			{"root_array", "[]", errInvalidLFSResponse},
+			{"trailing_object", `{"objects":[]}{}`, errInvalidLFSResponse},
+			{"trailing_null", `{"objects":[]} null`, errInvalidLFSResponse},
+			{"trailing_garbage", `{"objects":[]} garbage`, errInvalidLFSResponse},
+			{"objects_wrong_type", `{"objects":{}}`, errInvalidLFSResponse},
+			{"object_null", `{"objects":[null]}`, errInvalidLFSResponse},
+			{"object_wrong_type", `{"objects":["not-an-object"]}`, errInvalidLFSResponse},
+			{"actions_wrong_type", `{"objects":[{"oid":"o1","size":1,"actions":[]}]}`, errInvalidLFSResponse},
+			{"download_wrong_type", `{"objects":[{"oid":"o1","size":1,"actions":{"download":"bad"}}]}`, errInvalidLFSResponse},
+			{"missing_href", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"expires_in":60}}}]}`, errInvalidLFSHref},
+			{"null_href", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":null}}}]}`, errInvalidLFSHref},
+			{"non_string_href_number", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":123}}}]}`, errInvalidLFSHref},
+			{"non_string_href_object", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":{}}}}]}`, errInvalidLFSHref},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := rewriteLFSBatchResponse("relay.example.com", []byte(tc.body))
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err=%v (got=%q), want %v", err, string(got), tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("passthrough_missing_or_null_optional_containers", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"missing_objects", `{"transfer":"basic"}`},
+			{"null_objects", `{"transfer":"basic","objects":null}`},
+			{"trailing_whitespace", "{\"transfer\":\"basic\",\"objects\":[]} \n\t"},
+			{"missing_actions", `{"objects":[{"oid":"o1","size":1}]}`},
+			{"null_actions", `{"objects":[{"oid":"o1","size":1,"actions":null}]}`},
+			{"missing_download", `{"objects":[{"oid":"o1","size":1,"actions":{"verify":{"href":"https://example.com/v"}}}]}`},
+			{"null_download", `{"objects":[{"oid":"o1","size":1,"actions":{"download":null}}]}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := rewriteLFSBatchResponse("relay.example.com", []byte(tc.body))
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !json.Valid(got) {
+					t.Fatalf("output is not valid JSON: %s", string(got))
+				}
+			})
+		}
+	})
+
+	t.Run("preserves_unknown_fields_unescaped_ampersands_and_64bit_sizes", func(t *testing.T) {
+		const (
+			largeSize1 = int64(9007199254740993)    // 2^53 + 1, loses precision in float64
+			largeSize2 = int64(9223372036854775807) // math.MaxInt64
+			rawHref    = "https://objects.githubusercontent.com/lfs/obj1?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc123&X-Amz-Expires=300"
+		)
+		input := fmt.Sprintf(
+			`{"transfer":"basic","custom_root":{"k":"v"},"objects":[`+
+				`{"oid":"oid1","size":%d,"custom_obj":true,"actions":{"verify":{"href":"https://github.com/verify"},"download":{"href":%q,"expires_in":3600,"custom_dl":"keep"}}},`+
+				`{"oid":"oid2","size":%d,"error":{"code":404,"message":"missing"}}`+
+				`]}`,
+			largeSize1, rawHref, largeSize2,
+		)
+
+		out, err := rewriteLFSBatchResponse("relay.example.com", []byte(input))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		// Presigned query strings must stay HTML-unescaped (no \u0026).
+		if bytes.Contains(out, []byte(`\u0026`)) {
+			t.Fatalf("output HTML-escaped '&': %s", string(out))
+		}
+		wantHref := "https://relay.example.com/" + rawHref
+		if !strings.Contains(string(out), `"`+wantHref+`"`) {
+			t.Fatalf("rewritten href %q not found unescaped in output: %s", wantHref, string(out))
+		}
+
+		// 64-bit integer sizes must remain exact without float64 rounding.
+		if !strings.Contains(string(out), strconv.FormatInt(largeSize1, 10)) ||
+			!strings.Contains(string(out), strconv.FormatInt(largeSize2, 10)) {
+			t.Fatalf("64-bit sizes not preserved verbatim in output: %s", string(out))
+		}
+
+		dec := json.NewDecoder(bytes.NewReader(out))
+		dec.UseNumber()
+		var parsed struct {
+			Transfer   string            `json:"transfer"`
+			CustomRoot map[string]string `json:"custom_root"`
+			Objects    []struct {
+				OID       string `json:"oid"`
+				Size      int64  `json:"size"`
+				CustomObj bool   `json:"custom_obj"`
+				Actions   *struct {
+					Verify *struct {
+						Href string `json:"href"`
+					} `json:"verify"`
+					Download *struct {
+						Href      string `json:"href"`
+						ExpiresIn int    `json:"expires_in"`
+						CustomDL  string `json:"custom_dl"`
+					} `json:"download"`
+				} `json:"actions"`
+				Error *struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			} `json:"objects"`
+		}
+		if err := dec.Decode(&parsed); err != nil {
+			t.Fatalf("decode rewritten JSON: %v", err)
+		}
+		if parsed.Transfer != "basic" || parsed.CustomRoot["k"] != "v" || len(parsed.Objects) != 2 {
+			t.Fatalf("unexpected root fields: %+v", parsed)
+		}
+		obj0 := parsed.Objects[0]
+		if obj0.Size != largeSize1 || !obj0.CustomObj ||
+			obj0.Actions == nil || obj0.Actions.Verify == nil || obj0.Actions.Verify.Href != "https://github.com/verify" ||
+			obj0.Actions.Download == nil || obj0.Actions.Download.Href != wantHref ||
+			obj0.Actions.Download.ExpiresIn != 3600 || obj0.Actions.Download.CustomDL != "keep" {
+			t.Fatalf("unexpected object[0]: %+v", obj0)
+		}
+		obj1 := parsed.Objects[1]
+		if obj1.Size != largeSize2 || obj1.Error == nil || obj1.Error.Code != 404 || obj1.Error.Message != "missing" {
+			t.Fatalf("unexpected object[1]: %+v", obj1)
+		}
+	})
+}
+
+func makeLFSBatchPayload(n int) []byte {
+	var b bytes.Buffer
+	b.Grow(n * 320)
+	b.WriteString(`{"transfer":"basic","hash_algo":"sha256","objects":[`)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(
+			&b,
+			`{"oid":"%064x","size":%d,"authenticated":true,"actions":{"download":{"href":"https://objects.githubusercontent.com/github-production-lfs-object-1/%064x?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE&X-Amz-Date=20260101T000000Z&X-Amz-Expires=300&X-Amz-Signature=%064x","header":{"Accept":"application/octet-stream"},"expires_in":300}}}`,
+			i, 1024+i, i, i,
+		)
+	}
+	b.WriteString(`]}`)
+	return b.Bytes()
+}
+
+func BenchmarkRewriteLFSBatchResponse(b *testing.B) {
+	for _, n := range []int{10, 100, 1000, 5000} {
+		body := makeLFSBatchPayload(n)
+		b.Run(fmt.Sprintf("objects=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			b.ResetTimer()
+			for range b.N {
+				out, err := rewriteLFSBatchResponse("relay.example.com", body)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(out) == 0 {
+					b.Fatal("empty output")
+				}
+			}
+		})
+	}
 }

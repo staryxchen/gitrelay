@@ -712,6 +712,136 @@ func TestIsValidOwnerAndRepo(t *testing.T) {
 	}
 }
 
+func TestIsSafeHTTPSURL(t *testing.T) {
+	tests := []struct {
+		name string
+		u    *url.URL
+		want bool
+	}{
+		{
+			name: "nil_url",
+			u:    nil,
+			want: false,
+		},
+		{
+			name: "valid_lowercase_https",
+			u: &url.URL{
+				Scheme:   "https",
+				Host:     "github.com",
+				Path:     "/o/r.git/info/refs",
+				RawQuery: "service=git-upload-pack",
+			},
+			want: true,
+		},
+		{
+			name: "valid_uppercase_https",
+			u: &url.URL{
+				Scheme: "HTTPS",
+				Host:   "github.com",
+				Path:   "/o/r.git/info/refs",
+			},
+			want: true,
+		},
+		{
+			name: "valid_mixed_case_https",
+			u: &url.URL{
+				Scheme: "HtTpS",
+				Host:   "github.com",
+				Path:   "/o/r.git/info/refs",
+			},
+			want: true,
+		},
+		{
+			name: "http_scheme",
+			u: &url.URL{
+				Scheme: "http",
+				Host:   "github.com",
+				Path:   "/o/r.git/info/refs",
+			},
+			want: false,
+		},
+		{
+			name: "empty_scheme",
+			u: &url.URL{
+				Host: "github.com",
+				Path: "/o/r.git/info/refs",
+			},
+			want: false,
+		},
+		{
+			name: "opaque_url",
+			u: &url.URL{
+				Scheme: "https",
+				Opaque: "github.com/o/r.git/info/refs",
+			},
+			want: false,
+		},
+		{
+			name: "userinfo_present",
+			u: &url.URL{
+				Scheme: "https",
+				User:   url.User("alice"),
+				Host:   "github.com",
+				Path:   "/o/r.git/info/refs",
+			},
+			want: false,
+		},
+		{
+			name: "fragment_present",
+			u: &url.URL{
+				Scheme:   "https",
+				Host:     "github.com",
+				Path:     "/o/r.git/info/refs",
+				Fragment: "section",
+			},
+			want: false,
+		},
+		{
+			name: "path_backslash",
+			u: &url.URL{
+				Scheme: "https",
+				Host:   "github.com",
+				Path:   "/o/r\\info/refs",
+			},
+			want: false,
+		},
+		{
+			name: "path_nul",
+			u: &url.URL{
+				Scheme: "https",
+				Host:   "github.com",
+				Path:   "/o/r\x00/info/refs",
+			},
+			want: false,
+		},
+		{
+			name: "path_cr",
+			u: &url.URL{
+				Scheme: "https",
+				Host:   "github.com",
+				Path:   "/o/r\r/info/refs",
+			},
+			want: false,
+		},
+		{
+			name: "path_lf",
+			u: &url.URL{
+				Scheme: "https",
+				Host:   "github.com",
+				Path:   "/o/r\n/info/refs",
+			},
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isSafeHTTPSURL(tt.u); got != tt.want {
+				t.Fatalf("isSafeHTTPSURL(%#v) = %v, want %v", tt.u, got, tt.want)
+			}
+		})
+	}
+}
+
 func BenchmarkParseTargetInfoRefs(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {

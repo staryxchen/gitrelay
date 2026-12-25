@@ -276,12 +276,7 @@ http_probe() {
 }
 
 http_status() {
-  local extra_args=()
-  while (( $# > 1 )); do
-    extra_args+=("$1")
-    shift
-  done
-  http_probe /dev/null /dev/null "$1" ${extra_args[@]+"${extra_args[@]}"}
+  http_probe /dev/null /dev/null "$1"
   printf '%s' "$probe_code"
 }
 
