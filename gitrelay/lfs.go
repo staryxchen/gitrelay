@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net/url"
 	"strings"
@@ -65,8 +66,11 @@ func rewriteLFSDownloadHref(requestHost, rawHref string) (string, error) {
 	return "https://" + requestHost + "/" + u.String(), nil
 }
 
-func marshalJSONNoEscape(v any) ([]byte, error) {
+func marshalJSONNoEscape(v any, capHint int) ([]byte, error) {
 	var buf bytes.Buffer
+	if capHint > 0 {
+		buf.Grow(capHint)
+	}
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
@@ -76,76 +80,62 @@ func marshalJSONNoEscape(v any) ([]byte, error) {
 }
 
 func rewriteLFSBatchResponse(requestHost string, body []byte) ([]byte, error) {
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(body, &root); err != nil || root == nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var root map[string]any
+	if err := dec.Decode(&root); err != nil || root == nil {
+		return nil, errInvalidLFSResponse
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return nil, errInvalidLFSResponse
 	}
 	rawObjects, ok := root["objects"]
-	if !ok || bytes.Equal(bytes.TrimSpace(rawObjects), []byte("null")) {
-		return marshalJSONNoEscape(root)
+	if !ok || rawObjects == nil {
+		return marshalJSONNoEscape(root, len(body)+1)
 	}
-	var objects []json.RawMessage
-	if err := json.Unmarshal(rawObjects, &objects); err != nil {
+	objects, ok := rawObjects.([]any)
+	if !ok {
 		return nil, errInvalidLFSResponse
 	}
-	for i, rawObj := range objects {
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(rawObj, &obj); err != nil || obj == nil {
+	extraBytes := 0
+	for _, rawObj := range objects {
+		obj, ok := rawObj.(map[string]any)
+		if !ok || obj == nil {
 			return nil, errInvalidLFSResponse
 		}
 		rawActions, ok := obj["actions"]
-		if !ok || bytes.Equal(bytes.TrimSpace(rawActions), []byte("null")) {
+		if !ok || rawActions == nil {
 			continue
 		}
-		var actions map[string]json.RawMessage
-		if err := json.Unmarshal(rawActions, &actions); err != nil || actions == nil {
+		actions, ok := rawActions.(map[string]any)
+		if !ok {
 			return nil, errInvalidLFSResponse
 		}
 		rawDownload, ok := actions["download"]
-		if !ok || bytes.Equal(bytes.TrimSpace(rawDownload), []byte("null")) {
+		if !ok || rawDownload == nil {
 			continue
 		}
-		var download map[string]json.RawMessage
-		if err := json.Unmarshal(rawDownload, &download); err != nil || download == nil {
+		download, ok := rawDownload.(map[string]any)
+		if !ok {
 			return nil, errInvalidLFSResponse
 		}
 		rawHref, ok := download["href"]
 		if !ok {
 			return nil, errInvalidLFSHref
 		}
-		var href string
-		if err := json.Unmarshal(rawHref, &href); err != nil {
+		href, ok := rawHref.(string)
+		if !ok {
 			return nil, errInvalidLFSHref
 		}
 		rewritten, err := rewriteLFSDownloadHref(requestHost, href)
 		if err != nil {
 			return nil, err
 		}
-		encodedHref, err := marshalJSONNoEscape(rewritten)
-		if err != nil {
-			return nil, errInvalidLFSResponse
+		download["href"] = rewritten
+		if delta := len(rewritten) - len(href); delta > 0 {
+			extraBytes += delta
 		}
-		download["href"] = encodedHref
-		encodedDownload, err := marshalJSONNoEscape(download)
-		if err != nil {
-			return nil, errInvalidLFSResponse
-		}
-		actions["download"] = encodedDownload
-		encodedActions, err := marshalJSONNoEscape(actions)
-		if err != nil {
-			return nil, errInvalidLFSResponse
-		}
-		obj["actions"] = encodedActions
-		encodedObj, err := marshalJSONNoEscape(obj)
-		if err != nil {
-			return nil, errInvalidLFSResponse
-		}
-		objects[i] = encodedObj
 	}
-	encodedObjects, err := marshalJSONNoEscape(objects)
-	if err != nil {
-		return nil, errInvalidLFSResponse
-	}
-	root["objects"] = encodedObjects
-	return marshalJSONNoEscape(root)
+	return marshalJSONNoEscape(root, len(body)+extraBytes+1)
 }
