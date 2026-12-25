@@ -54,7 +54,7 @@ git config core.hooksPath .githooks
 本地检查与 `.github/workflows/ci.yml` 的对应关系：
 
 - `./scripts/check.sh --fast`：执行 `gofmt -l .`（失败时输出 `gofmt -d .`）、`go vet ./...`、`bash -n`（`scripts/*.sh` 与 `.githooks/*`），对应 `test` 与 `build` job 中的快速静态检查。
-- `./scripts/check.sh`：在上述快速检查基础上继续执行 `go test -race -count=1 ./...` 与 Linux 静态构建，覆盖 `test` 与 `build` job 的核心验证。
+- `./scripts/check.sh`：在上述快速检查基础上继续执行 `go test -race -count=1 ./...`、`./scripts/test-ops.sh` 与 Linux 静态构建，覆盖 `test` 与 `build` job 的核心验证。
 - 额外 CI 静态检查：`shellcheck scripts/*.sh`、`actionlint`（`build` job）以及 `govulncheck`（`vulncheck` job）。
 
 ### 单元测试、竞态检测与静态构建
@@ -67,6 +67,7 @@ go vet ./...
 go test -race -count=1 ./...
 bash -n scripts/*.sh
 shellcheck scripts/*.sh
+./scripts/test-ops.sh
 go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o bin/gitrelay ./gitrelay
 ```
