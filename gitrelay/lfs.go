@@ -57,9 +57,7 @@ func rewriteLFSDownloadHref(requestHost, rawHref string) (string, error) {
 	if err != nil {
 		return "", errInvalidLFSHref
 	}
-	if u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
-		u.Fragment != "" || strings.ContainsAny(u.Path, "\\\x00\r\n") ||
-		!isLFSStorageHost(u.Host) || !hasSafeAssetPath(u) {
+	if !isSafeHTTPSURL(u) || !isLFSStorageHost(u.Host) || !hasSafeAssetPath(u) {
 		return "", errInvalidLFSHref
 	}
 	return "https://" + requestHost + "/" + u.String(), nil
