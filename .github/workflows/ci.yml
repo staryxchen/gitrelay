@@ -78,6 +78,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
       - uses: ./.github/actions/setup-go
+        with:
+          restore-cache-from: test
       - run: test -x "$(git --exec-path)/git-http-backend"
       - name: Measure head coverage
         run: |
