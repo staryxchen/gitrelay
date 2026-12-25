@@ -614,14 +614,42 @@ cmd_allow_modify() {
     return 1
   fi
 
+  local caddy_op="reload"
   if [[ "$do_restart" == true ]]; then
-    "$SYSTEMCTL_CMD" restart caddy
-  else
-    "$SYSTEMCTL_CMD" reload caddy
+    caddy_op="restart"
   fi
 
-  if ! "$SYSTEMCTL_CMD" is-active --quiet caddy; then
-    echo "error: caddy is not active after reload/restart" >&2
+  local reload_err=""
+  if ! "$SYSTEMCTL_CMD" "$caddy_op" caddy; then
+    reload_err="systemctl ${caddy_op} caddy failed"
+  elif ! "$SYSTEMCTL_CMD" is-active --quiet caddy; then
+    reload_err="caddy is not active after ${caddy_op}"
+  fi
+
+  if [[ -n "$reload_err" ]]; then
+    echo "warn: ${reload_err}; rolling back ${CADDYFILE_PATH} from ${backup_file}" >&2
+    local restored=false
+    local recovered=false
+    if cp -p "$backup_file" "$CADDYFILE_PATH"; then
+      restored=true
+      if [[ "$do_restart" == true ]]; then
+        if "$SYSTEMCTL_CMD" restart caddy && "$SYSTEMCTL_CMD" is-active --quiet caddy; then
+          recovered=true
+        fi
+      else
+        if { "$SYSTEMCTL_CMD" reload caddy || "$SYSTEMCTL_CMD" restart caddy; } \
+          && "$SYSTEMCTL_CMD" is-active --quiet caddy; then
+          recovered=true
+        fi
+      fi
+    fi
+    if [[ "$recovered" == true ]]; then
+      echo "error: ${reload_err}; restored ${backup_file} and caddy recovered" >&2
+    elif [[ "$restored" == true ]]; then
+      echo "error: ${reload_err}; restored ${backup_file} but caddy recovery failed; manual intervention required" >&2
+    else
+      echo "error: ${reload_err}; failed to restore ${backup_file} and recover caddy; manual intervention required" >&2
+    fi
     return 1
   fi
 
@@ -1043,6 +1071,7 @@ cmd_upgrade() {
     if [[ -n "$tmp_dir" ]]; then
       rm -rf "$tmp_dir"
     fi
+    release_ops_lock
     trap - RETURN
   }
   trap cleanup_upgrade RETURN
@@ -1077,6 +1106,22 @@ cmd_upgrade() {
   if ! new_version="$(read_binary_version "${tmp_dir}/${bin_name}" true)"; then
     echo "error: downloaded binary failed --version check: ${new_version}" >&2
     return 1
+  fi
+
+  local bin_dir
+  bin_dir="$(dirname "$BIN_PATH")"
+  mkdir -p "$bin_dir"
+
+  if ! acquire_ops_lock "${BIN_PATH}.ops.lock"; then
+    return 1
+  fi
+
+  if [[ -f "$BIN_PATH" ]]; then
+    local current_version=""
+    if current_version="$(read_binary_version "$BIN_PATH")" && [[ "$current_version" == "$new_version" ]]; then
+      printf 'unchanged: %s already at %s\n' "$BIN_PATH" "$new_version"
+      return 0
+    fi
   fi
 
   local backup_path="${BIN_PATH}.bak"
@@ -1124,13 +1169,31 @@ cmd_upgrade() {
 
 cmd_rollback() {
   local backup_path="${BIN_PATH}.bak"
-  if [[ ! -f "$backup_path" || ! -r "$backup_path" ]]; then
+
+  local listen_addr
+  if ! listen_addr="$(resolve_validated_listen_addr)"; then
+    return 1
+  fi
+
+  local bin_dir
+  bin_dir="$(dirname "$BIN_PATH")"
+  if [[ ! -d "$bin_dir" ]]; then
     echo "error: backup binary not found or not readable: ${backup_path}" >&2
     return 1
   fi
 
-  local listen_addr
-  if ! listen_addr="$(resolve_validated_listen_addr)"; then
+  cleanup_rollback() {
+    release_ops_lock
+    trap - RETURN
+  }
+  trap cleanup_rollback RETURN
+
+  if ! acquire_ops_lock "${BIN_PATH}.ops.lock"; then
+    return 1
+  fi
+
+  if [[ ! -f "$backup_path" || ! -r "$backup_path" ]]; then
+    echo "error: backup binary not found or not readable: ${backup_path}" >&2
     return 1
   fi
 
@@ -1481,8 +1544,8 @@ cmd_feature_modify() {
 
   local state_line
   state_line="$(read_env_feature_state "$ENV_FILE")"
-  local cur_auth cur_push cur_rel cur_arc _s1 _s2 _s3 _s4 _s5 _cur_pmax
-  IFS='|' read -r cur_auth cur_push cur_rel cur_arc _s1 _s2 _s3 _s4 _s5 _cur_pmax <<< "$state_line"
+  local cur_auth cur_push cur_rel cur_arc _s1 _s2 _s3 _s4 _s5 cur_pmax
+  IFS='|' read -r cur_auth cur_push cur_rel cur_arc _s1 _s2 _s3 _s4 _s5 cur_pmax <<< "$state_line"
 
   local target_val="false"
   if [[ "$action" == "enable" ]]; then
@@ -1525,6 +1588,19 @@ cmd_feature_modify() {
 
   if [[ -n "$push_max_bytes" ]]; then
     kv_spec="${kv_spec}"$'\n'"GIT_PUSH_MAX_BYTES=${push_max_bytes}"
+  fi
+
+  if [[ "$exp_auth" == "$cur_auth" \
+    && "$exp_push" == "$cur_push" \
+    && "$exp_rel" == "$cur_rel" \
+    && "$exp_arc" == "$cur_arc" ]] \
+    && [[ -z "$push_max_bytes" || "$push_max_bytes" == "$cur_pmax" ]]; then
+    if [[ "$action" == "enable" ]]; then
+      printf 'unchanged: %s already enabled (%s)\n' "$feature_name" "$ENV_FILE"
+    else
+      printf 'unchanged: %s already disabled (%s)\n' "$feature_name" "$ENV_FILE"
+    fi
+    return 0
   fi
 
   local had_env_file=false
