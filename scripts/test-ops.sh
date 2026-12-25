@@ -470,12 +470,10 @@ test_feature_push_auth_dependency_and_max_bytes() {
 
   # Invalid push-max-bytes values must fail
   local bad
-  for bad in 0 -1 1073741825 abc ""; do
-    if [[ -n "$bad" ]]; then
-      if STUB_ENV_FILE="$envf" \
-         run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --with-auth-passthrough --push-max-bytes "$bad" push >/dev/null 2>&1; then
-        return 1
-      fi
+  for bad in 0 -1 1073741825 abc; do
+    if STUB_ENV_FILE="$envf" \
+       run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --with-auth-passthrough --push-max-bytes "$bad" push >/dev/null 2>&1; then
+      return 1
     fi
   done
 

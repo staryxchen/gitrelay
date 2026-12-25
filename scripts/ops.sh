@@ -296,7 +296,7 @@ run_caddyfile_awk() {
       brace_delta = opens - closes
       return opens
     }
-    function normalize_label(tok,    q) {
+    function normalize_label(tok) {
       gsub(/^https?:\/\//, "", tok)
       return tok
     }
@@ -501,17 +501,8 @@ check_caddy_443_listeners() {
   local result
   result="$(awk '
     {
-      has_443 = 0
-      for (i = 1; i <= NF; i++) {
-        if ($i ~ /(^|:)443$/ && $i !~ /^\*:80$/) {
-          # ss -tlnp columns: State Recv-Q Send-Q Local_Address:Port Peer_Address:Port Process
-          if (i == 4) {
-            has_443 = 1
-            break
-          }
-        }
-      }
-      if (!has_443) next
+      # ss -tlnp columns: State Recv-Q Send-Q Local_Address:Port Peer_Address:Port Process
+      if (NF < 4 || $4 !~ /(^|:)443$/) next
       total_443++
       if ($0 ~ /"caddy"/) {
         caddy_443++
