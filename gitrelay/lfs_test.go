@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -14,6 +13,23 @@ import (
 	"sync/atomic"
 	"testing"
 )
+
+const lfsBatchTestURL = "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch"
+
+func lfsTestConfig() config {
+	cfg := testConfig()
+	cfg.EnableLFS = true
+	return cfg
+}
+
+func postLFSBatch(t *testing.T, h http.Handler, headers http.Header, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	hdr := http.Header{"Content-Type": {lfsBatchMediaType}}
+	for k, v := range headers {
+		hdr[http.CanonicalHeaderKey(k)] = append([]string(nil), v...)
+	}
+	return proxyRequest(t, h, http.MethodPost, lfsBatchTestURL, hdr, body)
+}
 
 func TestParseLFSTargetBoundaries(t *testing.T) {
 	tests := []struct {
@@ -98,24 +114,14 @@ func TestParseLFSTargetBoundaries(t *testing.T) {
 }
 
 func TestLFSDisabledByDefault(t *testing.T) {
-	var logs bytes.Buffer
-	var upstreamCalls atomic.Int32
-	client := &http.Client{
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			upstreamCalls.Add(1)
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
-		}),
-	}
-	cfg := config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20}
-	h := newHandler(cfg, handlerOptions{
-		Client: client,
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	logger, logs := newTestLogger()
+	var upstreamCalls atomic.Int64
+	h := newHandler(testConfig(), handlerOptions{
+		Client: noUpstreamClient(t, &upstreamCalls),
+		Logger: logger,
 	})
 
-	req := httptest.NewRequest(http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch", strings.NewReader(`{"operation":"download"}`))
-	req.Header.Set("Content-Type", lfsBatchMediaType)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	rec := postLFSBatch(t, h, nil, `{"operation":"download"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status=%d body=%q, want 403", rec.Code, rec.Body.String())
 	}
@@ -123,9 +129,7 @@ func TestLFSDisabledByDefault(t *testing.T) {
 		t.Fatalf("logs=%s, want error_kind=feature_disabled", logs.String())
 	}
 
-	reqObj := httptest.NewRequest(http.MethodGet, "/https://objects.githubusercontent.com/lfs/obj1?sig=abc", nil)
-	recObj := httptest.NewRecorder()
-	h.ServeHTTP(recObj, reqObj)
+	recObj := proxyRequest(t, h, http.MethodGet, "/https://objects.githubusercontent.com/lfs/obj1?sig=abc", nil, "")
 	if recObj.Code != http.StatusBadRequest {
 		t.Fatalf("object status=%d, want 400", recObj.Code)
 	}
@@ -142,8 +146,8 @@ func TestLFSBatchAndObjectDownloadEndToEnd(t *testing.T) {
 		objectPayload = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	)
 
+	logger, logs := newTestLogger()
 	var (
-		logs           bytes.Buffer
 		batchAcceptEnc string
 		batchAuth      string
 		objAuth        string
@@ -209,27 +213,19 @@ func TestLFSBatchAndObjectDownloadEndToEnd(t *testing.T) {
 		}),
 	}
 
-	cfg := config{
-		Concurrency:     4,
-		RequestsPerSec:  100,
-		Burst:           100,
-		GitRequestBytes: 1 << 20,
-		AuthPassthrough: true,
-		EnableLFS:       true,
-	}
+	cfg := lfsTestConfig()
+	cfg.AuthPassthrough = true
 	h := newHandler(cfg, handlerOptions{
 		Client: client,
-		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		Logger: logger,
 	})
 
 	// 1. Batch download request
-	batchReq := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
-		strings.NewReader(`{"operation":"download","transfers":["basic"],"objects":[{"oid":"oid1","size":62}]}`))
-	batchReq.Header.Set("Content-Type", lfsBatchMediaType+"; charset=utf-8")
-	batchReq.Header.Set("Accept-Encoding", "gzip")
-	batchReq.Header.Set("Authorization", sentinelAuth)
-	batchRec := httptest.NewRecorder()
-	h.ServeHTTP(batchRec, batchReq)
+	batchRec := postLFSBatch(t, h, http.Header{
+		"Content-Type":    {lfsBatchMediaType + "; charset=utf-8"},
+		"Accept-Encoding": {"gzip"},
+		"Authorization":   {sentinelAuth},
+	}, `{"operation":"download","transfers":["basic"],"objects":[{"oid":"oid1","size":62}]}`)
 
 	if batchRec.Code != http.StatusOK {
 		t.Fatalf("batch status=%d body=%q", batchRec.Code, batchRec.Body.String())
@@ -284,15 +280,15 @@ func TestLFSBatchAndObjectDownloadEndToEnd(t *testing.T) {
 	// 2. Fetch rewritten href (with Range & If-Range + credentials that must be stripped)
 	for i := range storageURLs {
 		href := parsed.Objects[i].Actions.Download.Href
-		objReq := httptest.NewRequest(http.MethodGet, href, nil)
-		objReq.Header.Set("Authorization", sentinelAuth)
-		objReq.Header.Set("Cookie", "session=secret_cookie")
-		if i == 0 {
-			objReq.Header.Set("Range", "bytes=0-9")
-			objReq.Header.Set("If-Range", `"etag-123"`)
+		hdr := http.Header{
+			"Authorization": {sentinelAuth},
+			"Cookie":        {"session=secret_cookie"},
 		}
-		objRec := httptest.NewRecorder()
-		h.ServeHTTP(objRec, objReq)
+		if i == 0 {
+			hdr.Set("Range", "bytes=0-9")
+			hdr.Set("If-Range", `"etag-123"`)
+		}
+		objRec := proxyRequest(t, h, http.MethodGet, href, hdr, "")
 
 		if objAuth != "" || objCookie != "" {
 			t.Fatalf("credentials leaked to storage host: auth=%q cookie=%q", objAuth, objCookie)
@@ -319,8 +315,7 @@ func TestLFSBatchAndObjectDownloadEndToEnd(t *testing.T) {
 	}
 
 	// 3. Verify /metrics counters
-	metricsRec := httptest.NewRecorder()
-	h.ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	metricsRec := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
 	metricsBody := metricsRec.Body.String()
 	for _, want := range []string{
 		"gitrelay_lfs_batch_total 1\n",
@@ -359,35 +354,23 @@ func TestLFSAuth401AndPassthroughOff(t *testing.T) {
 	for _, allowAuth := range []bool{false, true} {
 		t.Run("auth_"+map[bool]string{false: "off", true: "on"}[allowAuth], func(t *testing.T) {
 			var gotAuth string
-			client := &http.Client{
-				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			client := scriptUpstream(
+				http.StatusUnauthorized,
+				http.Header{
+					"Www-Authenticate": {`Basic realm="GitHub"`},
+					"Content-Type":     {lfsBatchMediaType},
+				},
+				`{"message":"Credentials needed"}`,
+				func(r *http.Request) {
 					gotAuth = r.Header.Get("Authorization")
-					return &http.Response{
-						StatusCode: http.StatusUnauthorized,
-						Header: http.Header{
-							"Www-Authenticate": {`Basic realm="GitHub"`},
-							"Content-Type":     {lfsBatchMediaType},
-						},
-						Body:          io.NopCloser(strings.NewReader(`{"message":"Credentials needed"}`)),
-						ContentLength: -1,
-					}, nil
-				}),
-			}
-			cfg := config{
-				Concurrency:     4,
-				RequestsPerSec:  100,
-				Burst:           100,
-				GitRequestBytes: 1 << 20,
-				AuthPassthrough: allowAuth,
-				EnableLFS:       true,
-			}
+				},
+			)
+			cfg := lfsTestConfig()
+			cfg.AuthPassthrough = allowAuth
 			h := newHandler(cfg, handlerOptions{Client: client})
-			req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
-				strings.NewReader(`{"operation":"download"}`))
-			req.Header.Set("Content-Type", lfsBatchMediaType)
-			req.Header.Set("Authorization", "Basic dGVzdDp0b2tlbg==")
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := postLFSBatch(t, h, http.Header{
+				"Authorization": {"Basic dGVzdDp0b2tlbg=="},
+			}, `{"operation":"download"}`)
 
 			if rec.Code != http.StatusUnauthorized {
 				t.Fatalf("status=%d, want 401", rec.Code)
@@ -412,19 +395,9 @@ func TestLFSAuth401AndPassthroughOff(t *testing.T) {
 }
 
 func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
-	var upstreamCalls atomic.Int32
-	client := &http.Client{
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			upstreamCalls.Add(1)
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
-				Body:          io.NopCloser(strings.NewReader(`{"transfer":"basic","objects":[]}`)),
-				ContentLength: -1,
-			}, nil
-		}),
-	}
-	cfg := config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20, EnableLFS: true}
+	var upstreamCalls atomic.Int64
+	client := noUpstreamClient(t, &upstreamCalls)
+	cfg := lfsTestConfig()
 	h := newHandler(cfg, handlerOptions{Client: client})
 
 	cases := []struct {
@@ -448,19 +421,23 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var body io.Reader = strings.NewReader(tc.body)
-			req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch", body)
-			if tc.chunked {
-				req.ContentLength = -1
-			}
+			hdr := http.Header{}
 			if tc.contentType != "" {
-				req.Header.Set("Content-Type", tc.contentType)
+				hdr.Set("Content-Type", tc.contentType)
 			}
 			if tc.contentEncoding != "" {
-				req.Header.Set("Content-Encoding", tc.contentEncoding)
+				hdr.Set("Content-Encoding", tc.contentEncoding)
 			}
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			var rec *httptest.ResponseRecorder
+			if tc.chunked {
+				req := httptest.NewRequest(http.MethodPost, lfsBatchTestURL, strings.NewReader(tc.body))
+				req.ContentLength = -1
+				req.Header = hdr
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+			} else {
+				rec = proxyRequest(t, h, http.MethodPost, lfsBatchTestURL, hdr, tc.body)
+			}
 			if rec.Code != tc.wantCode {
 				t.Fatalf("status=%d body=%q, want %d", rec.Code, rec.Body.String(), tc.wantCode)
 			}
@@ -475,11 +452,7 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 	cfgPush.AuthPassthrough = true
 	cfgPush.EnablePush = true
 	hPush := newHandler(cfgPush, handlerOptions{Client: client})
-	req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
-		strings.NewReader(`{"operation":"upload"}`))
-	req.Header.Set("Content-Type", lfsBatchMediaType)
-	rec := httptest.NewRecorder()
-	hPush.ServeHTTP(rec, req)
+	rec := postLFSBatch(t, hPush, nil, `{"operation":"upload"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("upload batch with EnablePush=true status=%d body=%q, want 403", rec.Code, rec.Body.String())
 	}
@@ -489,8 +462,7 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 	if upstreamCalls.Load() != 0 {
 		t.Fatalf("upstream called %d times on upload batch with EnablePush=true", upstreamCalls.Load())
 	}
-	putRec := httptest.NewRecorder()
-	hPush.ServeHTTP(putRec, httptest.NewRequest(http.MethodPut, "https://relay.example.com/https://objects.githubusercontent.com/lfs/obj", strings.NewReader("data")))
+	putRec := proxyRequest(t, hPush, http.MethodPut, "https://relay.example.com/https://objects.githubusercontent.com/lfs/obj", nil, "data")
 	if putRec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("PUT to storage host status=%d, want 405", putRec.Code)
 	}
@@ -518,27 +490,19 @@ func TestLFSBatchResponseFailClosed(t *testing.T) {
 	for _, tc := range badHrefs {
 		t.Run(tc.name, func(t *testing.T) {
 			var dialedInvalid atomic.Int32
-			client := &http.Client{
-				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			respJSON := `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"download":{"href":` + mustJSONString(t, tc.href) + `}}}]}`
+			client := scriptUpstream(
+				http.StatusOK,
+				http.Header{"Content-Type": {lfsBatchMediaType}},
+				respJSON,
+				func(r *http.Request) {
 					if r.URL.Host != allowedUpstreamHost {
 						dialedInvalid.Add(1)
 					}
-					respJSON := `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"download":{"href":` + mustJSONString(t, tc.href) + `}}}]}`
-					return &http.Response{
-						StatusCode:    http.StatusOK,
-						Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
-						Body:          io.NopCloser(strings.NewReader(respJSON)),
-						ContentLength: int64(len(respJSON)),
-					}, nil
-				}),
-			}
-			cfg := config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20, EnableLFS: true}
-			h := newHandler(cfg, handlerOptions{Client: client})
-			req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
-				strings.NewReader(`{"operation":"download"}`))
-			req.Header.Set("Content-Type", lfsBatchMediaType)
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+				},
+			)
+			h := newHandler(lfsTestConfig(), handlerOptions{Client: client})
+			rec := postLFSBatch(t, h, nil, `{"operation":"download"}`)
 			if rec.Code != http.StatusBadGateway {
 				t.Fatalf("status=%d body=%q, want 502", rec.Code, rec.Body.String())
 			}
@@ -548,74 +512,42 @@ func TestLFSBatchResponseFailClosed(t *testing.T) {
 		})
 	}
 
-	t.Run("compressed_upstream_response", func(t *testing.T) {
-		client := &http.Client{
-			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header: http.Header{
-						"Content-Type":     {lfsBatchMediaType},
-						"Content-Encoding": {"gzip"},
-					},
-					Body: io.NopCloser(strings.NewReader(`{"objects":[]}`)),
-				}, nil
-			}),
-		}
-		h := newHandler(config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20, EnableLFS: true}, handlerOptions{Client: client})
-		req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
-			strings.NewReader(`{"operation":"download"}`))
-		req.Header.Set("Content-Type", lfsBatchMediaType)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusBadGateway {
-			t.Fatalf("status=%d, want 502", rec.Code)
-		}
-	})
+	badResponses := []struct {
+		name    string
+		headers http.Header
+		body    string
+	}{
+		{
+			name: "compressed_upstream_response",
+			headers: http.Header{
+				"Content-Type":     {lfsBatchMediaType},
+				"Content-Encoding": {"gzip"},
+			},
+			body: `{"objects":[]}`,
+		},
+		{
+			name:    "response_exceeds_4mib_cap",
+			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
+			body:    `{"pad":"` + strings.Repeat("a", int(lfsBatchMaxResponseBytes)) + `"}`,
+		},
+		{
+			name:    "malformed_upstream_json",
+			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
+			body:    `not json`,
+		},
+	}
 
-	t.Run("response_exceeds_4mib_cap", func(t *testing.T) {
-		oversized := `{"pad":"` + strings.Repeat("a", int(lfsBatchMaxResponseBytes)) + `"}`
-		client := &http.Client{
-			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode:    http.StatusOK,
-					Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
-					Body:          io.NopCloser(strings.NewReader(oversized)),
-					ContentLength: int64(len(oversized)),
-				}, nil
-			}),
-		}
-		h := newHandler(config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20, EnableLFS: true}, handlerOptions{Client: client})
-		req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
-			strings.NewReader(`{"operation":"download"}`))
-		req.Header.Set("Content-Type", lfsBatchMediaType)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusBadGateway {
-			t.Fatalf("status=%d, want 502", rec.Code)
-		}
-	})
-
-	t.Run("malformed_upstream_json", func(t *testing.T) {
-		client := &http.Client{
-			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				return &http.Response{
-					StatusCode:    http.StatusOK,
-					Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
-					Body:          io.NopCloser(strings.NewReader(`not json`)),
-					ContentLength: -1,
-				}, nil
-			}),
-		}
-		h := newHandler(config{Concurrency: 4, RequestsPerSec: 100, Burst: 100, GitRequestBytes: 1 << 20, EnableLFS: true}, handlerOptions{Client: client})
-		req := httptest.NewRequest(http.MethodPost, "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch",
-			strings.NewReader(`{"operation":"download"}`))
-		req.Header.Set("Content-Type", lfsBatchMediaType)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusBadGateway {
-			t.Fatalf("status=%d, want 502", rec.Code)
-		}
-	})
+	for _, tc := range badResponses {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHandler(lfsTestConfig(), handlerOptions{
+				Client: scriptUpstream(http.StatusOK, tc.headers, tc.body, nil),
+			})
+			rec := postLFSBatch(t, h, nil, `{"operation":"download"}`)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status=%d, want 502", rec.Code)
+			}
+		})
+	}
 }
 
 func mustJSONString(t *testing.T, s string) string {
