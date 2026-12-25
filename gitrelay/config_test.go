@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -46,6 +47,9 @@ func TestConfigurationValidation(t *testing.T) {
 	}
 	if c.EnableLFS {
 		t.Fatal("default EnableLFS = true, want false")
+	}
+	if c.GitRequestBytes != 32<<20 {
+		t.Fatalf("default GitRequestBytes = %d, want %d", c.GitRequestBytes, 32<<20)
 	}
 	if c.GitPushBytes != 128<<20 {
 		t.Fatalf("default GitPushBytes = %d, want %d", c.GitPushBytes, 128<<20)
@@ -169,5 +173,79 @@ func TestConfigurationValidation(t *testing.T) {
 		if got.Concurrency != 3 || got.RequestsPerSec != 4 || got.Burst != 5 {
 			t.Fatalf("Concurrency=%d RequestsPerSec=%d Burst=%d", got.Concurrency, got.RequestsPerSec, got.Burst)
 		}
+	})
+	t.Run("byte_limits", func(t *testing.T) {
+		for _, tt := range []struct {
+			name    string
+			value   string
+			wantErr string
+		}{
+			{"GIT_REQUEST_MAX_BYTES", "", "GIT_REQUEST_MAX_BYTES must be a positive integer in bytes"},
+			{"GIT_REQUEST_MAX_BYTES", "0", "GIT_REQUEST_MAX_BYTES must be a positive integer in bytes"},
+			{"GIT_REQUEST_MAX_BYTES", "-1", "GIT_REQUEST_MAX_BYTES must be a positive integer in bytes"},
+			{"GIT_REQUEST_MAX_BYTES", "abc", "GIT_REQUEST_MAX_BYTES must be a positive integer in bytes"},
+			{"GIT_REQUEST_MAX_BYTES", "1073741825", "GIT_REQUEST_MAX_BYTES must be at most 1 GiB"},
+			{"GIT_PUSH_MAX_BYTES", "", "GIT_PUSH_MAX_BYTES must be a positive integer in bytes"},
+			{"GIT_PUSH_MAX_BYTES", "0", "GIT_PUSH_MAX_BYTES must be a positive integer in bytes"},
+			{"GIT_PUSH_MAX_BYTES", "-1", "GIT_PUSH_MAX_BYTES must be a positive integer in bytes"},
+			{"GIT_PUSH_MAX_BYTES", "abc", "GIT_PUSH_MAX_BYTES must be a positive integer in bytes"},
+			{"GIT_PUSH_MAX_BYTES", "1073741825", "GIT_PUSH_MAX_BYTES must be at most 1 GiB"},
+		} {
+			t.Run("invalid_"+tt.name+"="+tt.value, func(t *testing.T) {
+				t.Setenv(tt.name, tt.value)
+				_, err := loadConfig()
+				if err == nil || err.Error() != tt.wantErr {
+					t.Fatalf("loadConfig() err = %v, want %q", err, tt.wantErr)
+				}
+			})
+		}
+		for _, tt := range []struct {
+			name      string
+			value     string
+			wantBytes int64
+			selectVal func(config) int64
+		}{
+			{"GIT_REQUEST_MAX_BYTES", "1", 1, func(c config) int64 { return c.GitRequestBytes }},
+			{"GIT_REQUEST_MAX_BYTES", "1073741824", 1 << 30, func(c config) int64 { return c.GitRequestBytes }},
+			{"GIT_PUSH_MAX_BYTES", "1", 1, func(c config) int64 { return c.GitPushBytes }},
+			{"GIT_PUSH_MAX_BYTES", "1073741824", 1 << 30, func(c config) int64 { return c.GitPushBytes }},
+		} {
+			t.Run("valid_"+tt.name+"="+tt.value, func(t *testing.T) {
+				t.Setenv(tt.name, tt.value)
+				got, err := loadConfig()
+				if err != nil {
+					t.Fatalf("loadConfig() unexpected err = %v", err)
+				}
+				if v := tt.selectVal(got); v != tt.wantBytes {
+					t.Fatalf("%s = %d, want %d", tt.name, v, tt.wantBytes)
+				}
+			})
+		}
+		t.Run("order_parse_request_before_push", func(t *testing.T) {
+			t.Setenv("GIT_REQUEST_MAX_BYTES", "0")
+			t.Setenv("GIT_PUSH_MAX_BYTES", "0")
+			_, err := loadConfig()
+			want := "GIT_REQUEST_MAX_BYTES must be a positive integer in bytes"
+			if err == nil || err.Error() != want {
+				t.Fatalf("loadConfig() err = %v, want %q", err, want)
+			}
+		})
+		t.Run("order_cap_request_before_push", func(t *testing.T) {
+			t.Setenv("GIT_REQUEST_MAX_BYTES", "1073741825")
+			t.Setenv("GIT_PUSH_MAX_BYTES", "1073741825")
+			_, err := loadConfig()
+			want := "GIT_REQUEST_MAX_BYTES must be at most 1 GiB"
+			if err == nil || err.Error() != want {
+				t.Fatalf("loadConfig() err = %v, want %q", err, want)
+			}
+		})
+		t.Run("order_listen_addr_before_cap", func(t *testing.T) {
+			t.Setenv("LISTEN_ADDR", "bad")
+			t.Setenv("GIT_REQUEST_MAX_BYTES", "1073741825")
+			_, err := loadConfig()
+			if err == nil || !strings.HasPrefix(err.Error(), "invalid LISTEN_ADDR:") {
+				t.Fatalf("loadConfig() err = %v, want invalid LISTEN_ADDR prefix", err)
+			}
+		})
 	})
 }
