@@ -62,13 +62,13 @@ if [ -n "$base_sha" ]; then
   head_cover="$2"
   base_short="${base_sha:0:7}"
   [ -r "$base_cover" ] || { echo "error: unreadable base cover profile: $base_cover" >&2; exit 1; }
-  [ -r "$head_cover" ] || { echo "error: unreadable head cover profile: $head_cover" >&2; exit 1; }
 else
   [ "$#" -eq 1 ] || usage
   base_cover=""
   head_cover="$1"
-  [ -r "$head_cover" ] || { echo "error: unreadable head cover profile: $head_cover" >&2; exit 1; }
 fi
+
+[ -r "$head_cover" ] || { echo "error: unreadable head cover profile: $head_cover" >&2; exit 1; }
 
 # Parse one coverprofile into tab-separated lines:
 #   TOTAL	<cov>	<tot>
@@ -113,9 +113,36 @@ parse_profile() {
   ' "$profile"
 }
 
+extract_total() {
+  printf '%s\n' "$1" | awk -F'\t' '$1 == "TOTAL" { print $2, $3; exit }'
+}
+
+render_details_header() {
+  local cov="$1"
+  local tot="$2"
+  if [ "$cov" -eq "$tot" ]; then
+    echo "<details>"
+    echo "<summary>Per-file coverage (all 100.0%)</summary>"
+  else
+    echo "<details open>"
+    echo "<summary>Per-file coverage (${cov}/${tot} statements)</summary>"
+  fi
+}
+
+awk_pct_helpers='
+function round_pct(cov, tot) {
+  return sprintf("%.1f", (100.0 * cov) / tot) + 0
+}
+function fmt_delta(hp, bp,    d) {
+  d = hp - bp
+  if (d > -0.05 && d < 0.05) d = 0
+  return sprintf("%+.1f%%", d)
+}
+'
+
 if [ -z "$base_cover" ]; then
   head_data="$(parse_profile "$head_cover" "$module")"
-  read -r _ head_cov head_tot <<< "$(printf '%s\n' "$head_data" | awk -F'\t' '$1 == "TOTAL" { print }')"
+  read -r head_cov head_tot <<< "$(extract_total "$head_data")"
   head_pct="$(awk -v c="$head_cov" -v t="$head_tot" 'BEGIN { printf "%.1f%%", (100.0 * c) / t }')"
 
   cat <<EOF
@@ -124,13 +151,7 @@ if [ -z "$base_cover" ]; then
 Total statements: **${head_pct}** (${head_cov}/${head_tot})
 
 EOF
-  if [ "$head_cov" -eq "$head_tot" ]; then
-    echo "<details>"
-    echo "<summary>Per-file coverage (all 100.0%)</summary>"
-  else
-    echo "<details open>"
-    echo "<summary>Per-file coverage (${head_cov}/${head_tot} statements)</summary>"
-  fi
+  render_details_header "$head_cov" "$head_tot"
   cat <<'EOF'
 
 | File | Coverage | Statements |
@@ -149,15 +170,14 @@ fi
 base_data="$(parse_profile "$base_cover" "${base_module:-$module}")"
 head_data="$(parse_profile "$head_cover" "$module")"
 
-read -r _ base_cov base_tot <<< "$(printf '%s\n' "$base_data" | awk -F'\t' '$1 == "TOTAL" { print }')"
-read -r _ head_cov head_tot <<< "$(printf '%s\n' "$head_data" | awk -F'\t' '$1 == "TOTAL" { print }')"
+read -r base_cov base_tot <<< "$(extract_total "$base_data")"
+read -r head_cov head_tot <<< "$(extract_total "$head_data")"
 
-read -r base_pct head_pct delta_pct <<< "$(awk -v bc="$base_cov" -v bt="$base_tot" -v hc="$head_cov" -v ht="$head_tot" 'BEGIN {
-  bp = sprintf("%.1f", (100.0 * bc) / bt) + 0
-  hp = sprintf("%.1f", (100.0 * hc) / ht) + 0
-  d = hp - bp
-  if (d > -0.05 && d < 0.05) d = 0
-  printf "%.1f%% %.1f%% %+.1f%%\n", bp, hp, d
+read -r base_pct head_pct delta_pct <<< "$(awk -v bc="$base_cov" -v bt="$base_tot" -v hc="$head_cov" -v ht="$head_tot" "${awk_pct_helpers}"'
+BEGIN {
+  bp = round_pct(bc, bt)
+  hp = round_pct(hc, ht)
+  printf "%.1f%% %.1f%% %s\n", bp, hp, fmt_delta(hp, bp)
 }')"
 
 cat <<EOF
@@ -171,13 +191,7 @@ cat <<EOF
 
 EOF
 
-if [ "$head_cov" -eq "$head_tot" ]; then
-  echo "<details>"
-  echo "<summary>Per-file coverage (all 100.0%)</summary>"
-else
-  echo "<details open>"
-  echo "<summary>Per-file coverage (${head_cov}/${head_tot} statements)</summary>"
-fi
+render_details_header "$head_cov" "$head_tot"
 
 cat <<'EOF'
 
@@ -185,7 +199,7 @@ cat <<'EOF'
 | --- | --- | --- | --- | --- |
 EOF
 
-awk -F'\t' '
+awk -F'\t' "${awk_pct_helpers}"'
   $1 == "BASE" {
     f = $2; has_b[f] = 1; bc[f] = $3 + 0; bt[f] = $4 + 0; files[f] = 1; next
   }
@@ -199,18 +213,16 @@ awk -F'\t' '
       d_str = "-"
       s_str = "-"
       if (has_b[f] && bt[f] > 0) {
-        bp = sprintf("%.1f", (100.0 * bc[f]) / bt[f]) + 0
+        bp = round_pct(bc[f], bt[f])
         b_str = sprintf("%.1f%%", bp)
       }
       if (has_h[f] && ht[f] > 0) {
-        hp = sprintf("%.1f", (100.0 * hc[f]) / ht[f]) + 0
+        hp = round_pct(hc[f], ht[f])
         h_str = sprintf("%.1f%%", hp)
         s_str = sprintf("%d/%d", hc[f], ht[f])
       }
       if (has_b[f] && bt[f] > 0 && has_h[f] && ht[f] > 0) {
-        d = hp - bp
-        if (d > -0.05 && d < 0.05) d = 0
-        d_str = sprintf("%+.1f%%", d)
+        d_str = fmt_delta(hp, bp)
       }
       printf "%s\t| `%s` | %s | %s | %s | %s |\n", f, f, b_str, h_str, d_str, s_str
     }
