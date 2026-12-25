@@ -18,6 +18,7 @@ Environment overrides:
   E2E_PUSH_REPO     Optional writable GitHub OWNER/REPO (must differ from E2E_REPO) for ephemeral branch push/fetch/delete
   E2E_RELEASE_URL   Optional public GitHub Release asset URL (https://github.com/OWNER/REPO/releases/...) for HEAD and Range checks
   E2E_ARCHIVE_URL   Optional public GitHub Archive URL (https://github.com/OWNER/REPO/archive/...[.tar.gz|.zip]) for HEAD and GET checks
+  E2E_LFS_REPO      Optional public GitHub OWNER/REPO with Git LFS objects for upload 403 rejection and read-only download checks
   E2E_TIMEOUT       Per-request curl timeout in seconds (default: 15)
 EOF
 }
@@ -203,6 +204,7 @@ private_repo="${E2E_PRIVATE_REPO:-}"
 push_repo="${E2E_PUSH_REPO:-}"
 release_url="${E2E_RELEASE_URL:-}"
 archive_url="${E2E_ARCHIVE_URL:-}"
+lfs_repo="${E2E_LFS_REPO:-}"
 
 validate_repo "E2E_REPO" "$repo"
 validate_repo "E2E_LARGE_REPO" "$large_repo"
@@ -221,6 +223,9 @@ if [[ -n "$release_url" ]]; then
 fi
 if [[ -n "$archive_url" ]]; then
   validate_archive_url "E2E_ARCHIVE_URL" "$archive_url"
+fi
+if [[ -n "$lfs_repo" ]]; then
+  validate_repo "E2E_LFS_REPO" "$lfs_repo"
 fi
 
 export GIT_TERMINAL_PROMPT=0
@@ -399,7 +404,7 @@ else
   fail "HTTP CONNECT unexpected result: code=${probe_code} rc=${probe_rc} err=$(read_err "$connect_out")"
 fi
 
-# 6. Reject default-disabled archive and release paths when corresponding E2E_*_URL is unset
+# 6. Reject default-disabled archive, release, and Git LFS paths when corresponding E2E_* overrides are unset
 if [[ -z "$archive_url" ]]; then
   archive_code="$(http_status "${relay_url}/https://github.com/${repo}/archive/refs/heads/main.tar.gz")"
   if [[ "$archive_code" == "403" ]]; then
@@ -414,6 +419,19 @@ if [[ -z "$release_url" ]]; then
     pass "release download disabled by default (HTTP 403)"
   else
     fail "expected HTTP 403 for release path when E2E_RELEASE_URL is unset, got ${release_def_code}"
+  fi
+fi
+if [[ -z "$lfs_repo" ]]; then
+  lfs_def_err="${tmp_dir}/lfs-default.err"
+  http_probe /dev/null "$lfs_def_err" "${relay_url}/https://github.com/${repo}.git/info/lfs/objects/batch" \
+    -X POST \
+    -H 'Accept: application/vnd.git-lfs+json' \
+    -H 'Content-Type: application/vnd.git-lfs+json' \
+    --data '{"operation":"download","transfers":["basic"],"objects":[]}'
+  if [[ "$probe_code" == "403" ]]; then
+    pass "git lfs disabled by default (HTTP 403)"
+  else
+    fail "expected HTTP 403 for lfs batch path when E2E_LFS_REPO is unset, got ${probe_code} $(read_err "$lfs_def_err")"
   fi
 fi
 
@@ -588,6 +606,132 @@ if [[ -n "$archive_url" ]]; then
     pass "archive query parameter rejected (HTTP 400)"
   else
     fail "expected HTTP 400 for archive URL with query, got ${arc_query_code}"
+  fi
+fi
+
+# 12. Optional read-only Git LFS check (upload 403, query 400, download batch rewrite, and object streaming)
+if [[ -n "$lfs_repo" ]]; then
+  lfs_batch_url="${relay_url}/https://github.com/${lfs_repo}.git/info/lfs/objects/batch"
+
+  lfs_up_err="${tmp_dir}/lfs-upload.err"
+  http_probe /dev/null "$lfs_up_err" "$lfs_batch_url" \
+    -X POST \
+    -H 'Accept: application/vnd.git-lfs+json' \
+    -H 'Content-Type: application/vnd.git-lfs+json' \
+    --data '{"operation":"upload","transfers":["basic"],"objects":[{"oid":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","size":0}]}'
+  if [[ "$probe_code" == "403" ]] && (( probe_rc == 0 )); then
+    pass "lfs upload batch rejected (${lfs_repo}): HTTP 403"
+  else
+    fail "lfs upload batch (${lfs_repo}): expected HTTP 403, got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$lfs_up_err")"
+  fi
+
+  lfs_q_err="${tmp_dir}/lfs-query.err"
+  http_probe /dev/null "$lfs_q_err" "${lfs_batch_url}?extra=1" \
+    -X POST \
+    -H 'Accept: application/vnd.git-lfs+json' \
+    -H 'Content-Type: application/vnd.git-lfs+json' \
+    --data '{"operation":"download","transfers":["basic"],"objects":[]}'
+  if [[ "$probe_code" == "400" ]] && (( probe_rc == 0 )); then
+    pass "lfs batch query parameter rejected (${lfs_repo}): HTTP 400"
+  else
+    fail "lfs batch query parameter (${lfs_repo}): expected HTTP 400, got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$lfs_q_err")"
+  fi
+
+  lfs_dir="${tmp_dir}/lfs-repo"
+  lfs_clone_err="${tmp_dir}/lfs-clone.err"
+  if ! GIT_LFS_SKIP_SMUDGE=1 git clone --depth=1 --quiet "${relay_url}/https://github.com/${lfs_repo}" "$lfs_dir" 2>"$lfs_clone_err"; then
+    fail "lfs repo clone (${lfs_repo}) failed: $(read_err "$lfs_clone_err")"
+  else
+    lfs_oid=""
+    lfs_size=""
+    while IFS= read -r -d '' rel_path; do
+      file_path="${lfs_dir}/${rel_path}"
+      [[ -f "$file_path" && ! -L "$file_path" ]] || continue
+      file_bytes="$(wc -c <"$file_path" 2>/dev/null | tr -d ' ' || echo 0)"
+      (( file_bytes > 0 && file_bytes <= 1024 )) || continue
+      ptr_info="$(awk '
+        NR == 1 && $0 == "version https://git-lfs.github.com/spec/v1" { ver = 1; next }
+        /^oid sha256:[0-9a-f]{64}$/ { oid = substr($0, 12); next }
+        /^size [0-9]+$/ { sz = substr($0, 6); next }
+        END {
+          if (ver && oid != "" && sz != "") {
+            printf "%s %s\n", oid, sz
+          }
+        }
+      ' "$file_path" 2>/dev/null || true)"
+      if [[ -n "$ptr_info" ]]; then
+        read -r lfs_oid lfs_size <<< "$ptr_info"
+        break
+      fi
+    done < <(git -C "$lfs_dir" ls-files -z)
+
+    if [[ -z "$lfs_oid" || -z "$lfs_size" ]]; then
+      fail "lfs repo (${lfs_repo}) contains no Git LFS pointer files at HEAD"
+    else
+      lfs_batch_body="${tmp_dir}/lfs-batch.json"
+      lfs_batch_err="${tmp_dir}/lfs-batch.err"
+      t0="$(now_ms)"
+      http_probe "$lfs_batch_body" "$lfs_batch_err" "$lfs_batch_url" \
+        -X POST \
+        -H 'Accept: application/vnd.git-lfs+json' \
+        -H 'Content-Type: application/vnd.git-lfs+json' \
+        --data "{\"operation\":\"download\",\"transfers\":[\"basic\"],\"objects\":[{\"oid\":\"${lfs_oid}\",\"size\":${lfs_size}}]}"
+      if [[ "$probe_code" != "200" ]] || (( probe_rc != 0 )); then
+        fail "lfs download batch (${lfs_repo}) failed: expected HTTP 200, got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$lfs_batch_err")"
+      else
+        dt=$(( $(now_ms) - t0 ))
+        lfs_href="$(awk '
+          { raw = raw $0 }
+          END {
+            if (match(raw, /"download"[[:space:]]*:[[:space:]]*\{[^}]*"href"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+              seg = substr(raw, RSTART, RLENGTH)
+              sub(/.*"href"[[:space:]]*:[[:space:]]*"/, "", seg)
+              sub(/"$/, "", seg)
+              gsub(/\\u0026/, "\\&", seg)
+              gsub(/\\u003[dD]/, "=", seg)
+              gsub(/\\\//, "/", seg)
+              printf "%s", seg
+            }
+          }
+        ' "$lfs_batch_body")"
+        relay_host="${relay_url#http://}"
+        relay_host="${relay_host#https://}"
+        relay_host="${relay_host%%/*}"
+        expected_href_prefix="https://${relay_host}/https://"
+        if [[ -z "$lfs_href" || "$lfs_href" != "${expected_href_prefix}"* ]]; then
+          fail "lfs download batch (${lfs_repo}): missing or non-rewritten download href in response"
+        else
+          lfs_upstream_host="${lfs_href#"${expected_href_prefix}"}"
+          lfs_upstream_host="${lfs_upstream_host%%/*}"
+          case "$lfs_upstream_host" in
+            objects.githubusercontent.com|github-cloud.s3.amazonaws.com|media.githubusercontent.com)
+              pass "lfs download batch (${lfs_repo}): HTTP 200, href rewritten via relay (${lfs_upstream_host}, ${dt}ms)"
+              lfs_dl_url="$lfs_href"
+              if [[ "$relay_url" == http://* ]]; then
+                lfs_dl_url="${relay_url}/${lfs_href#"https://${relay_host}/"}"
+              fi
+              lfs_dl_body="${tmp_dir}/lfs-object.bin"
+              lfs_dl_err="${tmp_dir}/lfs-object.err"
+              t0="$(now_ms)"
+              http_probe "$lfs_dl_body" "$lfs_dl_err" "$lfs_dl_url" -H 'Range: bytes=0-63'
+              lfs_dl_bytes="$(wc -c <"$lfs_dl_body" 2>/dev/null | tr -d ' ' || echo 0)"
+              if (( probe_rc == 0 )) && {
+                { [[ "$probe_code" == "206" ]] && (( lfs_dl_bytes > 0 && lfs_dl_bytes <= 64 )); } \
+                || { [[ "$probe_code" == "200" ]] && (( lfs_dl_bytes > 0 || lfs_size == 0 )); }
+              }; then
+                dt=$(( $(now_ms) - t0 ))
+                pass "lfs object download (${lfs_repo}): HTTP ${probe_code}, ${lfs_dl_bytes} bytes (${dt}ms)"
+              else
+                fail "lfs object download (${lfs_repo}) failed: expected HTTP 206 or 200, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${lfs_dl_bytes})"
+              fi
+              ;;
+            *)
+              fail "lfs download batch (${lfs_repo}): unexpected rewritten storage host '${lfs_upstream_host}'"
+              ;;
+          esac
+        fi
+      fi
+    fi
   fi
 fi
 
