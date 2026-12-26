@@ -31,6 +31,39 @@ func postLFSBatch(t *testing.T, h http.Handler, headers http.Header, body string
 	return proxyRequest(t, h, http.MethodPost, lfsBatchTestURL, hdr, body)
 }
 
+func assertLFSBatchJSONError(t *testing.T, rec *httptest.ResponseRecorder, wantCode int, wantMessage string) {
+	t.Helper()
+	if rec.Code != wantCode {
+		t.Fatalf("status=%d body=%q, want %d", rec.Code, rec.Body.String(), wantCode)
+	}
+	if got := rec.Header().Get("Content-Type"); got != lfsBatchMediaType {
+		t.Fatalf("Content-Type=%q, want %q", got, lfsBatchMediaType)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options=%q, want %q", got, "nosniff")
+	}
+	body := rec.Body.Bytes()
+	if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(body)) {
+		t.Fatalf("Content-Length=%q, want %d (body=%q)", got, len(body), string(body))
+	}
+	if !json.Valid(body) {
+		t.Fatalf("body is not valid JSON: %q", string(body))
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	var parsed lfsBatchErrorBody
+	if err := dec.Decode(&parsed); err != nil {
+		t.Fatalf("decode JSON error body %q: %v", string(body), err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		t.Fatalf("unexpected trailing token in JSON error body %q: err=%v", string(body), err)
+	}
+	if parsed.Message != wantMessage {
+		t.Fatalf("message=%q, want %q (body=%q)", parsed.Message, wantMessage, string(body))
+	}
+}
+
 func TestParseLFSTargetBoundaries(t *testing.T) {
 	tests := []struct {
 		method, path string
@@ -122,9 +155,7 @@ func TestLFSDisabledByDefault(t *testing.T) {
 	})
 
 	rec := postLFSBatch(t, h, nil, `{"operation":"download"}`)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status=%d body=%q, want 403", rec.Code, rec.Body.String())
-	}
+	assertLFSBatchJSONError(t, rec, http.StatusForbidden, errLFSDisabled.Error())
 	if !strings.Contains(logs.String(), `"error_kind":"feature_disabled"`) {
 		t.Fatalf("logs=%s, want error_kind=feature_disabled", logs.String())
 	}
@@ -407,33 +438,34 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 		body            string
 		chunked         bool
 		wantCode        int
+		wantMessage     string
 	}{
-		{"wrong_content_type", "application/json", "", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType},
-		{"missing_content_type", "", "", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType},
-		{"compressed_body", lfsBatchMediaType, "gzip", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType},
-		{"invalid_json", lfsBatchMediaType, "", `{not-json`, false, http.StatusBadRequest},
-		{"non_object_array", lfsBatchMediaType, "", `[]`, false, http.StatusBadRequest},
-		{"non_object_null", lfsBatchMediaType, "", `null`, false, http.StatusBadRequest},
-		{"non_string_operation", lfsBatchMediaType, "", `{"operation":123}`, false, http.StatusBadRequest},
-		{"missing_operation", lfsBatchMediaType, "", `{"objects":[]}`, false, http.StatusBadRequest},
-		{"unknown_operation", lfsBatchMediaType, "", `{"operation":"verify"}`, false, http.StatusBadRequest},
-		{"upload_disabled", lfsBatchMediaType, "", `{"operation":"upload"}`, false, http.StatusForbidden},
-		{"upload_with_case_variant_download", lfsBatchMediaType, "", `{"operation":"upload","Operation":"download","objects":[{"oid":"0000000000000000000000000000000000000000000000000000000000000000","size":1}]}`, false, http.StatusForbidden},
-		{"case_variant_download_then_upload", lfsBatchMediaType, "", `{"Operation":"download","operation":"upload"}`, false, http.StatusForbidden},
-		{"duplicate_operation_upload_then_download", lfsBatchMediaType, "", `{"operation":"upload","operation":"download"}`, false, http.StatusForbidden},
-		{"duplicate_operation_download_then_upload", lfsBatchMediaType, "", `{"operation":"download","operation":"upload"}`, false, http.StatusForbidden},
-		{"case_variant_upload", lfsBatchMediaType, "", `{"Operation":"upload"}`, false, http.StatusForbidden},
-		{"escaped_operation_upload", lfsBatchMediaType, "", `{"\u006fperation":"upload"}`, false, http.StatusForbidden},
-		{"case_variant_download_only", lfsBatchMediaType, "", `{"Operation":"download"}`, false, http.StatusBadRequest},
-		{"uppercase_operation_download_only", lfsBatchMediaType, "", `{"OPERATION":"download"}`, false, http.StatusBadRequest},
-		{"download_with_case_variant_download", lfsBatchMediaType, "", `{"operation":"download","Operation":"download"}`, false, http.StatusBadRequest},
-		{"duplicate_operation_download", lfsBatchMediaType, "", `{"operation":"download","operation":"download"}`, false, http.StatusBadRequest},
-		{"escaped_operation_download", lfsBatchMediaType, "", `{"\u006fperation":"download"}`, false, http.StatusBadRequest},
-		{"duplicate_non_operation_key", lfsBatchMediaType, "", `{"operation":"download","objects":[],"objects":[]}`, false, http.StatusBadRequest},
-		{"trailing_json_object", lfsBatchMediaType, "", `{"operation":"download"}{"operation":"upload"}`, false, http.StatusBadRequest},
-		{"trailing_garbage", lfsBatchMediaType, "", `{"operation":"download"} garbage`, false, http.StatusBadRequest},
-		{"too_large_known_len", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), false, http.StatusRequestEntityTooLarge},
-		{"too_large_chunked", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), true, http.StatusRequestEntityTooLarge},
+		{"wrong_content_type", "application/json", "", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType, "expected uncompressed git-lfs json request"},
+		{"missing_content_type", "", "", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType, "expected uncompressed git-lfs json request"},
+		{"compressed_body", lfsBatchMediaType, "gzip", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType, "expected uncompressed git-lfs json request"},
+		{"invalid_json", lfsBatchMediaType, "", `{not-json`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"non_object_array", lfsBatchMediaType, "", `[]`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"non_object_null", lfsBatchMediaType, "", `null`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"non_string_operation", lfsBatchMediaType, "", `{"operation":123}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"missing_operation", lfsBatchMediaType, "", `{"objects":[]}`, false, http.StatusBadRequest, "unsupported git lfs batch operation"},
+		{"unknown_operation", lfsBatchMediaType, "", `{"operation":"verify"}`, false, http.StatusBadRequest, "unsupported git lfs batch operation"},
+		{"upload_disabled", lfsBatchMediaType, "", `{"operation":"upload"}`, false, http.StatusForbidden, errLFSUploadDisabled.Error()},
+		{"upload_with_case_variant_download", lfsBatchMediaType, "", `{"operation":"upload","Operation":"download","objects":[{"oid":"0000000000000000000000000000000000000000000000000000000000000000","size":1}]}`, false, http.StatusForbidden, errLFSUploadDisabled.Error()},
+		{"case_variant_download_then_upload", lfsBatchMediaType, "", `{"Operation":"download","operation":"upload"}`, false, http.StatusForbidden, errLFSUploadDisabled.Error()},
+		{"duplicate_operation_upload_then_download", lfsBatchMediaType, "", `{"operation":"upload","operation":"download"}`, false, http.StatusForbidden, errLFSUploadDisabled.Error()},
+		{"duplicate_operation_download_then_upload", lfsBatchMediaType, "", `{"operation":"download","operation":"upload"}`, false, http.StatusForbidden, errLFSUploadDisabled.Error()},
+		{"case_variant_upload", lfsBatchMediaType, "", `{"Operation":"upload"}`, false, http.StatusForbidden, errLFSUploadDisabled.Error()},
+		{"escaped_operation_upload", lfsBatchMediaType, "", `{"\u006fperation":"upload"}`, false, http.StatusForbidden, errLFSUploadDisabled.Error()},
+		{"case_variant_download_only", lfsBatchMediaType, "", `{"Operation":"download"}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"uppercase_operation_download_only", lfsBatchMediaType, "", `{"OPERATION":"download"}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"download_with_case_variant_download", lfsBatchMediaType, "", `{"operation":"download","Operation":"download"}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"duplicate_operation_download", lfsBatchMediaType, "", `{"operation":"download","operation":"download"}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"escaped_operation_download", lfsBatchMediaType, "", `{"\u006fperation":"download"}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"duplicate_non_operation_key", lfsBatchMediaType, "", `{"operation":"download","objects":[],"objects":[]}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"trailing_json_object", lfsBatchMediaType, "", `{"operation":"download"}{"operation":"upload"}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"trailing_garbage", lfsBatchMediaType, "", `{"operation":"download"} garbage`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"too_large_known_len", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), false, http.StatusRequestEntityTooLarge, "git lfs batch request body too large (limit: 1 MiB, 1048576 bytes)"},
+		{"too_large_chunked", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), true, http.StatusRequestEntityTooLarge, "git lfs batch request body too large (limit: 1 MiB, 1048576 bytes)"},
 	}
 
 	for _, tc := range cases {
@@ -455,14 +487,21 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 			} else {
 				rec = proxyRequest(t, h, http.MethodPost, lfsBatchTestURL, hdr, tc.body)
 			}
-			if rec.Code != tc.wantCode {
-				t.Fatalf("status=%d body=%q, want %d", rec.Code, rec.Body.String(), tc.wantCode)
-			}
+			assertLFSBatchJSONError(t, rec, tc.wantCode, tc.wantMessage)
 		})
 	}
 	if upstreamCalls.Load() != 0 {
 		t.Fatalf("upstream called %d times on invalid requests", upstreamCalls.Load())
 	}
+
+	// Request body read error returns 400 JSON error.
+	t.Run("request_body_read_error", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, lfsBatchTestURL, errReader{err: errors.New("boom")})
+		req.Header.Set("Content-Type", lfsBatchMediaType)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assertLFSBatchJSONError(t, rec, http.StatusBadRequest, "failed to read git lfs batch request")
+	})
 
 	// Even with ENABLE_PUSH=true, upload batch is unconditionally rejected with 403 and PUT to storage stays 405.
 	cfgPush := cfg
@@ -470,12 +509,7 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 	cfgPush.EnablePush = true
 	hPush := newHandler(cfgPush, handlerOptions{Client: client})
 	rec := postLFSBatch(t, hPush, nil, `{"operation":"upload"}`)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("upload batch with EnablePush=true status=%d body=%q, want 403", rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(rec.Body.String(), errLFSUploadDisabled.Error()) {
-		t.Fatalf("upload batch with EnablePush=true body=%q, want %q", rec.Body.String(), errLFSUploadDisabled.Error())
-	}
+	assertLFSBatchJSONError(t, rec, http.StatusForbidden, errLFSUploadDisabled.Error())
 	if upstreamCalls.Load() != 0 {
 		t.Fatalf("upstream called %d times on upload batch with EnablePush=true", upstreamCalls.Load())
 	}
@@ -579,8 +613,9 @@ func TestLFSBatchResponseFailClosed(t *testing.T) {
 			)
 			h := newHandler(lfsTestConfig(), handlerOptions{Client: client})
 			rec := postLFSBatch(t, h, nil, `{"operation":"download"}`)
-			if rec.Code != http.StatusBadGateway {
-				t.Fatalf("status=%d body=%q, want 502", rec.Code, rec.Body.String())
+			assertLFSBatchJSONError(t, rec, http.StatusBadGateway, errInvalidLFSHref.Error())
+			if tc.href != "" && strings.Contains(rec.Body.String(), tc.href) {
+				t.Fatalf("error body leaked upstream href %q: %s", tc.href, rec.Body.String())
 			}
 			if dialedInvalid.Load() != 0 {
 				t.Fatalf("invalid host was dialed %d times", dialedInvalid.Load())
@@ -589,9 +624,10 @@ func TestLFSBatchResponseFailClosed(t *testing.T) {
 	}
 
 	badResponses := []struct {
-		name    string
-		headers http.Header
-		body    string
+		name        string
+		headers     http.Header
+		body        string
+		wantMessage string
 	}{
 		{
 			name: "compressed_upstream_response",
@@ -599,32 +635,38 @@ func TestLFSBatchResponseFailClosed(t *testing.T) {
 				"Content-Type":     {lfsBatchMediaType},
 				"Content-Encoding": {"gzip"},
 			},
-			body: `{"objects":[]}`,
+			body:        `{"objects":[]}`,
+			wantMessage: errInvalidLFSResponse.Error(),
 		},
 		{
-			name:    "response_exceeds_4mib_cap",
-			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
-			body:    `{"pad":"` + strings.Repeat("a", int(lfsBatchMaxResponseBytes)) + `"}`,
+			name:        "response_exceeds_4mib_cap",
+			headers:     http.Header{"Content-Type": {lfsBatchMediaType}},
+			body:        `{"pad":"` + strings.Repeat("a", int(lfsBatchMaxResponseBytes)) + `"}`,
+			wantMessage: "upstream lfs batch response too large",
 		},
 		{
-			name:    "malformed_upstream_json",
-			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
-			body:    `not json`,
+			name:        "malformed_upstream_json",
+			headers:     http.Header{"Content-Type": {lfsBatchMediaType}},
+			body:        `not json`,
+			wantMessage: errInvalidLFSResponse.Error(),
 		},
 		{
-			name:    "upstream_upload_action",
-			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
-			body:    `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"upload":{"href":"https://objects.githubusercontent.com/lfs/upload"}}}]}`,
+			name:        "upstream_upload_action",
+			headers:     http.Header{"Content-Type": {lfsBatchMediaType}},
+			body:        `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"upload":{"href":"https://objects.githubusercontent.com/lfs/upload"}}}]}`,
+			wantMessage: errInvalidLFSResponse.Error(),
 		},
 		{
-			name:    "upstream_verify_action",
-			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
-			body:    `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"verify":{"href":"https://github.com/o/r.git/info/lfs/objects/verify"}}}]}`,
+			name:        "upstream_verify_action",
+			headers:     http.Header{"Content-Type": {lfsBatchMediaType}},
+			body:        `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"verify":{"href":"https://github.com/o/r.git/info/lfs/objects/verify"}}}]}`,
+			wantMessage: errInvalidLFSResponse.Error(),
 		},
 		{
-			name:    "upstream_download_and_verify_actions",
-			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
-			body:    `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"download":{"href":"https://objects.githubusercontent.com/lfs/obj"},"verify":{"href":"https://github.com/o/r.git/info/lfs/objects/verify"}}}]}`,
+			name:        "upstream_download_and_verify_actions",
+			headers:     http.Header{"Content-Type": {lfsBatchMediaType}},
+			body:        `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"download":{"href":"https://objects.githubusercontent.com/lfs/obj"},"verify":{"href":"https://github.com/o/r.git/info/lfs/objects/verify"}}}]}`,
+			wantMessage: errInvalidLFSResponse.Error(),
 		},
 	}
 
@@ -634,11 +676,106 @@ func TestLFSBatchResponseFailClosed(t *testing.T) {
 				Client: scriptUpstream(http.StatusOK, tc.headers, tc.body, nil),
 			})
 			rec := postLFSBatch(t, h, nil, `{"operation":"download"}`)
-			if rec.Code != http.StatusBadGateway {
-				t.Fatalf("status=%d, want 502", rec.Code)
+			assertLFSBatchJSONError(t, rec, http.StatusBadGateway, tc.wantMessage)
+		})
+	}
+
+	t.Run("upstream_body_read_error", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
+					Body:          io.NopCloser(errReader{err: errors.New("upstream reset")}),
+					ContentLength: -1,
+				}, nil
+			}),
+		}
+		h := newHandler(lfsTestConfig(), handlerOptions{Client: client})
+		rec := postLFSBatch(t, h, nil, `{"operation":"download"}`)
+		assertLFSBatchJSONError(t, rec, http.StatusBadGateway, "upstream request failed")
+	})
+
+	t.Run("upstream_truncated_body", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
+					Body:          io.NopCloser(strings.NewReader(`{"objects":[]}`)),
+					ContentLength: 100,
+				}, nil
+			}),
+		}
+		h := newHandler(lfsTestConfig(), handlerOptions{Client: client})
+		rec := postLFSBatch(t, h, nil, `{"operation":"download"}`)
+		assertLFSBatchJSONError(t, rec, http.StatusBadGateway, "upstream request failed")
+	})
+
+	t.Run("upstream_transport_error", func(t *testing.T) {
+		const sentinelAuth = "Basic U0VOVElORUxfVE9LRU4="
+		const sentinelHref = "https://objects.githubusercontent.com/secret/path?X-Amz-Signature=SENTINEL_SIG"
+		logger, logs := newTestLogger()
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return nil, errors.New("dial failed for " + sentinelHref + " with " + sentinelAuth)
+			}),
+		}
+		cfg := lfsTestConfig()
+		cfg.AuthPassthrough = true
+		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+		rec := postLFSBatch(t, h, http.Header{"Authorization": {sentinelAuth}}, `{"operation":"download"}`)
+		assertLFSBatchJSONError(t, rec, http.StatusBadGateway, "upstream request failed")
+		for _, forbidden := range []string{sentinelAuth, sentinelHref, "SENTINEL_SIG"} {
+			if strings.Contains(rec.Body.String(), forbidden) {
+				t.Fatalf("error response leaked %q: %s", forbidden, rec.Body.String())
+			}
+			if strings.Contains(logs.String(), forbidden) {
+				t.Fatalf("logs leaked %q: %s", forbidden, logs.String())
+			}
+		}
+		if !strings.Contains(logs.String(), `"error_kind":"upstream_error"`) {
+			t.Fatalf("logs=%s, want error_kind=upstream_error", logs.String())
+		}
+	})
+
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprintf("upstream_redirect_%d", status), func(t *testing.T) {
+			const sentinelAuth = "Basic U0VOVElORUxfUkVESVJFQ1Q="
+			const sentinelLoc = "https://github.com/other/repo.git/info/lfs/objects/batch?token=SENTINEL_LOC"
+			logger, logs := newTestLogger()
+			client := scriptUpstream(
+				status,
+				http.Header{"Location": {sentinelLoc}},
+				"",
+				nil,
+			)
+			cfg := lfsTestConfig()
+			cfg.AuthPassthrough = true
+			h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+			rec := postLFSBatch(t, h, http.Header{"Authorization": {sentinelAuth}}, `{"operation":"download"}`)
+			assertLFSBatchJSONError(t, rec, http.StatusBadGateway, errUnsupportedRedirect.Error())
+			for _, forbidden := range []string{sentinelAuth, sentinelLoc, "SENTINEL_LOC"} {
+				if strings.Contains(rec.Body.String(), forbidden) {
+					t.Fatalf("error response leaked %q: %s", forbidden, rec.Body.String())
+				}
+				if strings.Contains(logs.String(), forbidden) {
+					t.Fatalf("logs leaked %q: %s", forbidden, logs.String())
+				}
+			}
+			if !strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) {
+				t.Fatalf("logs=%s, want error_kind=upstream_redirect", logs.String())
 			}
 		})
 	}
+}
+
+type errReader struct {
+	err error
+}
+
+func (e errReader) Read([]byte) (int, error) {
+	return 0, e.err
 }
 
 func mustJSONString(t *testing.T, s string) string {
