@@ -152,6 +152,47 @@ func TestParseCommand(t *testing.T) {
 	}
 }
 
+func TestCLIHelpContent(t *testing.T) {
+	if strings.Contains(cliUsage, "Environment:") {
+		t.Fatalf("cliUsage should remain concise, got %q", cliUsage)
+	}
+	_, envSection, ok := strings.Cut(cliHelp, "\nEnvironment:\n")
+	if !ok {
+		t.Fatalf("cliHelp missing Environment section:\n%s", cliHelp)
+	}
+	wantVars := []struct {
+		name   string
+		tokens []string
+	}{
+		{"LISTEN_ADDR", []string{"127.0.0.1:8080", "127.0.0.1", "::1", "localhost", "1-65535"}},
+		{"MAX_CONCURRENT", []string{"default 8", "1-10000"}},
+		{"REQUESTS_PER_SECOND", []string{"default 10", "1-10000"}},
+		{"REQUEST_BURST", []string{"default 20", "1-10000"}},
+		{"GIT_REQUEST_MAX_BYTES", []string{"default 33554432", "1 GiB"}},
+		{"GIT_PUSH_MAX_BYTES", []string{"default 134217728", "1 GiB"}},
+		{"ENABLE_AUTH_PASSTHROUGH", []string{"default false"}},
+		{"ENABLE_PUSH", []string{"default false", "ENABLE_AUTH_PASSTHROUGH=true"}},
+		{"ENABLE_RELEASE_DOWNLOAD", []string{"default false"}},
+		{"ENABLE_ARCHIVE_DOWNLOAD", []string{"default false"}},
+		{"ENABLE_LFS", []string{"default false"}},
+	}
+	lines := strings.Split(envSection, "\n")
+	if len(lines) != len(wantVars) {
+		t.Fatalf("Environment section has %d lines, want %d:\n%s", len(lines), len(wantVars), envSection)
+	}
+	for i, want := range wantVars {
+		line := lines[i]
+		if !strings.HasPrefix(strings.TrimSpace(line), want.name+" ") {
+			t.Errorf("line %d = %q, want entry for %s in canonical order", i, line, want.name)
+		}
+		for _, tok := range want.tokens {
+			if !strings.Contains(line, tok) {
+				t.Errorf("%s help line %q missing %q", want.name, line, tok)
+			}
+		}
+	}
+}
+
 func TestResolveBuildInfoAndString(t *testing.T) {
 	if readBuildInfo() == nil {
 		t.Fatal("readBuildInfo() = nil")
