@@ -273,11 +273,11 @@ func TestParseTargetBoundaries(t *testing.T) {
 		})
 	}
 	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false, false, false)
-	if err == nil || err.Error() != "invalid upstream URL" {
+	if err == nil || err.Error() != "invalid upstream URL: expected an https://github.com URL" {
 		t.Fatalf("newline path err=%v", err)
 	}
 	_, err = parseTarget(http.MethodGet, "//github.com/o/r.git/info/refs", "service=git-upload-pack", false, false, false, false)
-	if err == nil || err.Error() != "invalid upstream URL" {
+	if err == nil || err.Error() != "invalid upstream URL scheme: only https://github.com URLs are supported" {
 		t.Fatalf("double-slash path err=%v", err)
 	}
 	if _, ok := decodePathSegment("%zz"); ok {
@@ -292,6 +292,155 @@ func TestParseTargetBoundaries(t *testing.T) {
 	if err != nil || direct.UpstreamURL.Scheme != "https" || direct.UpstreamURL.Host != allowedUpstreamHost {
 		t.Fatalf("direct parseUpstreamURL got=%+v err=%v", direct, err)
 	}
+}
+
+func TestParseTargetErrorMessages(t *testing.T) {
+	tests := []struct {
+		name     string
+		method   string
+		path     string
+		allowLFS bool
+		wantErr  string
+		forbid   []string
+	}{
+		{
+			name:    "bare_repo_url",
+			method:  http.MethodGet,
+			path:    "/https://github.com/torvalds/linux",
+			wantErr: "missing GitHub path suffix: expected a Git Smart HTTP or supported download endpoint after <owner>/<repo>",
+			forbid:  []string{"invalid owner or repository", "torvalds", "linux"},
+		},
+		{
+			name:    "bare_repo_url_with_dotgit",
+			method:  http.MethodGet,
+			path:    "/https://github.com/torvalds/linux.git",
+			wantErr: "missing GitHub path suffix: expected a Git Smart HTTP or supported download endpoint after <owner>/<repo>",
+			forbid:  []string{"invalid owner or repository", "torvalds", "linux"},
+		},
+		{
+			name:    "owner_only_url",
+			method:  http.MethodGet,
+			path:    "/https://github.com/torvalds",
+			wantErr: "invalid owner or repository",
+		},
+		{
+			name:    "invalid_owner_bare_repo",
+			method:  http.MethodGet,
+			path:    "/https://github.com/-bad/linux",
+			wantErr: "invalid owner or repository",
+		},
+		{
+			name:    "invalid_repo_dotdot_bare",
+			method:  http.MethodGet,
+			path:    "/https://github.com/torvalds/..",
+			wantErr: "invalid owner or repository",
+		},
+		{
+			name:    "invalid_repo_dotgit_only",
+			method:  http.MethodGet,
+			path:    "/https://github.com/torvalds/.git",
+			wantErr: "invalid owner or repository",
+		},
+		{
+			name:    "invalid_repo_double_dotgit",
+			method:  http.MethodGet,
+			path:    "/https://github.com/torvalds/linux.git.git",
+			wantErr: "invalid owner or repository",
+		},
+		{
+			name:    "non_https_scheme",
+			method:  http.MethodGet,
+			path:    "/http://github.com/torvalds/linux.git/info/refs?service=git-upload-pack",
+			wantErr: "invalid upstream URL scheme: only https://github.com URLs are supported",
+			forbid:  []string{"torvalds", "linux"},
+		},
+		{
+			name:    "userinfo_rejected_without_echo",
+			method:  http.MethodGet,
+			path:    "/https://alice:secretpat@github.com/o/r.git/info/refs?service=git-upload-pack",
+			wantErr: "upstream URL must not include userinfo; only https://github.com URLs are supported",
+			forbid:  []string{"alice", "secretpat"},
+		},
+		{
+			name:    "backslash_in_path",
+			method:  http.MethodGet,
+			path:    "/https://github.com/o/r%5c.git/info/refs?service=git-upload-pack",
+			wantErr: "upstream URL path contains disallowed characters; only https://github.com URLs are supported",
+		},
+		{
+			name:    "disallowed_host_lfs_off",
+			method:  http.MethodGet,
+			path:    "/https://raw.githubusercontent.com/o/r/main/a.txt",
+			wantErr: "disallowed upstream host: only https://github.com URLs are supported",
+			forbid:  []string{"raw.githubusercontent.com"},
+		},
+		{
+			name:     "disallowed_host_lfs_on",
+			method:   http.MethodGet,
+			path:     "/https://evil.example/bucket/item",
+			allowLFS: true,
+			wantErr:  "disallowed upstream host: only https://github.com and allowed Git LFS storage hosts are supported",
+			forbid:   []string{"evil.example"},
+		},
+		{
+			name:     "lfs_storage_wrong_method",
+			method:   http.MethodPost,
+			path:     "/https://objects.githubusercontent.com/bucket/item?sig=secret",
+			allowLFS: true,
+			wantErr:  "unsupported HTTP method for Git LFS object download",
+			forbid:   []string{"objects.githubusercontent.com", "secret"},
+		},
+		{
+			name:     "lfs_storage_unsafe_path",
+			method:   http.MethodGet,
+			path:     "/https://objects.githubusercontent.com/a/../b?sig=secret",
+			allowLFS: true,
+			wantErr:  "invalid Git LFS object download path",
+			forbid:   []string{"objects.githubusercontent.com", "secret"},
+		},
+		{
+			name:    "unsupported_github_path",
+			method:  http.MethodGet,
+			path:    "/https://github.com/o/r/blob/main/README.md",
+			wantErr: "unsupported GitHub path or HTTP method: only Git Smart HTTP and enabled download or LFS endpoints are supported",
+			forbid:  []string{"README.md"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.path, nil)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, tt.allowLFS)
+			if err == nil {
+				t.Fatalf("expected error %q, got nil", tt.wantErr)
+			}
+			if err.Error() != tt.wantErr {
+				t.Fatalf("err=%q, want %q", err.Error(), tt.wantErr)
+			}
+			for _, forbidden := range tt.forbid {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Fatalf("err=%q unexpectedly contains %q", err.Error(), forbidden)
+				}
+			}
+		})
+	}
+
+	t.Run("fragment_rejected_without_echo", func(t *testing.T) {
+		_, err := parseUpstreamURL(http.MethodGet, &url.URL{
+			Scheme:   "https",
+			Host:     "github.com",
+			Path:     "/o/r.git/info/refs",
+			RawQuery: "service=git-upload-pack",
+			Fragment: "secret-frag",
+		}, false, false, false, false)
+		want := "upstream URL must not include a fragment; only https://github.com URLs are supported"
+		if err == nil || err.Error() != want {
+			t.Fatalf("err=%v, want %q", err, want)
+		}
+		if strings.Contains(err.Error(), "secret-frag") {
+			t.Fatalf("err=%q leaked fragment", err.Error())
+		}
+	})
 }
 
 func TestParseTargetFeatureDisabled(t *testing.T) {

@@ -608,7 +608,7 @@ func TestSentinelCredentialAbsentFromLogsAndErrors(t *testing.T) {
 		client                                  *http.Client
 		want                                    int
 	}{
-		{"400", "/https://github.com/o/r/blob/main/README.md", "unsupported GitHub path or HTTP method\n", `"error_kind":"invalid_target"`, "", "", noUpstream, http.StatusBadRequest},
+		{"400", "/https://github.com/o/r/blob/main/README.md", "unsupported GitHub path or HTTP method: only Git Smart HTTP and enabled download or LFS endpoints are supported\n", `"error_kind":"invalid_target"`, "", "", noUpstream, http.StatusBadRequest},
 		{"403", "/https://github.com/o/r/archive/refs/heads/main.zip", "archive downloads are disabled on this relay\n", `"error_kind":"feature_disabled"`, "", "", noUpstream, http.StatusForbidden},
 		{"401", infoRefsPath, "", "", "", "", scriptUpstream(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {`Basic realm="GitHub"`}}, "unauthorized", nil), http.StatusUnauthorized},
 		{"500", infoRefsPath, "", `"msg":"upstream error response"`, "", "", scriptUpstream(http.StatusInternalServerError, nil, "upstream", nil), http.StatusInternalServerError},
@@ -909,14 +909,15 @@ func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
 			n          int
 			chunked    bool
 			want       int
+			wantSubstr string
 		}{
-			{"upload_limit", uploadPackPath, uploadHdr, 1024, false, http.StatusOK},
-			{"upload_over", uploadPackPath, uploadHdr, 1025, false, http.StatusRequestEntityTooLarge},
-			{"receive_limit", receivePack, recvHdr, 2048, false, http.StatusOK},
-			{"receive_over", receivePack, recvHdr, 2049, false, http.StatusRequestEntityTooLarge},
-			{"chunked_upload_over", uploadPackPath, uploadHdr, 1025, true, http.StatusRequestEntityTooLarge},
-			{"chunked_receive_between", receivePack, recvHdr, 1500, true, http.StatusOK},
-			{"chunked_receive_over", receivePack, recvHdr, 2049, true, http.StatusRequestEntityTooLarge},
+			{"upload_limit", uploadPackPath, uploadHdr, 1024, false, http.StatusOK, ""},
+			{"upload_over", uploadPackPath, uploadHdr, 1025, false, http.StatusRequestEntityTooLarge, "0.00 MiB, 1024 bytes"},
+			{"receive_limit", receivePack, recvHdr, 2048, false, http.StatusOK, ""},
+			{"receive_over", receivePack, recvHdr, 2049, false, http.StatusRequestEntityTooLarge, "0.00 MiB, 2048 bytes"},
+			{"chunked_upload_over", uploadPackPath, uploadHdr, 1025, true, http.StatusRequestEntityTooLarge, "0.00 MiB, 1024 bytes"},
+			{"chunked_receive_between", receivePack, recvHdr, 1500, true, http.StatusOK, ""},
+			{"chunked_receive_over", receivePack, recvHdr, 2049, true, http.StatusRequestEntityTooLarge, "0.00 MiB, 2048 bytes"},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
 				before := calls.Load()
@@ -929,6 +930,9 @@ func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
 				if out.Code != tt.want {
 					t.Fatalf("code=%d body=%s", out.Code, out.Body.String())
 				}
+				if tt.wantSubstr != "" && !strings.Contains(out.Body.String(), tt.wantSubstr) {
+					t.Fatalf("body=%q, want substring %q", out.Body.String(), tt.wantSubstr)
+				}
 				if !tt.chunked && tt.want == http.StatusRequestEntityTooLarge && calls.Load() != before {
 					t.Fatalf("calls=%d want=%d", calls.Load(), before)
 				}
@@ -937,6 +941,34 @@ func TestGitReceivePackHeadersLimitsAndMetrics(t *testing.T) {
 				}
 			})
 		}
+		t.Run("default_mib_limits_in_413_body", func(t *testing.T) {
+			defCfg := testConfig()
+			defCfg.EnablePush = true
+			defCfg.AuthPassthrough = true
+			defCfg.GitRequestBytes = 32 << 20
+			defCfg.GitPushBytes = 128 << 20
+			defHandler := newHandler(defCfg, handlerOptions{Client: noUpstream})
+
+			fetchReq := httptest.NewRequest(http.MethodPost, uploadPackPath, nil)
+			fetchReq.Header = uploadHdr.Clone()
+			fetchReq.ContentLength = (32 << 20) + 1
+			fetchOut := httptest.NewRecorder()
+			defHandler.ServeHTTP(fetchOut, fetchReq)
+			if fetchOut.Code != http.StatusRequestEntityTooLarge ||
+				fetchOut.Body.String() != "git request body too large (limit: 32 MiB, 33554432 bytes)\n" {
+				t.Fatalf("fetch 413 code=%d body=%q", fetchOut.Code, fetchOut.Body.String())
+			}
+
+			pushReq := httptest.NewRequest(http.MethodPost, receivePack, nil)
+			pushReq.Header = recvHdr.Clone()
+			pushReq.ContentLength = (128 << 20) + 1
+			pushOut := httptest.NewRecorder()
+			defHandler.ServeHTTP(pushOut, pushReq)
+			if pushOut.Code != http.StatusRequestEntityTooLarge ||
+				pushOut.Body.String() != "git request body too large (limit: 128 MiB, 134217728 bytes)\n" {
+				t.Fatalf("push 413 code=%d body=%q", pushOut.Code, pushOut.Body.String())
+			}
+		})
 		if !strings.Contains(logs.String(), `"error_kind":"body_too_large"`) {
 			t.Fatalf("logs=%s", logs.String())
 		}
@@ -1058,8 +1090,22 @@ func TestClientAbortAndUpstreamTimeout(t *testing.T) {
 		Logger: logger,
 	})
 	out = proxyRequest(t, h, http.MethodGet, infoRefsPath, nil, "")
-	if out.Code != http.StatusBadGateway || !strings.Contains(logs.String(), `"error_kind":"upstream_timeout"`) {
-		t.Fatalf("code=%d logs=%s", out.Code, logs.String())
+	if out.Code != http.StatusGatewayTimeout || out.Body.String() != "upstream request timed out\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_timeout"`) {
+		t.Fatalf("code=%d body=%q logs=%s", out.Code, out.Body.String(), logs.String())
+	}
+	metrics = proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+	if !strings.Contains(metrics.Body.String(), "gitrelay_upstream_errors_total 1\n") {
+		t.Fatal(metrics.Body.String())
+	}
+
+	logs.Reset()
+	h = newHandler(testConfig(), handlerOptions{
+		Client: errorClient(errors.New("connection refused")),
+		Logger: logger,
+	})
+	out = proxyRequest(t, h, http.MethodGet, infoRefsPath, nil, "")
+	if out.Code != http.StatusBadGateway || out.Body.String() != "upstream request failed\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_error"`) {
+		t.Fatalf("non-timeout code=%d body=%q logs=%s", out.Code, out.Body.String(), logs.String())
 	}
 	metrics = proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
 	if !strings.Contains(metrics.Body.String(), "gitrelay_upstream_errors_total 1\n") {

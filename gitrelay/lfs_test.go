@@ -464,8 +464,8 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 		{"duplicate_non_operation_key", lfsBatchMediaType, "", `{"operation":"download","objects":[],"objects":[]}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
 		{"trailing_json_object", lfsBatchMediaType, "", `{"operation":"download"}{"operation":"upload"}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
 		{"trailing_garbage", lfsBatchMediaType, "", `{"operation":"download"} garbage`, false, http.StatusBadRequest, "invalid git lfs batch request"},
-		{"too_large_known_len", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), false, http.StatusRequestEntityTooLarge, "git lfs batch request body too large"},
-		{"too_large_chunked", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), true, http.StatusRequestEntityTooLarge, "git lfs batch request body too large"},
+		{"too_large_known_len", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), false, http.StatusRequestEntityTooLarge, "git lfs batch request body too large (limit: 1 MiB, 1048576 bytes)"},
+		{"too_large_chunked", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), true, http.StatusRequestEntityTooLarge, "git lfs batch request body too large (limit: 1 MiB, 1048576 bytes)"},
 	}
 
 	for _, tc := range cases {
