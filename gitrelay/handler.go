@@ -147,6 +147,14 @@ func mustUpstreamRequest(ctx context.Context, method, rawURL string, body io.Rea
 	return req
 }
 
+func formatByteLimit(limit int64) string {
+	const mib = 1 << 20
+	if limit%mib == 0 {
+		return fmt.Sprintf("%d MiB, %d bytes", limit/mib, limit)
+	}
+	return fmt.Sprintf("%.2f MiB, %d bytes", float64(limit)/float64(mib), limit)
+}
+
 func redirectErrorDetails(err error) (errorKind, message string, ok bool) {
 	switch {
 	case errors.Is(err, errRedirectLoop):
@@ -278,7 +286,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		}
 		if r.ContentLength > lfsBatchMaxRequestBytes {
 			errorKind = "body_too_large"
-			http.Error(w, "git lfs batch request body too large", http.StatusRequestEntityTooLarge)
+			http.Error(w, fmt.Sprintf("git lfs batch request body too large (limit: %s)", formatByteLimit(lfsBatchMaxRequestBytes)), http.StatusRequestEntityTooLarge)
 			return
 		}
 		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, lfsBatchMaxRequestBytes)}
@@ -286,7 +294,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		if readErr != nil {
 			if _, ok := errors.AsType[*http.MaxBytesError](readErr); ok {
 				errorKind = "body_too_large"
-				http.Error(w, "git lfs batch request body too large", http.StatusRequestEntityTooLarge)
+				http.Error(w, fmt.Sprintf("git lfs batch request body too large (limit: %s)", formatByteLimit(lfsBatchMaxRequestBytes)), http.StatusRequestEntityTooLarge)
 				return
 			}
 			if r.Context().Err() != nil {
@@ -322,7 +330,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		limit := target.Action.maxRequestBytes(h.cfg)
 		if r.ContentLength > limit {
 			errorKind = "body_too_large"
-			http.Error(w, "git request body too large", http.StatusRequestEntityTooLarge)
+			http.Error(w, fmt.Sprintf("git request body too large (limit: %s)", formatByteLimit(limit)), http.StatusRequestEntityTooLarge)
 			return
 		}
 		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, limit)}
@@ -351,7 +359,8 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		}
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			errorKind = "body_too_large"
-			http.Error(w, "git request body too large", http.StatusRequestEntityTooLarge)
+			limit := target.Action.maxRequestBytes(h.cfg)
+			http.Error(w, fmt.Sprintf("git request body too large (limit: %s)", formatByteLimit(limit)), http.StatusRequestEntityTooLarge)
 			return
 		}
 		if r.Context().Err() != nil {
@@ -361,12 +370,16 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		}
 		h.stats.upstreamErrors.Add(1)
 		errorKind = "upstream_error"
+		status := http.StatusBadGateway
+		msg := "upstream request failed"
 		if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
 			errorKind = "upstream_timeout"
+			status = http.StatusGatewayTimeout
+			msg = "upstream request timed out"
 		}
 		h.log.Error("upstream request failed", "action", action, "repo", repo,
 			"error_kind", errorKind, "error_type", fmt.Sprintf("%T", err))
-		http.Error(w, "upstream request failed", http.StatusBadGateway)
+		http.Error(w, msg, status)
 		return
 	}
 	defer resp.Body.Close()

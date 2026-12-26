@@ -135,8 +135,9 @@ E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz ./s
 | `git push` 返回 `403`（`git push is disabled on this relay`） | 服务端处于默认只读模式（未开启 `ENABLE_PUSH`） | 如需直推，按第 2 节配置 `pushInsteadOf` 或请服务端开启 `ENABLE_PUSH` |
 | 下载公开 Release / Archive 返回 `403`（`release downloads are disabled on this relay` / `archive downloads are disabled on this relay`） | 路径格式合法，但服务端未开启对应可选下载开关 | 联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true` 或 `ENABLE_ARCHIVE_DOWNLOAD=true` |
 | Git LFS 拉取或推送返回 `403`（`git lfs is disabled on this relay` / `git lfs upload is disabled on this relay`） | 服务端未开启 `ENABLE_LFS=true`，或触发了 LFS 上传（只读 LFS 代理无条件拒绝 `operation: "upload"`，与 `ENABLE_PUSH` 无关） | 联系服务端开启 `ENABLE_LFS=true`；只读中继不支持 LFS 上传，推送请直连上游 |
-| 请求 Raw 或其他非法路径返回 `400`（`unsupported GitHub path or HTTP method`） | 路径格式错误、携带非法查询参数或属于不支持的 GitHub 路径（如 Raw） | 核对仓库地址与路径格式；Raw 不在中继支持范围内 |
-| 请求返回 `413` | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB） | 拆分提交历史后再推送，或按需由服务端调整上限 |
+| 请求返回 `400`（如 `missing GitHub path suffix`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（缺少 Git Smart HTTP 或下载后缀）、使用了非 `https://github.com` 协议/主机、携带非法查询参数，或属于不支持的 GitHub 路径（如 Raw） | 核对目标地址格式并使用 `git clone` / `curl` 请求受支持端点；Raw 不在中继支持范围内 |
+| 请求返回 `413`（响应体包含当前生效的 MiB 与字节上限） | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB、LFS batch 固定 1 MiB） | 拆分提交历史后再推送，或按需由服务端调整 `GIT_REQUEST_MAX_BYTES` / `GIT_PUSH_MAX_BYTES` |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
 | 请求返回 `502`（`upstream redirect loop` / `upstream redirect limit exceeded` / `unsupported upstream redirect`） | 上游重定向发生自环、下载跳转超过 2 跳上限，或重定向未通过校验（如 `POST` 重定向、跨主机跳转、非法目标） | 用 `git ls-remote` 或 `curl -I` 检查上游真实地址与跳转链，或联系服务端查日志 |
-| 请求返回 `502`（`upstream request failed`） | 上游网络连接失败、断流或响应超时 | 稍后重试，或联系服务端查看上游连通性与日志 |
+| 请求返回 `502`（`upstream request failed`） | 上游网络连接失败或传输中断 | 稍后重试，或联系服务端查看上游连通性与日志 |
+| 请求返回 `504`（`upstream request timed out`） | 上游 GitHub 请求超时 | 稍后重试，或联系服务端检查上游网络延迟与日志 |

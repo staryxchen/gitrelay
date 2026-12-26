@@ -458,6 +458,12 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 			if rec.Code != tc.wantCode {
 				t.Fatalf("status=%d body=%q, want %d", rec.Code, rec.Body.String(), tc.wantCode)
 			}
+			if tc.wantCode == http.StatusRequestEntityTooLarge {
+				wantBody := "git lfs batch request body too large (limit: 1 MiB, 1048576 bytes)\n"
+				if rec.Body.String() != wantBody {
+					t.Fatalf("413 body=%q, want %q", rec.Body.String(), wantBody)
+				}
+			}
 		})
 	}
 	if upstreamCalls.Load() != 0 {
