@@ -97,7 +97,7 @@ ss -tlnp | grep :443
 - `proxy_set_header Host $host;` 必须保留：开启 `ENABLE_LFS=true` 时，`gitrelay` 直接使用请求的 `Host` 改写 LFS batch 响应中的下载链接，缺少该头会导致客户端拿到回环地址而下载失败。
 - `proxy_buffering off;` 与 `proxy_request_buffering off;` 必须保留，避免 Nginx 缓冲大体积 packfile、`git push` 上传流或拖慢 Git 进度输出；同时保持 `proxy_http_version 1.1;`、`proxy_connect_timeout 5s;` 与 `proxy_read_timeout 70s;`。
 - `client_max_body_size 128m;` 与默认 `GIT_PUSH_MAX_BYTES=134217728`（128 MiB）对齐；若在 `/etc/gitrelay/gitrelay.env` 中调大 `GIT_PUSH_MAX_BYTES`，需同步提高 `client_max_body_size`，否则大推送会在到达 `gitrelay` 前被 Nginx 以 `413` 拦截。
-- 模板通过 `access_log off;` 与 `error_log ... error;` 避免将 `Authorization`、`Cookie`、`Proxy-Authorization`、`Set-Cookie` 或预签名查询参数写入磁盘日志。
+- 模板通过 `access_log off;` 关闭逐请求访问日志，并使用 `error_log /var/log/nginx/gitrelay.error.log error;`；`error` 级别日志不会记录敏感请求/响应头（`Authorization`、`Cookie`、`Proxy-Authorization`、`Set-Cookie`），但上游超时或连接错误时的 `error` 级别条目仍可能包含带查询参数的 `request` / `upstream` URL（例如预签名 LFS 链接）。若要求上游报错时也完全不落盘查询参数，可改用 `error_log /dev/null crit;`。
 
 修改完成后先校验语法再平滑重载 Nginx：
 
