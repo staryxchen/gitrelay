@@ -447,6 +447,8 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 		{"non_object_array", lfsBatchMediaType, "", `[]`, false, http.StatusBadRequest, "invalid git lfs batch request"},
 		{"non_object_null", lfsBatchMediaType, "", `null`, false, http.StatusBadRequest, "invalid git lfs batch request"},
 		{"non_string_operation", lfsBatchMediaType, "", `{"operation":123}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"null_operation", lfsBatchMediaType, "", `{"operation":null}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
+		{"malformed_objects_value", lfsBatchMediaType, "", `{"operation":"download","objects":[{bad}]}`, false, http.StatusBadRequest, "invalid git lfs batch request"},
 		{"missing_operation", lfsBatchMediaType, "", `{"objects":[]}`, false, http.StatusBadRequest, "unsupported git lfs batch operation"},
 		{"unknown_operation", lfsBatchMediaType, "", `{"operation":"verify"}`, false, http.StatusBadRequest, "unsupported git lfs batch operation"},
 		{"upload_disabled", lfsBatchMediaType, "", `{"operation":"upload"}`, false, http.StatusForbidden, errLFSUploadDisabled.Error()},
@@ -576,6 +578,67 @@ func TestLFSBatchRequestCanonicalForwarding(t *testing.T) {
 		len(parsed.Objects) != 1 || parsed.Objects[0].OID != `a\b` || parsed.Objects[0].Size != largeSize {
 		t.Fatalf("unexpected canonical request: %+v", parsed)
 	}
+
+	t.Run("large_payload_64bit_sizes_and_ampersand", func(t *testing.T) {
+		const (
+			numObjects = 1000
+			maxSize    = int64(9223372036854775807) // math.MaxInt64
+		)
+		var b bytes.Buffer
+		b.Grow(numObjects*104 + 128)
+		b.WriteString(`{"operation":"download","transfers":["basic"],"ref":{"name":"refs/heads/release&1"},"hash_algo":"sha256","objects":[`)
+		for i := range numObjects {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			size := largeSize + int64(i)
+			if i == numObjects-1 {
+				size = maxSize
+			}
+			fmt.Fprintf(&b, `{"oid":"%064x","size":%d}`, i, size)
+		}
+		b.WriteString(`]}`)
+
+		gotBody = nil
+		gotContentLen = 0
+		rec := postLFSBatch(t, h, nil, b.String())
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%q, want 200", rec.Code, rec.Body.String())
+		}
+		if gotContentLen != int64(len(gotBody)) {
+			t.Fatalf("upstream ContentLength=%d, len(body)=%d", gotContentLen, len(gotBody))
+		}
+		if bytes.Contains(gotBody, []byte(`\u0026`)) {
+			t.Fatalf("canonical request HTML-escaped '&'")
+		}
+		if !bytes.Contains(gotBody, []byte(`"refs/heads/release&1"`)) {
+			t.Fatalf("canonical request missing unescaped '&' in ref name")
+		}
+		if !bytes.Contains(gotBody, []byte(strconv.FormatInt(largeSize, 10))) ||
+			!bytes.Contains(gotBody, []byte(strconv.FormatInt(maxSize, 10))) {
+			t.Fatalf("canonical request lost 64-bit size precision")
+		}
+
+		var largeParsed struct {
+			Operation string `json:"operation"`
+			Ref       struct {
+				Name string `json:"name"`
+			} `json:"ref"`
+			Objects []struct {
+				OID  string `json:"oid"`
+				Size int64  `json:"size"`
+			} `json:"objects"`
+		}
+		if err := json.Unmarshal(gotBody, &largeParsed); err != nil {
+			t.Fatalf("unmarshal large forwarded body: %v", err)
+		}
+		if largeParsed.Operation != "download" || largeParsed.Ref.Name != "refs/heads/release&1" || len(largeParsed.Objects) != numObjects {
+			t.Fatalf("unexpected large canonical request metadata: op=%q ref=%q objects=%d", largeParsed.Operation, largeParsed.Ref.Name, len(largeParsed.Objects))
+		}
+		if largeParsed.Objects[0].Size != largeSize || largeParsed.Objects[numObjects-1].Size != maxSize {
+			t.Fatalf("unexpected boundary object sizes: first=%d last=%d", largeParsed.Objects[0].Size, largeParsed.Objects[numObjects-1].Size)
+		}
+	})
 }
 
 func TestLFSBatchResponseFailClosed(t *testing.T) {
@@ -942,6 +1005,40 @@ func makeLFSBatchPayload(n int) []byte {
 	}
 	b.WriteString(`]}`)
 	return b.Bytes()
+}
+
+func makeLFSBatchRequestPayload(n int) []byte {
+	var b bytes.Buffer
+	b.Grow(n*96 + 128)
+	b.WriteString(`{"operation":"download","transfers":["basic"],"ref":{"name":"refs/heads/a&b"},"hash_algo":"sha256","objects":[`)
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"oid":"%064x","size":%d}`, i, 1024+i)
+	}
+	b.WriteString(`]}`)
+	return b.Bytes()
+}
+
+func BenchmarkParseLFSBatchRequest(b *testing.B) {
+	for _, n := range []int{10, 100, 1000, 10000} {
+		body := makeLFSBatchRequestPayload(n)
+		b.Run(fmt.Sprintf("objects=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			b.ResetTimer()
+			for range b.N {
+				out, err := parseLFSBatchRequest(body)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(out) == 0 {
+					b.Fatal("empty output")
+				}
+			}
+		})
+	}
 }
 
 func BenchmarkRewriteLFSBatchResponse(b *testing.B) {
