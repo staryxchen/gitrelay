@@ -412,9 +412,26 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 		{"missing_content_type", "", "", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType},
 		{"compressed_body", lfsBatchMediaType, "gzip", `{"operation":"download"}`, false, http.StatusUnsupportedMediaType},
 		{"invalid_json", lfsBatchMediaType, "", `{not-json`, false, http.StatusBadRequest},
+		{"non_object_array", lfsBatchMediaType, "", `[]`, false, http.StatusBadRequest},
+		{"non_object_null", lfsBatchMediaType, "", `null`, false, http.StatusBadRequest},
+		{"non_string_operation", lfsBatchMediaType, "", `{"operation":123}`, false, http.StatusBadRequest},
 		{"missing_operation", lfsBatchMediaType, "", `{"objects":[]}`, false, http.StatusBadRequest},
 		{"unknown_operation", lfsBatchMediaType, "", `{"operation":"verify"}`, false, http.StatusBadRequest},
 		{"upload_disabled", lfsBatchMediaType, "", `{"operation":"upload"}`, false, http.StatusForbidden},
+		{"upload_with_case_variant_download", lfsBatchMediaType, "", `{"operation":"upload","Operation":"download","objects":[{"oid":"0000000000000000000000000000000000000000000000000000000000000000","size":1}]}`, false, http.StatusForbidden},
+		{"case_variant_download_then_upload", lfsBatchMediaType, "", `{"Operation":"download","operation":"upload"}`, false, http.StatusForbidden},
+		{"duplicate_operation_upload_then_download", lfsBatchMediaType, "", `{"operation":"upload","operation":"download"}`, false, http.StatusForbidden},
+		{"duplicate_operation_download_then_upload", lfsBatchMediaType, "", `{"operation":"download","operation":"upload"}`, false, http.StatusForbidden},
+		{"case_variant_upload", lfsBatchMediaType, "", `{"Operation":"upload"}`, false, http.StatusForbidden},
+		{"escaped_operation_upload", lfsBatchMediaType, "", `{"\u006fperation":"upload"}`, false, http.StatusForbidden},
+		{"case_variant_download_only", lfsBatchMediaType, "", `{"Operation":"download"}`, false, http.StatusBadRequest},
+		{"uppercase_operation_download_only", lfsBatchMediaType, "", `{"OPERATION":"download"}`, false, http.StatusBadRequest},
+		{"download_with_case_variant_download", lfsBatchMediaType, "", `{"operation":"download","Operation":"download"}`, false, http.StatusBadRequest},
+		{"duplicate_operation_download", lfsBatchMediaType, "", `{"operation":"download","operation":"download"}`, false, http.StatusBadRequest},
+		{"escaped_operation_download", lfsBatchMediaType, "", `{"\u006fperation":"download"}`, false, http.StatusBadRequest},
+		{"duplicate_non_operation_key", lfsBatchMediaType, "", `{"operation":"download","objects":[],"objects":[]}`, false, http.StatusBadRequest},
+		{"trailing_json_object", lfsBatchMediaType, "", `{"operation":"download"}{"operation":"upload"}`, false, http.StatusBadRequest},
+		{"trailing_garbage", lfsBatchMediaType, "", `{"operation":"download"} garbage`, false, http.StatusBadRequest},
 		{"too_large_known_len", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), false, http.StatusRequestEntityTooLarge},
 		{"too_large_chunked", lfsBatchMediaType, "", strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1), true, http.StatusRequestEntityTooLarge},
 	}
@@ -465,6 +482,65 @@ func TestLFSBatchRequestValidationAndUploadPolicy(t *testing.T) {
 	putRec := proxyRequest(t, hPush, http.MethodPut, "https://relay.example.com/https://objects.githubusercontent.com/lfs/obj", nil, "data")
 	if putRec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("PUT to storage host status=%d, want 405", putRec.Code)
+	}
+}
+
+func TestLFSBatchRequestCanonicalForwarding(t *testing.T) {
+	const largeSize = int64(9007199254740993) // 2^53 + 1
+	var gotBody []byte
+	var gotContentLen int64
+	client := scriptUpstream(
+		http.StatusOK,
+		http.Header{"Content-Type": {lfsBatchMediaType}},
+		`{"transfer":"basic","objects":[]}`,
+		func(r *http.Request) {
+			var err error
+			gotBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read upstream body: %v", err)
+			}
+			gotContentLen = r.ContentLength
+		},
+	)
+	h := newHandler(lfsTestConfig(), handlerOptions{Client: client})
+
+	rawReq := fmt.Sprintf(
+		"{\n  \"objects\": [{\"oid\": \"a\\\\b\", \"size\": %d}],\n  \"transfers\": [\"basic\"],\n  \"ref\": {\"name\": \"refs/heads/a&b\"},\n  \"hash_algo\": \"sha256\",\n  \"operation\": \"download\"\n} \n",
+		largeSize,
+	)
+	rec := postLFSBatch(t, h, nil, rawReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%q, want 200", rec.Code, rec.Body.String())
+	}
+	if gotContentLen != int64(len(gotBody)) {
+		t.Fatalf("upstream ContentLength=%d, len(body)=%d", gotContentLen, len(gotBody))
+	}
+	if bytes.Contains(gotBody, []byte(`\u0026`)) {
+		t.Fatalf("canonical request HTML-escaped '&': %s", string(gotBody))
+	}
+	if !strings.Contains(string(gotBody), strconv.FormatInt(largeSize, 10)) {
+		t.Fatalf("canonical request lost 64-bit size precision: %s", string(gotBody))
+	}
+
+	var parsed struct {
+		Operation string   `json:"operation"`
+		Transfers []string `json:"transfers"`
+		HashAlgo  string   `json:"hash_algo"`
+		Ref       struct {
+			Name string `json:"name"`
+		} `json:"ref"`
+		Objects []struct {
+			OID  string `json:"oid"`
+			Size int64  `json:"size"`
+		} `json:"objects"`
+	}
+	if err := json.Unmarshal(gotBody, &parsed); err != nil {
+		t.Fatalf("unmarshal forwarded body: %v (body=%s)", err, string(gotBody))
+	}
+	if parsed.Operation != "download" || len(parsed.Transfers) != 1 || parsed.Transfers[0] != "basic" ||
+		parsed.HashAlgo != "sha256" || parsed.Ref.Name != "refs/heads/a&b" ||
+		len(parsed.Objects) != 1 || parsed.Objects[0].OID != `a\b` || parsed.Objects[0].Size != largeSize {
+		t.Fatalf("unexpected canonical request: %+v", parsed)
 	}
 }
 
@@ -535,6 +611,21 @@ func TestLFSBatchResponseFailClosed(t *testing.T) {
 			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
 			body:    `not json`,
 		},
+		{
+			name:    "upstream_upload_action",
+			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
+			body:    `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"upload":{"href":"https://objects.githubusercontent.com/lfs/upload"}}}]}`,
+		},
+		{
+			name:    "upstream_verify_action",
+			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
+			body:    `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"verify":{"href":"https://github.com/o/r.git/info/lfs/objects/verify"}}}]}`,
+		},
+		{
+			name:    "upstream_download_and_verify_actions",
+			headers: http.Header{"Content-Type": {lfsBatchMediaType}},
+			body:    `{"transfer":"basic","objects":[{"oid":"oid1","size":10,"actions":{"download":{"href":"https://objects.githubusercontent.com/lfs/obj"},"verify":{"href":"https://github.com/o/r.git/info/lfs/objects/verify"}}}]}`,
+		},
 	}
 
 	for _, tc := range badResponses {
@@ -576,6 +667,10 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 			{"object_null", `{"objects":[null]}`, errInvalidLFSResponse},
 			{"object_wrong_type", `{"objects":["not-an-object"]}`, errInvalidLFSResponse},
 			{"actions_wrong_type", `{"objects":[{"oid":"o1","size":1,"actions":[]}]}`, errInvalidLFSResponse},
+			{"unexpected_action_upload", `{"objects":[{"oid":"o1","size":1,"actions":{"upload":{"href":"https://objects.githubusercontent.com/lfs/u"}}}]}`, errInvalidLFSResponse},
+			{"unexpected_action_verify", `{"objects":[{"oid":"o1","size":1,"actions":{"verify":{"href":"https://example.com/v"}}}]}`, errInvalidLFSResponse},
+			{"unexpected_action_other", `{"objects":[{"oid":"o1","size":1,"actions":{"custom":{"href":"https://objects.githubusercontent.com/lfs/c"}}}]}`, errInvalidLFSResponse},
+			{"download_with_verify", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":"https://objects.githubusercontent.com/lfs/d"},"verify":{"href":"https://example.com/v"}}}]}`, errInvalidLFSResponse},
 			{"download_wrong_type", `{"objects":[{"oid":"o1","size":1,"actions":{"download":"bad"}}]}`, errInvalidLFSResponse},
 			{"missing_href", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"expires_in":60}}}]}`, errInvalidLFSHref},
 			{"null_href", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":null}}}]}`, errInvalidLFSHref},
@@ -602,7 +697,7 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 			{"trailing_whitespace", "{\"transfer\":\"basic\",\"objects\":[]} \n\t"},
 			{"missing_actions", `{"objects":[{"oid":"o1","size":1}]}`},
 			{"null_actions", `{"objects":[{"oid":"o1","size":1,"actions":null}]}`},
-			{"missing_download", `{"objects":[{"oid":"o1","size":1,"actions":{"verify":{"href":"https://example.com/v"}}}]}`},
+			{"empty_actions", `{"objects":[{"oid":"o1","size":1,"actions":{}}]}`},
 			{"null_download", `{"objects":[{"oid":"o1","size":1,"actions":{"download":null}}]}`},
 		}
 		for _, tc := range cases {
@@ -626,7 +721,7 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 		)
 		input := fmt.Sprintf(
 			`{"transfer":"basic","custom_root":{"k":"v"},"objects":[`+
-				`{"oid":"oid1","size":%d,"custom_obj":true,"actions":{"verify":{"href":"https://github.com/verify"},"download":{"href":%q,"expires_in":3600,"custom_dl":"keep"}}},`+
+				`{"oid":"oid1","size":%d,"custom_obj":true,"actions":{"download":{"href":%q,"expires_in":3600,"custom_dl":"keep"}}},`+
 				`{"oid":"oid2","size":%d,"error":{"code":404,"message":"missing"}}`+
 				`]}`,
 			largeSize1, rawHref, largeSize2,
@@ -662,9 +757,6 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 				Size      int64  `json:"size"`
 				CustomObj bool   `json:"custom_obj"`
 				Actions   *struct {
-					Verify *struct {
-						Href string `json:"href"`
-					} `json:"verify"`
 					Download *struct {
 						Href      string `json:"href"`
 						ExpiresIn int    `json:"expires_in"`
@@ -685,7 +777,7 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 		}
 		obj0 := parsed.Objects[0]
 		if obj0.Size != largeSize1 || !obj0.CustomObj ||
-			obj0.Actions == nil || obj0.Actions.Verify == nil || obj0.Actions.Verify.Href != "https://github.com/verify" ||
+			obj0.Actions == nil ||
 			obj0.Actions.Download == nil || obj0.Actions.Download.Href != wantHref ||
 			obj0.Actions.Download.ExpiresIn != 3600 || obj0.Actions.Download.CustomDL != "keep" {
 			t.Fatalf("unexpected object[0]: %+v", obj0)
