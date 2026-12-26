@@ -420,7 +420,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
 			return
 		}
-		rewritten, rewriteErr := rewriteLFSBatchResponse(r.Host, respBody)
+		rewritten, rewriteErr := rewriteLFSBatchResponse(lfsRewriteScheme(r), r.Host, respBody)
 		if rewriteErr != nil {
 			h.stats.upstreamErrors.Add(1)
 			if errors.Is(rewriteErr, errInvalidLFSHref) {
@@ -529,6 +529,27 @@ func (w *flushWriter) flush(now time.Time) error {
 		w.lastFlush = now
 	}
 	return nil
+}
+
+func firstForwardedProto(values []string) string {
+	for _, v := range values {
+		for token := range strings.SplitSeq(v, ",") {
+			if proto := strings.TrimSpace(token); proto != "" {
+				return proto
+			}
+		}
+	}
+	return ""
+}
+
+func lfsRewriteScheme(r *http.Request) string {
+	if r.TLS != nil || !isLoopbackRequestHost(r.Host) {
+		return "https"
+	}
+	if strings.EqualFold(firstForwardedProto(r.Header.Values("X-Forwarded-Proto")), "https") {
+		return "https"
+	}
+	return "http"
 }
 
 func isPublicDownloadRoute(escapedPath, segment string) bool {

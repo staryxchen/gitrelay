@@ -1981,3 +1981,108 @@ func TestSchemeLessGitHubPaths(t *testing.T) {
 		t.Fatalf("double-slash GET status=%d, want 400", doubleSlashGet.Code)
 	}
 }
+
+func TestLFSBatchRewriteSchemeAndCasing(t *testing.T) {
+	const (
+		batchPath    = "/https://github.com/o/r.git/info/lfs/objects/batch"
+		rawHref      = "HTTPS://Objects.GitHubUserContent.com/lfs/obj1?X-Amz-Signature=AbC123"
+		normHref     = "https://objects.githubusercontent.com/lfs/obj1?X-Amz-Signature=AbC123"
+		upstreamResp = `{"transfer":"basic","objects":[{"oid":"oid1","size":42,"actions":{"download":{"href":"` + rawHref + `"}}}]}`
+	)
+
+	client := scriptUpstream(
+		http.StatusOK,
+		http.Header{"Content-Type": {lfsBatchMediaType}},
+		upstreamResp,
+		nil,
+	)
+	cfg := testConfig()
+	cfg.EnableLFS = true
+	h := newHandler(cfg, handlerOptions{Client: client})
+
+	cases := []struct {
+		name       string
+		host       string
+		withTLS    bool
+		xfp        []string
+		wantScheme string
+	}{
+		{"loopback_ipv4_port", "127.0.0.1:18080", false, nil, "http"},
+		{"loopback_ipv4_no_port", "127.0.0.1", false, nil, "http"},
+		{"loopback_localhost_port", "localhost:8080", false, nil, "http"},
+		{"loopback_localhost_mixed_case", "LocalHost:8080", false, nil, "http"},
+		{"loopback_localhost_no_port", "LOCALHOST", false, nil, "http"},
+		{"loopback_ipv6_bracketed_port", "[::1]:8080", false, nil, "http"},
+		{"loopback_ipv6_bracketed_no_port", "[::1]", false, nil, "http"},
+		{"loopback_ipv6_unbracketed", "::1", false, nil, "http"},
+		{"loopback_with_xfp_http", "127.0.0.1:18080", false, []string{"http"}, "http"},
+		{"loopback_with_xfp_http_then_https", "127.0.0.1:18080", false, []string{"http, https"}, "http"},
+		{"loopback_with_xfp_https", "127.0.0.1:18080", false, []string{"https"}, "https"},
+		{"loopback_with_xfp_https_uppercase", "localhost:8080", false, []string{"HTTPS"}, "https"},
+		{"loopback_with_xfp_https_then_http", "127.0.0.1:18080", false, []string{" https , http"}, "https"},
+		{"loopback_with_xfp_multi_header", "127.0.0.1:18080", false, []string{"https", "http"}, "https"},
+		{"loopback_with_tls", "127.0.0.1:18080", true, nil, "https"},
+		{"loopback_with_tls_and_xfp_http", "127.0.0.1:18080", true, []string{"http"}, "https"},
+		{"non_loopback_no_xfp", "relay.example.com", false, nil, "https"},
+		{"non_loopback_spoofed_xfp_http", "relay.example.com", false, []string{"http"}, "https"},
+		{"non_loopback_port_spoofed_xfp_http", "relay.example.com:8443", false, []string{"http"}, "https"},
+		{"non_loopback_localhost_subdomain", "localhost.example.com", false, []string{"http"}, "https"},
+		{"non_loopback_bracketed_localhost", "[localhost]:8080", false, []string{"http"}, "https"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://example.invalid"+batchPath, strings.NewReader(`{"operation":"download"}`))
+			req.Host = tc.host
+			req.Header.Set("Content-Type", lfsBatchMediaType)
+			for _, v := range tc.xfp {
+				req.Header.Add("X-Forwarded-Proto", v)
+			}
+			if tc.withTLS {
+				req.TLS = &tls.ConnectionState{}
+			} else {
+				req.TLS = nil
+			}
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%q, want 200", rec.Code, rec.Body.String())
+			}
+
+			var parsed struct {
+				Objects []struct {
+					Actions struct {
+						Download struct {
+							Href string `json:"href"`
+						} `json:"download"`
+					} `json:"actions"`
+				} `json:"objects"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+				t.Fatalf("unmarshal response: %v (body=%s)", err, rec.Body.String())
+			}
+			wantHref := tc.wantScheme + "://" + tc.host + "/" + normHref
+			if len(parsed.Objects) != 1 || parsed.Objects[0].Actions.Download.Href != wantHref {
+				t.Fatalf("got href=%q, want %q", parsed.Objects[0].Actions.Download.Href, wantHref)
+			}
+		})
+	}
+
+	t.Run("upstream_http_href_still_fails_closed_on_loopback", func(t *testing.T) {
+		httpClient := scriptUpstream(
+			http.StatusOK,
+			http.Header{"Content-Type": {lfsBatchMediaType}},
+			`{"transfer":"basic","objects":[{"oid":"oid1","size":42,"actions":{"download":{"href":"http://objects.githubusercontent.com/lfs/obj1"}}}]}`,
+			nil,
+		)
+		hHTTP := newHandler(cfg, handlerOptions{Client: httpClient})
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080"+batchPath, strings.NewReader(`{"operation":"download"}`))
+		req.Header.Set("Content-Type", lfsBatchMediaType)
+		rec := httptest.NewRecorder()
+		hHTTP.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d body=%q, want 502", rec.Code, rec.Body.String())
+		}
+	})
+}
