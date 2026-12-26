@@ -150,7 +150,9 @@ func newExhaustedRateLimitHandler(t *testing.T, client *http.Client) http.Handle
 	cfg.RequestsPerSec = 1
 	cfg.Burst = 1
 	h := newHandler(cfg, handlerOptions{Client: client})
-	_ = proxyRequest(t, h, http.MethodGet, "/metrics", nil, "") // exhaust burst
+	if rec := proxyRequest(t, h, http.MethodGet, "/invalid", nil, ""); rec.Code != http.StatusBadRequest { // exhaust burst
+		t.Fatalf("exhaust burst request returned %d, want 400", rec.Code)
+	}
 	return h
 }
 
@@ -347,7 +349,7 @@ func TestEndpointsMethodsMetricsAndLimits(t *testing.T) {
 	if metrics.Code != 200 ||
 		!strings.Contains(metrics.Body.String(), "gitrelay_rejected_method_total 4\n") ||
 		!strings.Contains(metrics.Body.String(), "gitrelay_uptime_seconds 42\n") ||
-		!strings.Contains(metrics.Body.String(), "gitrelay_active_requests 1\n") {
+		!strings.Contains(metrics.Body.String(), "gitrelay_active_requests 0\n") {
 		t.Fatal("unexpected metrics output", metrics.Code, metrics.Body.String())
 	}
 
@@ -369,6 +371,11 @@ func TestEndpointsMethodsMetricsAndLimits(t *testing.T) {
 	if out := proxyRequest(t, concHandler, "GET", infoRefsPath, nil, ""); out.Code != 429 {
 		t.Fatalf("concurrency limit not enforced: got %d", out.Code)
 	}
+	if out := proxyRequest(t, concHandler, "GET", "/metrics", nil, ""); out.Code != http.StatusOK ||
+		!strings.Contains(out.Body.String(), "gitrelay_active_requests 1\n") ||
+		!strings.Contains(out.Body.String(), "gitrelay_rejected_concurrency_total 1\n") {
+		t.Fatalf("metrics during concurrency saturation: code=%d\n%s", out.Code, out.Body.String())
+	}
 	close(release)
 	wg.Wait()
 	if firstCode != 200 {
@@ -381,14 +388,21 @@ func TestEndpointsMethodsMetricsAndLimits(t *testing.T) {
 		Client: noUpstream,
 		Now:    func() time.Time { return rateNow },
 	})
-	if out := proxyRequest(t, rateHandler, "GET", "/metrics", nil, ""); out.Code != 200 {
+	if out := proxyRequest(t, rateHandler, "GET", "/invalid", nil, ""); out.Code != http.StatusBadRequest {
 		t.Fatalf("initial burst request failed: %d", out.Code)
 	}
-	if out := proxyRequest(t, rateHandler, "GET", "/metrics", nil, ""); out.Code != 429 {
+	if out := proxyRequest(t, rateHandler, "GET", "/invalid", nil, ""); out.Code != http.StatusTooManyRequests {
 		t.Fatalf("rate limit not enforced: got %d", out.Code)
 	}
+	if out := proxyRequest(t, rateHandler, "GET", "/metrics", nil, ""); out.Code != http.StatusOK ||
+		!strings.Contains(out.Body.String(), "gitrelay_rejected_rate_limit_total 1\n") {
+		t.Fatalf("metrics during rate-limit exhaustion: code=%d\n%s", out.Code, out.Body.String())
+	}
+	if out := proxyRequest(t, rateHandler, "POST", "/metrics", nil, ""); out.Code != http.StatusTooManyRequests {
+		t.Fatalf("POST /metrics during rate-limit exhaustion: got %d, want 429", out.Code)
+	}
 	rateNow = rateNow.Add(time.Second)
-	if out := proxyRequest(t, rateHandler, "GET", "/metrics", nil, ""); out.Code != 200 {
+	if out := proxyRequest(t, rateHandler, "GET", "/invalid", nil, ""); out.Code != http.StatusBadRequest {
 		t.Fatalf("refilled token rejected: %d", out.Code)
 	}
 }
