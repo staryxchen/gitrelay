@@ -160,6 +160,14 @@ func redirectErrorDetails(err error) (errorKind, message string, ok bool) {
 	}
 }
 
+func writeTargetError(w http.ResponseWriter, action gitAction, msg string, status int) {
+	if action == actionLFSBatch {
+		writeLFSBatchError(w, msg, status)
+		return
+	}
+	http.Error(w, msg, status)
+}
+
 func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	w := &responseLog{ResponseWriter: out}
 	start := h.now()
@@ -234,6 +242,10 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, errFeatureDisabled) {
 			errorKind = "feature_disabled"
+			if errors.Is(err, errLFSDisabled) {
+				writeLFSBatchError(w, err.Error(), http.StatusForbidden)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
@@ -273,12 +285,12 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	if target.Action == actionLFSBatch {
 		if !isValidLFSBatchRequestMedia(r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding")) {
 			errorKind = "unsupported_media_type"
-			http.Error(w, "expected uncompressed git-lfs json request", http.StatusUnsupportedMediaType)
+			writeLFSBatchError(w, "expected uncompressed git-lfs json request", http.StatusUnsupportedMediaType)
 			return
 		}
 		if r.ContentLength > lfsBatchMaxRequestBytes {
 			errorKind = "body_too_large"
-			http.Error(w, "git lfs batch request body too large", http.StatusRequestEntityTooLarge)
+			writeLFSBatchError(w, "git lfs batch request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
 		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, lfsBatchMaxRequestBytes)}
@@ -286,7 +298,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		if readErr != nil {
 			if _, ok := errors.AsType[*http.MaxBytesError](readErr); ok {
 				errorKind = "body_too_large"
-				http.Error(w, "git lfs batch request body too large", http.StatusRequestEntityTooLarge)
+				writeLFSBatchError(w, "git lfs batch request body too large", http.StatusRequestEntityTooLarge)
 				return
 			}
 			if r.Context().Err() != nil {
@@ -295,18 +307,18 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 				return
 			}
 			errorKind = "invalid_lfs_request"
-			http.Error(w, "failed to read git lfs batch request", http.StatusBadRequest)
+			writeLFSBatchError(w, "failed to read git lfs batch request", http.StatusBadRequest)
 			return
 		}
 		canonicalBody, reqErr := parseLFSBatchRequest(reqBody)
 		if reqErr != nil {
 			if errors.Is(reqErr, errLFSUploadDisabled) {
 				errorKind = "feature_disabled"
-				http.Error(w, errLFSUploadDisabled.Error(), http.StatusForbidden)
+				writeLFSBatchError(w, errLFSUploadDisabled.Error(), http.StatusForbidden)
 				return
 			}
 			errorKind = "invalid_lfs_request"
-			http.Error(w, reqErr.Error(), http.StatusBadRequest)
+			writeLFSBatchError(w, reqErr.Error(), http.StatusBadRequest)
 			return
 		}
 		body = bytes.NewReader(canonicalBody)
@@ -346,12 +358,12 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		if kind, msg, ok := redirectErrorDetails(err); ok {
 			h.stats.upstreamErrors.Add(1)
 			errorKind = kind
-			http.Error(w, msg, http.StatusBadGateway)
+			writeTargetError(w, target.Action, msg, http.StatusBadGateway)
 			return
 		}
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			errorKind = "body_too_large"
-			http.Error(w, "git request body too large", http.StatusRequestEntityTooLarge)
+			writeTargetError(w, target.Action, "git request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
 		if r.Context().Err() != nil {
@@ -366,7 +378,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		}
 		h.log.Error("upstream request failed", "action", action, "repo", repo,
 			"error_kind", errorKind, "error_type", fmt.Sprintf("%T", err))
-		http.Error(w, "upstream request failed", http.StatusBadGateway)
+		writeTargetError(w, target.Action, "upstream request failed", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -381,7 +393,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			h.stats.upstreamErrors.Add(1)
 			kind, msg, _ := redirectErrorDetails(redirErr)
 			errorKind = kind
-			http.Error(w, msg, http.StatusBadGateway)
+			writeTargetError(w, target.Action, msg, http.StatusBadGateway)
 			return
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
@@ -393,7 +405,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		if ce := resp.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
 			h.stats.upstreamErrors.Add(1)
 			errorKind = "invalid_lfs_response"
-			http.Error(w, errInvalidLFSResponse.Error(), http.StatusBadGateway)
+			writeLFSBatchError(w, errInvalidLFSResponse.Error(), http.StatusBadGateway)
 			return
 		}
 		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, lfsBatchMaxResponseBytes+1))
@@ -405,19 +417,19 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			}
 			h.stats.upstreamErrors.Add(1)
 			errorKind = "upstream_error"
-			http.Error(w, "upstream request failed", http.StatusBadGateway)
+			writeLFSBatchError(w, "upstream request failed", http.StatusBadGateway)
 			return
 		}
 		if int64(len(respBody)) > lfsBatchMaxResponseBytes {
 			h.stats.upstreamErrors.Add(1)
 			errorKind = "lfs_response_too_large"
-			http.Error(w, "upstream lfs batch response too large", http.StatusBadGateway)
+			writeLFSBatchError(w, "upstream lfs batch response too large", http.StatusBadGateway)
 			return
 		}
 		if resp.ContentLength >= 0 && int64(len(respBody)) != resp.ContentLength {
 			h.stats.upstreamErrors.Add(1)
 			errorKind = "stream_interrupted"
-			http.Error(w, "upstream request failed", http.StatusBadGateway)
+			writeLFSBatchError(w, "upstream request failed", http.StatusBadGateway)
 			return
 		}
 		rewritten, rewriteErr := rewriteLFSBatchResponse(r.Host, respBody)
@@ -428,7 +440,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			} else {
 				errorKind = "invalid_lfs_response"
 			}
-			http.Error(w, rewriteErr.Error(), http.StatusBadGateway)
+			writeLFSBatchError(w, rewriteErr.Error(), http.StatusBadGateway)
 			return
 		}
 		copyResponseHeaders(w.Header(), resp.Header, resp.StatusCode, target.Action, h.cfg.AuthPassthrough)

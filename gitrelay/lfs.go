@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -20,7 +22,24 @@ var (
 	errLFSUploadDisabled  = featureDisabledError("git lfs upload is disabled on this relay")
 	errInvalidLFSHref     = errors.New("invalid upstream lfs download href")
 	errInvalidLFSResponse = errors.New("invalid upstream lfs batch response")
+	lfsBatchErrorFallback = []byte(`{"message":"git lfs batch error"}`)
 )
+
+type lfsBatchErrorBody struct {
+	Message string `json:"message"`
+}
+
+func writeLFSBatchError(w http.ResponseWriter, msg string, status int) {
+	payload, err := marshalJSONNoEscape(lfsBatchErrorBody{Message: msg}, len(msg)+16)
+	if err != nil {
+		payload = lfsBatchErrorFallback
+	}
+	w.Header().Set("Content-Type", lfsBatchMediaType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(status)
+	_, _ = w.Write(payload)
+}
 
 func isValidLFSBatchRequestMedia(contentType, contentEncoding string) bool {
 	if contentEncoding != "" {
