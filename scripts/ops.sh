@@ -7,7 +7,7 @@ usage:
   ops.sh allow-list [--caddyfile PATH] [--site DOMAIN]
   ops.sh allow-add [--caddyfile PATH] [--site DOMAIN] [--restart] <IP_OR_CIDR>
   ops.sh allow-remove [--caddyfile PATH] [--site DOMAIN] [--restart] <IP_OR_CIDR>
-  ops.sh status [--caddyfile PATH] [--site DOMAIN] [--env-file PATH] [--bin PATH] [--lines N]
+  ops.sh status [--caddyfile PATH] [--site DOMAIN] [--env-file PATH] [--bin PATH] [--lines N] [--skip-caddy-check]
   ops.sh upgrade [--bin PATH] [--env-file PATH] [--base-url URL] [--no-rollback] <VERSION>
   ops.sh rollback [--bin PATH] [--env-file PATH]
   ops.sh feature list [--env-file PATH]
@@ -814,6 +814,7 @@ check_systemd_unit() {
 
 cmd_status() {
   local log_lines="$1"
+  local skip_caddy_check="${2:-false}"
   local fail_count=0
   local warn_count=0
 
@@ -821,7 +822,9 @@ cmd_status() {
     fail_count=$((fail_count + 1))
   fi
 
-  if ! check_systemd_unit caddy; then
+  if [[ "$skip_caddy_check" == true ]]; then
+    printf '[INFO] caddy: skipped systemd unit, :443 listener, and Caddyfile allowlist checks (--skip-caddy-check)\n'
+  elif ! check_systemd_unit caddy; then
     fail_count=$((fail_count + 1))
   fi
 
@@ -912,28 +915,30 @@ cmd_status() {
     fi
   fi
 
-  local ss_rc=0
-  set +e
-  check_caddy_443_listeners "status"
-  ss_rc=$?
-  set -e
-  if (( ss_rc == 2 )); then
-    warn_count=$((warn_count + 1))
-  fi
-
-  if [[ ! -r "$CADDYFILE_PATH" ]]; then
-    printf '[FAIL] Caddyfile allowlist (%s): file not readable\n' "$CADDYFILE_PATH"
-    fail_count=$((fail_count + 1))
-  else
-    local allow_summary allow_err
-    allow_err="$(mktemp)"
-    if allow_summary="$(run_caddyfile_awk list "$CADDYFILE_PATH" "$SITE_NAME" "" 2>"$allow_err")"; then
-      printf '[OK] allowlist: %s\n' "$(join_lines_semicolon "$allow_summary")"
-    else
-      printf '[FAIL] Caddyfile allowlist (%s): %s\n' "$CADDYFILE_PATH" "$(tr '\n' ' ' < "$allow_err" | sed 's/ $//')"
-      fail_count=$((fail_count + 1))
+  if [[ "$skip_caddy_check" == false ]]; then
+    local ss_rc=0
+    set +e
+    check_caddy_443_listeners "status"
+    ss_rc=$?
+    set -e
+    if (( ss_rc == 2 )); then
+      warn_count=$((warn_count + 1))
     fi
-    rm -f "$allow_err"
+
+    if [[ ! -r "$CADDYFILE_PATH" ]]; then
+      printf '[FAIL] Caddyfile allowlist (%s): file not readable\n' "$CADDYFILE_PATH"
+      fail_count=$((fail_count + 1))
+    else
+      local allow_summary allow_err
+      allow_err="$(mktemp)"
+      if allow_summary="$(run_caddyfile_awk list "$CADDYFILE_PATH" "$SITE_NAME" "" 2>"$allow_err")"; then
+        printf '[OK] allowlist: %s\n' "$(join_lines_semicolon "$allow_summary")"
+      else
+        printf '[FAIL] Caddyfile allowlist (%s): %s\n' "$CADDYFILE_PATH" "$(tr '\n' ' ' < "$allow_err" | sed 's/ $//')"
+        fail_count=$((fail_count + 1))
+      fi
+      rm -f "$allow_err"
+    fi
   fi
 
   if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1; then
@@ -1800,6 +1805,7 @@ while (( $# > 0 )); do
 done
 
 reject_upgrade_feature_flags() {
+  local allow_skip_caddy="${1:-false}"
   if [[ -n "$base_url" ]]; then
     echo "error: --base-url is only valid with upgrade" >&2
     exit 1
@@ -1816,8 +1822,8 @@ reject_upgrade_feature_flags() {
     echo "error: --with-auth-passthrough is only valid with feature enable push" >&2
     exit 1
   fi
-  if [[ "$skip_caddy_check" == true ]]; then
-    echo "error: --skip-caddy-check is only valid with feature enable" >&2
+  if [[ "$skip_caddy_check" == true && "$allow_skip_caddy" != true ]]; then
+    echo "error: --skip-caddy-check is only valid with status or feature enable" >&2
     exit 1
   fi
 }
@@ -1845,7 +1851,7 @@ case "$subcmd" in
     cmd_allow_modify "$action" "${positional[0]}" "$do_restart"
     ;;
   status)
-    reject_upgrade_feature_flags
+    reject_upgrade_feature_flags true
     if (( ${#positional[@]} != 0 )); then
       echo "error: status takes no positional arguments" >&2
       exit 1
@@ -1858,14 +1864,18 @@ case "$subcmd" in
       echo "error: --lines must be a positive integer, got '${log_lines}'" >&2
       exit 1
     fi
-    cmd_status "$log_lines"
+    cmd_status "$log_lines" "$skip_caddy_check"
     ;;
   upgrade)
     if [[ "$do_restart" == true ]]; then
       echo "error: --restart is not valid with upgrade" >&2
       exit 1
     fi
-    if [[ -n "$push_max_bytes" || "$with_auth_passthrough" == true || "$skip_caddy_check" == true ]]; then
+    if [[ "$skip_caddy_check" == true ]]; then
+      echo "error: --skip-caddy-check is only valid with status or feature enable" >&2
+      exit 1
+    fi
+    if [[ -n "$push_max_bytes" || "$with_auth_passthrough" == true ]]; then
       echo "error: feature flags are not valid with upgrade" >&2
       exit 1
     fi
