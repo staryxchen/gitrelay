@@ -650,8 +650,9 @@ if [[ -n "$lfs_repo" ]]; then
       file_bytes="$(wc -c <"$file_path" 2>/dev/null | tr -d ' ' || echo 0)"
       (( file_bytes > 0 && file_bytes <= 1024 )) || continue
       ptr_info="$(awk '
+        { sub(/\r$/, "") }
         NR == 1 && $0 == "version https://git-lfs.github.com/spec/v1" { ver = 1; next }
-        /^oid sha256:[0-9a-f]{64}$/ { oid = substr($0, 12); next }
+        /^oid sha256:[0-9a-f]+$/ && length($0) == 75 { oid = substr($0, 12); next }
         /^size [0-9]+$/ { sz = substr($0, 6); next }
         END {
           if (ver && oid != "" && sz != "") {
@@ -683,7 +684,7 @@ if [[ -n "$lfs_repo" ]]; then
         lfs_href="$(awk '
           { raw = raw $0 }
           END {
-            if (match(raw, /"download"[[:space:]]*:[[:space:]]*\{[^}]*"href"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+            if (match(raw, /"download"[[:space:]]*:[[:space:]]*\{([^{}]|\{[^{}]*\})*"href"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
               seg = substr(raw, RSTART, RLENGTH)
               sub(/.*"href"[[:space:]]*:[[:space:]]*"/, "", seg)
               sub(/"$/, "", seg)
