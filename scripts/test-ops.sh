@@ -848,6 +848,246 @@ EOF
   grep -q 'downloaded binary failed --version check: boom: exec format mismatch' <<< "$err_out"
 }
 
+test_upgrade_and_rollback_lock_timeout() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  make_stub_gitrelay "${bin}.bak" "v0.0.9" "pass"
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
+
+  local flock_stub="${dir}/stubs/flock"
+  cat > "$flock_stub" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${STUB_FLOCK_LOG:-}" ]]; then
+  echo "$*" >> "$STUB_FLOCK_LOG"
+fi
+if [[ "${STUB_FLOCK_FAIL:-0}" == "1" ]]; then
+  exit 1
+fi
+exit 0
+EOF
+  chmod 0755 "$flock_stub"
+
+  local err_out=""
+  if err_out="$(
+    FLOCK_BIN="$flock_stub" \
+    STUB_FLOCK_FAIL=1 \
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.2.0 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'timed out waiting for lock' <<< "$err_out"
+  "$bin" --version | grep -q 'v0.1.0'
+  "${bin}.bak" --version | grep -q 'v0.0.9'
+  [[ ! -e "${dir}/systemctl.log" ]]
+
+  if err_out="$(
+    FLOCK_BIN="$flock_stub" \
+    STUB_FLOCK_FAIL=1 \
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
+    run_ops "$dir" rollback --bin "$bin" --env-file "${dir}/missing.env" 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'timed out waiting for lock' <<< "$err_out"
+  "$bin" --version | grep -q 'v0.1.0'
+  "${bin}.bak" --version | grep -q 'v0.0.9'
+  [[ ! -e "${dir}/systemctl.log" ]]
+
+  FLOCK_BIN="$flock_stub" \
+  STUB_FLOCK_LOG="${dir}/flock.log" \
+  STUB_ARCH=x86_64 \
+  STUB_RELEASE_DIR="${dir}/release" \
+  run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.2.0 >/dev/null
+
+  FLOCK_BIN="$flock_stub" \
+  STUB_FLOCK_LOG="${dir}/flock.log" \
+  run_ops "$dir" rollback --bin "$bin" --env-file "${dir}/missing.env" >/dev/null
+
+  local lock_calls
+  lock_calls="$(grep -c '^-w 30 9$' "${dir}/flock.log")"
+  [[ "$lock_calls" == "2" ]]
+}
+
+test_upgrade_same_version_idempotent_preserves_backup() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  make_stub_gitrelay "${bin}.bak" "v0.1.0" "pass"
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
+
+  local out
+  out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.2.0
+  )"
+  grep -q '^unchanged:' <<< "$out"
+  grep -q 'v0.2.0' <<< "$out"
+  "$bin" --version | grep -q 'v0.2.0'
+  "${bin}.bak" --version | grep -q 'v0.1.0'
+  [[ ! -e "${dir}/systemctl.log" ]]
+}
+
+test_feature_idempotent_noop_and_push_max_bytes_update() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local caddyfile="${dir}/Caddyfile"
+  cp "${repo_root}/deploy/gitrelay.caddy" "$caddyfile"
+
+  cat > "$envf" <<'EOF'
+# Preserve me
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_AUTH_PASSTHROUGH=true
+ENABLE_PUSH=true
+GIT_PUSH_MAX_BYTES=67108864
+ENABLE_RELEASE_DOWNLOAD=true
+ENABLE_ARCHIVE_DOWNLOAD=false
+EOF
+  cp -p "$envf" "${envf}.orig"
+
+  local out
+  # 1. Re-enabling already-enabled feature is a no-op
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download
+  )"
+  grep -q '^unchanged:' <<< "$out"
+  cmp -s "$envf" "${envf}.orig"
+  [[ ! -e "${dir}/systemctl.log" ]]
+
+  # 2. Disabling already-disabled feature is a no-op
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
+    run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" archive-download
+  )"
+  grep -q '^unchanged:' <<< "$out"
+  cmp -s "$envf" "${envf}.orig"
+  [[ ! -e "${dir}/systemctl.log" ]]
+
+  # 3. Re-enabling push with matching --push-max-bytes is a no-op
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --push-max-bytes 67108864 push
+  )"
+  grep -q '^unchanged:' <<< "$out"
+  cmp -s "$envf" "${envf}.orig"
+  [[ ! -e "${dir}/systemctl.log" ]]
+
+  # 4. Disabling default-false feature when ENV_FILE does not exist leaves ENV_FILE absent
+  local missing_env="${dir}/absent/gitrelay.env"
+  out="$(
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
+    run_ops "$dir" feature disable --env-file "$missing_env" --bin "$bin" release-download
+  )"
+  grep -q '^unchanged:' <<< "$out"
+  [[ ! -e "$missing_env" ]]
+  [[ ! -e "${dir}/systemctl.log" ]]
+
+  # 5. Updating --push-max-bytes while ENABLE_PUSH is already true still rewrites ENV_FILE and restarts gitrelay
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --push-max-bytes 134217728 push
+  )"
+  grep -q '^enabled: push ' <<< "$out"
+  grep -q '^GIT_PUSH_MAX_BYTES=134217728$' "$envf"
+  grep -q '^restart gitrelay$' "${dir}/systemctl.log"
+}
+
+test_allow_modify_caddy_reload_and_is_active_rollback() {
+  local dir="$1"
+  make_common_stubs "$dir"
+  local caddyfile="${dir}/Caddyfile"
+  sed 's/<ALLOWED_CLIENT_IP>/203.0.113.10/' "${repo_root}/deploy/gitrelay.caddy" > "$caddyfile"
+
+  local flaky_systemctl="${dir}/stubs/systemctl_flaky"
+  cat > "$flaky_systemctl" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${STUB_SYSTEMCTL_LOG:-}" ]]; then
+  echo "$*" >> "$STUB_SYSTEMCTL_LOG"
+fi
+case "${1:-}" in
+  reload|restart)
+    if [[ -n "${STUB_FAIL_FIRST_FILE:-}" && ! -f "$STUB_FAIL_FIRST_FILE" ]]; then
+      : > "$STUB_FAIL_FIRST_FILE"
+      exit 1
+    fi
+    exit 0
+    ;;
+  is-active)
+    if [[ "${STUB_SYSTEMCTL_ACTIVE:-1}" == "1" ]]; then
+      exit 0
+    fi
+    exit 3
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+  chmod 0755 "$flaky_systemctl"
+
+  # 1. allow-add rolls back Caddyfile and recovers when first reload fails
+  local err_out=""
+  if err_out="$(
+    SYSTEMCTL_BIN="$flaky_systemctl" \
+    STUB_FAIL_FIRST_FILE="${dir}/reload_failed_once" \
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl_reload.log" \
+    run_ops "$dir" allow-add --caddyfile "$caddyfile" 198.51.100.20 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'systemctl reload caddy failed' <<< "$err_out"
+  grep -q 'caddy recovered' <<< "$err_out"
+  cmp -s "$caddyfile" "${caddyfile}.bak.ops"
+  local reload_calls
+  reload_calls="$(grep -c '^reload caddy$' "${dir}/systemctl_reload.log")"
+  [[ "$reload_calls" == "2" ]]
+  grep -q '^is-active --quiet caddy$' "${dir}/systemctl_reload.log"
+
+  # 2. allow-add --restart rolls back Caddyfile and recovers when first restart fails
+  if err_out="$(
+    SYSTEMCTL_BIN="$flaky_systemctl" \
+    STUB_FAIL_FIRST_FILE="${dir}/restart_failed_once" \
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl_restart.log" \
+    run_ops "$dir" allow-add --caddyfile "$caddyfile" --restart 198.51.100.20 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'systemctl restart caddy failed' <<< "$err_out"
+  grep -q 'caddy recovered' <<< "$err_out"
+  cmp -s "$caddyfile" "${caddyfile}.bak.ops"
+  local restart_calls
+  restart_calls="$(grep -c '^restart caddy$' "${dir}/systemctl_restart.log")"
+  [[ "$restart_calls" == "2" ]]
+
+  # 3. allow-remove rolls back Caddyfile and reports manual intervention when is-active stays failed
+  run_ops "$dir" allow-add --caddyfile "$caddyfile" 198.51.100.20 >/dev/null
+  if err_out="$(
+    STUB_SYSTEMCTL_ACTIVE=0 \
+    STUB_SYSTEMCTL_LOG="${dir}/systemctl_inactive.log" \
+    run_ops "$dir" allow-remove --caddyfile "$caddyfile" 198.51.100.20 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'caddy is not active after reload' <<< "$err_out"
+  grep -q 'manual intervention required' <<< "$err_out"
+  cmp -s "$caddyfile" "${caddyfile}.bak.ops"
+  local list_out
+  list_out="$("$OPS_SH" allow-list --caddyfile "$caddyfile")"
+  grep -q '198.51.100.20' <<< "$list_out"
+}
+
 test_status_skip_caddy_check() {
   local dir="$1"
   setup_stub_env "$dir" "v0.2.0" "pass"
@@ -990,6 +1230,10 @@ run_test "existing allow-list command continues to work" test_existing_allow_lis
 run_test "allow-add/remove honors FLOCK_BIN and handles lock timeout" test_allow_modify_honors_flock_bin
 run_test "feature env update handles export prefix and CRLF lines via AWK_ENV_HELPERS" test_feature_env_update_handles_export_and_crlf
 run_test "version helper strips CR/extra lines and rollback preserves restart error message" test_version_and_rollback_restart_errors
+run_test "upgrade and rollback honor FLOCK_BIN and handle lock timeout" test_upgrade_and_rollback_lock_timeout
+run_test "upgrade skips backup overwrite and restart when already at target version" test_upgrade_same_version_idempotent_preserves_backup
+run_test "feature enable/disable is idempotent on no-op and still updates push-max-bytes" test_feature_idempotent_noop_and_push_max_bytes_update
+run_test "allow-add/remove rolls back Caddyfile on reload, restart, or is-active failure" test_allow_modify_caddy_reload_and_is_active_rollback
 run_test "status --skip-caddy-check succeeds without Caddy while default status still checks Caddy" test_status_skip_caddy_check
 run_test "--skip-caddy-check is rejected on unsupported subcommands" test_skip_caddy_check_rejected_on_unsupported_subcommands
 

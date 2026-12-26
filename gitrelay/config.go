@@ -36,19 +36,23 @@ func loadConfig() (config, error) {
 	if value, ok := os.LookupEnv("LISTEN_ADDR"); ok {
 		c.Listen = value
 	}
-	if value, ok := os.LookupEnv("GIT_REQUEST_MAX_BYTES"); ok {
-		n, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || n <= 0 {
-			return c, errors.New("GIT_REQUEST_MAX_BYTES must be a positive integer in bytes")
+	for _, limit := range []struct {
+		name string
+		dest *int64
+	}{
+		{"GIT_REQUEST_MAX_BYTES", &c.GitRequestBytes},
+		{"GIT_PUSH_MAX_BYTES", &c.GitPushBytes},
+	} {
+		if value, ok := os.LookupEnv(limit.name); ok {
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || n <= 0 {
+				return c, fmt.Errorf("%s must be a positive integer in bytes", limit.name)
+			}
+			if n > 1<<30 {
+				return c, fmt.Errorf("%s must be at most 1 GiB", limit.name)
+			}
+			*limit.dest = n
 		}
-		c.GitRequestBytes = n
-	}
-	if value, ok := os.LookupEnv("GIT_PUSH_MAX_BYTES"); ok {
-		n, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || n <= 0 {
-			return c, errors.New("GIT_PUSH_MAX_BYTES must be a positive integer in bytes")
-		}
-		c.GitPushBytes = n
 	}
 	for name, dest := range map[string]*int{
 		"MAX_CONCURRENT": &c.Concurrency, "REQUESTS_PER_SECOND": &c.RequestsPerSec,
@@ -93,12 +97,6 @@ func loadConfig() (config, error) {
 		if err != nil || !ip.Unmap().IsLoopback() {
 			return c, errors.New("LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost)")
 		}
-	}
-	if c.GitRequestBytes > 1<<30 {
-		return c, errors.New("GIT_REQUEST_MAX_BYTES must be at most 1 GiB")
-	}
-	if c.GitPushBytes > 1<<30 {
-		return c, errors.New("GIT_PUSH_MAX_BYTES must be at most 1 GiB")
 	}
 	if c.EnablePush && !c.AuthPassthrough {
 		return c, errors.New("ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true")
