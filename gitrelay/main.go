@@ -39,7 +39,20 @@ Commands:
   (none)       Start the gitrelay HTTP server
   healthcheck  Check the /healthz endpoint on LISTEN_ADDR (default 127.0.0.1:8080)
   version      Print version and build metadata (--version)
-  help         Show this help message (--help, -h)`
+  help         Show this help message (--help, -h)
+
+Environment:
+  LISTEN_ADDR              Loopback listen address (default 127.0.0.1:8080; 127.0.0.1, ::1, or localhost; port 1-65535)
+  MAX_CONCURRENT           Max concurrent upstream requests (default 8; integer 1-10000)
+  REQUESTS_PER_SECOND      Sustained request rate limit (default 10; integer 1-10000)
+  REQUEST_BURST            Request rate limit burst capacity (default 20; integer 1-10000)
+  GIT_REQUEST_MAX_BYTES    Max Git read request body in bytes (default 33554432; 1 to 1 GiB)
+  GIT_PUSH_MAX_BYTES       Max Git push request body in bytes (default 134217728; 1 to 1 GiB)
+  ENABLE_AUTH_PASSTHROUGH  Forward client Authorization to github.com (default false; true or false)
+  ENABLE_PUSH              Allow git-receive-pack push endpoints (default false; requires ENABLE_AUTH_PASSTHROUGH=true)
+  ENABLE_RELEASE_DOWNLOAD  Allow public GitHub Release asset downloads (default false; true or false)
+  ENABLE_ARCHIVE_DOWNLOAD  Allow public GitHub Archive downloads (default false; true or false)
+  ENABLE_LFS               Allow read-only Git LFS batch and object downloads (default false; true or false)`
 
 type buildInfo struct {
 	Version   string

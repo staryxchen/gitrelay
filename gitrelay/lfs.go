@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -20,7 +22,24 @@ var (
 	errLFSUploadDisabled  = featureDisabledError("git lfs upload is disabled on this relay")
 	errInvalidLFSHref     = errors.New("invalid upstream lfs download href")
 	errInvalidLFSResponse = errors.New("invalid upstream lfs batch response")
+	lfsBatchErrorFallback = []byte(`{"message":"git lfs batch error"}`)
 )
+
+type lfsBatchErrorBody struct {
+	Message string `json:"message"`
+}
+
+func writeLFSBatchError(w http.ResponseWriter, msg string, status int) {
+	payload, err := marshalJSONNoEscape(lfsBatchErrorBody{Message: msg}, len(msg)+16)
+	if err != nil {
+		payload = lfsBatchErrorFallback
+	}
+	w.Header().Set("Content-Type", lfsBatchMediaType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(status)
+	_, _ = w.Write(payload)
+}
 
 func isValidLFSBatchRequestMedia(contentType, contentEncoding string) bool {
 	if contentEncoding != "" {
@@ -32,7 +51,6 @@ func isValidLFSBatchRequestMedia(contentType, contentEncoding string) bool {
 
 func parseLFSBatchRequest(body []byte) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
 
 	tok, err := dec.Token()
 	if err != nil {
@@ -43,7 +61,7 @@ func parseLFSBatchRequest(body []byte) ([]byte, error) {
 		return nil, errors.New("invalid git lfs batch request")
 	}
 
-	root := make(map[string]any)
+	root := make(map[string]json.RawMessage)
 	var (
 		hasExactOp bool
 		exactOp    string
@@ -63,7 +81,7 @@ func parseLFSBatchRequest(body []byte) ([]byte, error) {
 			return nil, errors.New("invalid git lfs batch request")
 		}
 
-		var val any
+		var val json.RawMessage
 		if err := dec.Decode(&val); err != nil {
 			return nil, errors.New("invalid git lfs batch request")
 		}
@@ -73,7 +91,17 @@ func parseLFSBatchRequest(body []byte) ([]byte, error) {
 		}
 
 		if strings.EqualFold(key, "operation") {
-			if s, ok := val.(string); ok && s == "upload" {
+			var (
+				opStr      string
+				isOpString bool
+			)
+			trimmed := bytes.TrimSpace(val)
+			if len(trimmed) > 0 && trimmed[0] == '"' {
+				if err := json.Unmarshal(trimmed, &opStr); err == nil {
+					isOpString = true
+				}
+			}
+			if isOpString && opStr == "upload" {
 				sawUpload = true
 			}
 			keyEscaped := keyStart >= 0 && keyEnd <= int64(len(body)) && keyStart < keyEnd &&
@@ -82,8 +110,8 @@ func parseLFSBatchRequest(body []byte) ([]byte, error) {
 				badKey = true
 			} else {
 				hasExactOp = true
-				if s, ok := val.(string); ok {
-					exactOp = s
+				if isOpString {
+					exactOp = opStr
 				} else {
 					badKey = true
 				}

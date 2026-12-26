@@ -106,7 +106,7 @@ curl -f -o commit.zip \
 
 ## 5. 端到端自检与常见报错排查
 
-白名单客户端机器可直接运行仓库自带的 `scripts/verify-e2e.sh` 一次性校验公开克隆（不带 `.git` / 带 `.git` / 浅克隆）、`/healthz` 与 `/metrics` 公网隐藏、`CONNECT` 与归档下载拦截，以及默认只读推送拦截：
+白名单客户端机器可直接运行仓库自带的 `scripts/verify-e2e.sh` 一次性校验公开克隆（不带 `.git` / 带 `.git` / 浅克隆）、`/healthz` 与 `/metrics` 公网隐藏、`CONNECT`、归档/Release 下载与默认 Git LFS 拦截，以及默认只读推送拦截：
 
 ```sh
 ./scripts/verify-e2e.sh https://relay.example.com
@@ -118,12 +118,14 @@ curl -f -o commit.zip \
 - `E2E_PUSH_REPO=OWNER/REPO`：验证 `git push`，须与公开测试仓库 `E2E_REPO` 不同（可与 `E2E_PRIVATE_REPO` 指向同一可写私密测试仓库）。脚本会创建临时空提交并推送至 `refs/heads/gitrelay-e2e-<随机后缀>`，拉取确认后自动删除该分支；设置后仅向 `E2E_PUSH_REPO` 发送 `git-receive-pack`。
 - `E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/...`：验证开启 `ENABLE_RELEASE_DOWNLOAD=true` 后的公开 Release 资产流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`Range: bytes=0-63` 的 `206` 断点续传与携带查询参数返回 `400`）；未设置时会检查默认关闭返回 `403`。
 - `E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/...`：验证开启 `ENABLE_ARCHIVE_DOWNLOAD=true` 后的公开 Archive 源码包流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`GET 200` 非空流与携带查询参数返回 `400`）；未设置时会检查默认关闭返回 `403`。
+- `E2E_LFS_REPO=OWNER/REPO`：验证开启 `ENABLE_LFS=true` 后的只读 Git LFS 行为（校验 `upload` batch 返回 `403`、携带查询参数返回 `400`、`download` batch 返回 `200` 且将 `href` 改写为中继地址，以及白名单对象存储流式下载）；未设置时会检查默认关闭返回 `403`。
 
 ```sh
 E2E_PRIVATE_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
 E2E_PUSH_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
 E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUMS ./scripts/verify-e2e.sh https://relay.example.com
 E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz ./scripts/verify-e2e.sh https://relay.example.com
+E2E_LFS_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
 ```
 
 常见报错排查：
@@ -135,8 +137,9 @@ E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz ./s
 | `git push` 返回 `403`（`git push is disabled on this relay`） | 服务端处于默认只读模式（未开启 `ENABLE_PUSH`） | 如需直推，按第 2 节配置 `pushInsteadOf` 或请服务端开启 `ENABLE_PUSH` |
 | 下载公开 Release / Archive 返回 `403`（`release downloads are disabled on this relay` / `archive downloads are disabled on this relay`） | 路径格式合法，但服务端未开启对应可选下载开关 | 联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true` 或 `ENABLE_ARCHIVE_DOWNLOAD=true` |
 | Git LFS 拉取或推送返回 `403`（`git lfs is disabled on this relay` / `git lfs upload is disabled on this relay`） | 服务端未开启 `ENABLE_LFS=true`，或触发了 LFS 上传（只读 LFS 代理无条件拒绝 `operation: "upload"`，与 `ENABLE_PUSH` 无关） | 联系服务端开启 `ENABLE_LFS=true`；只读中继不支持 LFS 上传，推送请直连上游 |
-| 请求 Raw 或其他非法路径返回 `400`（`unsupported GitHub path or HTTP method`） | 路径格式错误、携带非法查询参数或属于不支持的 GitHub 路径（如 Raw） | 核对仓库地址与路径格式；Raw 不在中继支持范围内 |
-| 请求返回 `413` | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB） | 拆分提交历史后再推送，或按需由服务端调整上限 |
+| 请求返回 `400`（如 `missing GitHub path suffix`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（缺少 Git Smart HTTP 或下载后缀）、使用了非 `https://github.com` 协议/主机、携带非法查询参数，或属于不支持的 GitHub 路径（如 Raw） | 核对目标地址格式并使用 `git clone` / `curl` 请求受支持端点；Raw 不在中继支持范围内 |
+| 请求返回 `413`（响应体包含当前生效的 MiB 与字节上限） | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB、LFS batch 固定 1 MiB） | 拆分提交历史后再推送，或按需由服务端调整 `GIT_REQUEST_MAX_BYTES` / `GIT_PUSH_MAX_BYTES` |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
 | 请求返回 `502`（`upstream redirect loop` / `upstream redirect limit exceeded` / `unsupported upstream redirect`） | 上游重定向发生自环、下载跳转超过 2 跳上限，或重定向未通过校验（如 `POST` 重定向、跨主机跳转、非法目标） | 用 `git ls-remote` 或 `curl -I` 检查上游真实地址与跳转链，或联系服务端查日志 |
-| 请求返回 `502`（`upstream request failed`） | 上游网络连接失败、断流或响应超时 | 稍后重试，或联系服务端查看上游连通性与日志 |
+| 请求返回 `502`（`upstream request failed`） | 上游网络连接失败或传输中断 | 稍后重试，或联系服务端查看上游连通性与日志 |
+| 请求返回 `504`（`upstream request timed out`） | 上游 GitHub 请求超时 | 稍后重试，或联系服务端检查上游网络延迟与日志 |

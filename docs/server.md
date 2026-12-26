@@ -48,7 +48,7 @@ systemctl status gitrelay --no-pager
 - 将 `<ALLOWED_CLIENT_IP>` 替换为允许访问的固定出口 IP，多个 IP 用空格分隔；站点通过 `handle @allowed { ... } handle { abort }` 实现默认拒绝。
 - `/healthz` 和 `/metrics` 对公网返回 `404`，只在本机回环调试查看。
 - `log` 块保留 `level ERROR`，并通过 `format filter`（显式 `wrap json` 以同时兼容 Caddy 2.6.x 与 2.7+）删除 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`。
-- `flush_interval -1` 必须保留，防止反代缓冲 packfile 或拖慢进度输出。若使用 Nginx，对应设置 `proxy_buffering off;` 与 `allow <IP>; deny all;`。
+- `flush_interval -1` 必须保留，防止反代缓冲 packfile 或拖慢进度输出。若使用 Nginx，参见 [2.2 接入宿主机 Nginx](#22-接入宿主机-nginx)。
 
 修改后先备份并校验，不要直接重启线上 Caddy：
 
@@ -86,6 +86,27 @@ ss -tlnp | grep :443
 - 只接受合法 IPv4、IPv6 与 CIDR。
 - 重载后检查 `:443` 监听。同一 Caddy 进程出现多条监听时打印 `[WARN]`，提示改用 `--restart`。
 - `Caddyfile` 中只有一个站点含 `@allowed remote_ip` 时自动选中，有多个时用 `--site relay.example.com` 指定。路径可用 `--caddyfile` 或环境变量 `CADDYFILE` 覆盖。
+
+### 2.2 接入宿主机 Nginx
+
+若宿主机使用 Nginx 终结 TLS，可参考 `deploy/gitrelay.nginx.conf` 创建独立站点配置（如 `/etc/nginx/sites-available/gitrelay.conf` 或 `/etc/nginx/conf.d/gitrelay.conf`）：
+
+- 将 `relay.example.com` 替换为独立子域名，并配置对应的 TLS 证书路径（`ssl_protocols TLSv1.2 TLSv1.3;`）。
+- 将 `allow <ALLOWED_CLIENT_IP>;` 替换为允许访问的固定出口 IP 或 CIDR（多个条目可分多行书写），配合 `deny all;` 实现默认拒绝。
+- `/healthz` 和 `/metrics` 通过 `location = /healthz { return 404; }` 与 `location = /metrics { return 404; }` 对公网返回 `404`，仅保留本机回环访问。
+- `proxy_set_header Host $host;` 必须保留：开启 `ENABLE_LFS=true` 时，`gitrelay` 直接使用请求的 `Host` 改写 LFS batch 响应中的下载链接，缺少该头会导致客户端拿到回环地址而下载失败。
+- `proxy_buffering off;` 与 `proxy_request_buffering off;` 必须保留，避免 Nginx 缓冲大体积 packfile、`git push` 上传流或拖慢 Git 进度输出；同时保持 `proxy_http_version 1.1;`、`proxy_connect_timeout 5s;` 与 `proxy_read_timeout 70s;`。
+- `client_max_body_size 128m;` 与默认 `GIT_PUSH_MAX_BYTES=134217728`（128 MiB）对齐；若在 `/etc/gitrelay/gitrelay.env` 中调大 `GIT_PUSH_MAX_BYTES`，需同步提高 `client_max_body_size`，否则大推送会在到达 `gitrelay` 前被 Nginx 以 `413` 拦截。
+- 模板通过 `access_log off;` 关闭逐请求访问日志，并使用 `error_log /var/log/nginx/gitrelay.error.log error;`；`error` 级别日志不会记录敏感请求/响应头（`Authorization`、`Cookie`、`Proxy-Authorization`、`Set-Cookie`），但上游超时或连接错误时的 `error` 级别条目仍可能包含带查询参数的 `request` / `upstream` URL（例如预签名 LFS 链接）。若要求上游报错时也完全不落盘查询参数，可改用 `error_log /dev/null crit;`。
+
+修改完成后先校验语法再平滑重载 Nginx：
+
+```sh
+nginx -t
+systemctl reload nginx
+```
+
+在未安装 Caddy 的 Nginx 宿主机上，排查运行状态时为 `scripts/ops.sh status` 传入 `--skip-caddy-check`（见 [6.2 常用排查命令](#62-常用排查命令)）。
 
 ## 3. 限制 journald 日志容量（建议）
 
@@ -171,9 +192,9 @@ systemctl restart gitrelay
 /usr/local/bin/gitrelay healthcheck && systemctl is-active --quiet gitrelay
 ```
 
-## 5. 开启可选能力（私密仓库、git push、Release 与 Archive 下载）
+## 5. 开启可选能力（私密仓库、git push、Release、Archive 与 Git LFS）
 
-`gitrelay` 默认剥离所有认证头、拒绝 `git-receive-pack` 且拒绝 Release 与 Archive 路径，也不在服务端保存任何 GitHub PAT（决策取舍见 [ADR-5](design.md#adr-5-零服务端凭据原则与标准-http-认证透传)、[ADR-9](design.md#adr-9-可选打开-git-push-且重定向保持只读)、[ADR-10](design.md#adr-10-可选开启公开-github-release-资产流式下载加速) 与 [ADR-11](design.md#adr-11-可选开启公开-github-archive-源码包流式下载加速)）。客户端配置见 [客户端使用指南](client.md)。
+`gitrelay` 默认剥离所有认证头、拒绝 `git-receive-pack` 且拒绝 Release、Archive 与 Git LFS 路径，也不在服务端保存任何 GitHub PAT（决策取舍见 [ADR-5](design.md#adr-5-零服务端凭据原则与标准-http-认证透传)、[ADR-9](design.md#adr-9-可选打开-git-push-且重定向保持只读)、[ADR-10](design.md#adr-10-可选开启公开-github-release-资产流式下载加速)、[ADR-11](design.md#adr-11-可选开启公开-github-archive-源码包流式下载加速) 与 [ADR-12](design.md#adr-12-可选开启只读-git-lfs-代理batch-改写与白名单对象流式下载)）。客户端配置见 [客户端使用指南](client.md)。
 
 ### 5.1 用 ops.sh 管理可选能力（推荐）
 
@@ -195,9 +216,13 @@ systemctl restart gitrelay
 # 开启公开 Archive 源码包流式下载（.tar.gz / .zip，独立于凭据透传）
 ./scripts/ops.sh feature enable archive-download
 
+# 开启只读 Git LFS 代理（独立于凭据透传，公开仓库无需开启 auth-passthrough；对象存储下载跳绝不转发 Authorization / Cookie）
+./scripts/ops.sh feature enable lfs
+
 # 关闭指定能力（关闭 auth-passthrough 前需先关闭 push）
 ./scripts/ops.sh feature disable push
 ./scripts/ops.sh feature disable auth-passthrough
+./scripts/ops.sh feature disable lfs
 ```
 
 - `feature enable` 与 `feature disable` 在 `flock` 锁保护下原位更新 `/etc/gitrelay/gitrelay.env`（目录不存在时自动创建），保留注释与无关配置，原子替换并保持原文件权限，随后重启 `gitrelay`、轮询 `healthcheck` 并核对 `journalctl` 启动日志中的生效开关。
@@ -218,7 +243,7 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 - 全局 `apps.http.servers` 未启用 `"log_credentials": true`（避免上游错误写入 `http.log.error` 时泄漏凭据）。
 - 站点日志编码器使用 `filter` 并包含 `wrap: json`，且将 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`（JSON 输出中 `>` 转义为 `\u003e`）全部设为 `delete`。
 
-校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true` 或 `ENABLE_ARCHIVE_DOWNLOAD=true`），执行 `systemctl restart gitrelay && ./scripts/ops.sh status` 确认 `[OK] features:` 与预期一致。
+校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true` 或 `ENABLE_LFS=true`），执行 `systemctl restart gitrelay && ./scripts/ops.sh status` 确认 `[OK] features:` 与预期一致。
 
 ## 6. 配置、日志与 `/metrics` 参考
 
@@ -238,14 +263,16 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 | `ENABLE_PUSH` | `false` | 布尔值，规则同上。为 `true` 时要求同时 `ENABLE_AUTH_PASSTHROUGH=true` 否则拒绝启动，打开后放行 `git-receive-pack` |
 | `ENABLE_RELEASE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Release 资产流式下载（`GET`/`HEAD`，最多 2 跳白名单域名重定向，零凭据透传） |
 | `ENABLE_ARCHIVE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Archive 源码包流式下载（`GET`/`HEAD`，`.tar.gz`/`.zip`，最多 2 跳至 `codeload.github.com`，零凭据透传） |
+| `ENABLE_LFS` | `false` | 布尔值，规则同上。开启后放行只读 Git LFS 代理（`POST /info/lfs/objects/batch` 仅放行 `operation: "download"` 并改写 `href` 至中继，无条件对 `upload` 返回 `403`；流式代理白名单对象存储 `GET` 下载，对象存储跳零凭据透传；公开仓库无需开启 `ENABLE_AUTH_PASSTHROUGH`） |
 
 ### 6.2 常用排查命令
 
-`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay --version` 二进制版本、`/etc/gitrelay/gitrelay.env` 中各可选能力开关状态、`gitrelay healthcheck`、回环 `/metrics` 摘要（含存在时的推送与 Release/Archive 下载计数）、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`：
+`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay --version` 二进制版本、`/etc/gitrelay/gitrelay.env` 中各可选能力开关状态、`gitrelay healthcheck`、回环 `/metrics` 摘要（含存在时的推送、Release/Archive 下载与 Git LFS 计数）、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`；若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 跳过 Caddy 单元、`:443` 监听与 `Caddyfile` 白名单检查，同时保留全部 `gitrelay` 检查项：
 
 ```sh
 ./scripts/ops.sh status
 ./scripts/ops.sh status --lines 500
+./scripts/ops.sh status --skip-caddy-check
 ```
 
 也可以分别手工查看：
@@ -258,11 +285,11 @@ curl -s http://127.0.0.1:8080/metrics
 
 ### 6.3 日志字段
 
-服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled` 和 `archive_download_enabled`。
+服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled`、`archive_download_enabled` 和 `lfs_enabled`。
 
-每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download` 或 `archive_download`）、`repo`（校验后的 `owner/repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
+每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download`、`archive_download`、`lfs_batch` 或 `lfs_download`）、`repo`（校验后的 `owner/repo`；`lfs_download` 为对象存储 URL 时不记录 `repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
 
-发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release/Archive 文件名或重定向 `Location`。其中 `feature_disabled` 表示请求命中了结构合法但服务端未开启的可选能力路由（`git push`、公开 Release 或公开 Archive 下载，响应 `403`），`invalid_target` 表示 URL 格式错误或不支持的 GitHub 路径（响应 `400`），`upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 上的 `3xx` 或 Release/Archive 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release/Archive 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release/Archive 2 跳内跟随不设置 `error_kind`。
+发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release/Archive 文件名、LFS 对象路径/改写前后 `href`/预签名查询参数或重定向 `Location`。其中 `feature_disabled` 表示请求命中了结构合法但服务端未开启的可选能力路由（`git push`、公开 Release、公开 Archive 下载、未开启时的 Git LFS，或只读 LFS 下的 `operation: "upload"`，响应 `403`），`invalid_target` 表示 URL 格式错误或不支持的 GitHub 路径（响应 `400`），`upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 与 LFS 路径上的 `3xx` 或 Release/Archive 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release/Archive 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release/Archive 2 跳内跟随不设置 `error_kind`。
 
 ### 6.4 `/metrics` 指标
 
@@ -276,8 +303,10 @@ curl -s http://127.0.0.1:8080/metrics
 | `gitrelay_receive_pack_total` | counter | `POST /git-receive-pack` 请求数。未开启推送时保持 `0` |
 | `gitrelay_release_downloads_total` | counter | 公开 Release 资产流式下载（`GET`/`HEAD`）请求数。未开启 `ENABLE_RELEASE_DOWNLOAD` 时保持 `0` |
 | `gitrelay_archive_downloads_total` | counter | 公开 Archive 源码包流式下载（`GET`/`HEAD`）请求数。未开启 `ENABLE_ARCHIVE_DOWNLOAD` 时保持 `0` |
+| `gitrelay_lfs_batch_total` | counter | `POST /info/lfs/objects/batch` 请求数。未开启 `ENABLE_LFS` 时保持 `0` |
+| `gitrelay_lfs_downloads_total` | counter | Git LFS 白名单对象存储流式下载（`GET`）请求数。未开启 `ENABLE_LFS` 时保持 `0` |
 | `gitrelay_active_requests` | gauge | 当前正在处理的请求数 |
-| `gitrelay_request_bytes_total` | counter | 上行 `git-upload-pack` 与 `git-receive-pack` 请求体累计字节数 |
+| `gitrelay_request_bytes_total` | counter | 上行 `git-upload-pack`、`git-receive-pack` 与 LFS batch 请求体累计字节数 |
 | `gitrelay_response_bytes_total` | counter | 下行响应累计字节数 |
 | `gitrelay_upstream_errors_total` | counter | 上游失败、5xx、被拒绝的重定向、重定向自环和断流次数。校验通过的 `info/refs` 重定向不计入 |
 | `gitrelay_client_aborts_total` | counter | 客户端主动取消或断连次数 |
@@ -288,4 +317,4 @@ curl -s http://127.0.0.1:8080/metrics
 
 ## 7. 上线验收
 
-在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若开启可选能力，可附带 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL` 与 `E2E_ARCHIVE_URL`），确认全部用例通过。同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
+在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若开启可选能力，可附带 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL`、`E2E_ARCHIVE_URL` 与 `E2E_LFS_REPO`），确认全部用例通过。同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
