@@ -225,6 +225,10 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok\n")
 		return
 	}
+	if r.URL.Path == "/metrics" && r.Method == http.MethodGet {
+		h.metrics(w)
+		return
+	}
 	if !h.allow() {
 		h.stats.rejectedRateLimit.Add(1)
 		errorKind = "rate_limited"
@@ -240,10 +244,6 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		errorKind = "concurrency_limited"
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "concurrent request limit exceeded", http.StatusTooManyRequests)
-		return
-	}
-	if r.URL.Path == "/metrics" && r.Method == http.MethodGet {
-		h.metrics(w)
 		return
 	}
 	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableLFS)
