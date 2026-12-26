@@ -150,7 +150,10 @@ func parseLFSBatchRequest(body []byte) ([]byte, error) {
 	return canonical, nil
 }
 
-func rewriteLFSDownloadHref(requestHost, rawHref string) (string, error) {
+func rewriteLFSDownloadHref(requestScheme, requestHost, rawHref string) (string, error) {
+	if requestScheme != "http" && requestScheme != "https" {
+		return "", errInvalidLFSHref
+	}
 	if requestHost == "" || strings.ContainsAny(requestHost, " \t\r\n/\\@#?") {
 		return "", errInvalidLFSHref
 	}
@@ -161,10 +164,13 @@ func rewriteLFSDownloadHref(requestHost, rawHref string) (string, error) {
 	if err != nil {
 		return "", errInvalidLFSHref
 	}
-	if !isSafeHTTPSURL(u) || !isLFSStorageHost(u.Host) || !hasSafeAssetPath(u) {
+	host := strings.ToLower(u.Host)
+	if !isSafeHTTPSURL(u) || !isLFSStorageHost(host) || !hasSafeAssetPath(u) {
 		return "", errInvalidLFSHref
 	}
-	return "https://" + requestHost + "/" + u.String(), nil
+	u.Scheme = "https"
+	u.Host = host
+	return requestScheme + "://" + requestHost + "/" + u.String(), nil
 }
 
 func marshalJSONNoEscape(v any, capHint int) ([]byte, error) {
@@ -180,7 +186,10 @@ func marshalJSONNoEscape(v any, capHint int) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-func rewriteLFSBatchResponse(requestHost string, body []byte) ([]byte, error) {
+func rewriteLFSBatchResponse(requestScheme, requestHost string, body []byte) ([]byte, error) {
+	if requestScheme != "http" && requestScheme != "https" {
+		return nil, errInvalidLFSHref
+	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var root map[string]any
@@ -234,7 +243,7 @@ func rewriteLFSBatchResponse(requestHost string, body []byte) ([]byte, error) {
 		if !ok {
 			return nil, errInvalidLFSHref
 		}
-		rewritten, err := rewriteLFSDownloadHref(requestHost, href)
+		rewritten, err := rewriteLFSDownloadHref(requestScheme, requestHost, href)
 		if err != nil {
 			return nil, err
 		}
