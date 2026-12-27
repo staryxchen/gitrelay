@@ -19,10 +19,48 @@ apt-get install -y caddy
 
 ## 1. 安装二进制与 systemd 服务
 
-先在本地按 [AGENTS.md](../AGENTS.md) 编译出 `bin/gitrelay`，连同 `deploy/gitrelay.service` 上传到 Linux 服务器后执行。没有 Go 环境的服务器可先执行[第 4 节](#4-从-github-release-校验升级与回滚)的步骤 1 至 4 安装预编译二进制（记得清理临时目录），再跳过下面第一行：
+先选择以下任一方式将 `gitrelay` 二进制安装到 `/usr/local/bin/gitrelay`：
+
+- **无 Go 环境（推荐）**：直接从 GitHub Release 下载并校验当前架构的预编译二进制（不重启尚不存在的服务）：
+
+```sh
+(
+  set -eu
+  VERSION="v0.2.0"
+  case "$(uname -m)" in
+    x86_64) ARCH="amd64" ;;
+    aarch64) ARCH="arm64" ;;
+    *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+  BIN="gitrelay-linux-${ARCH}"
+  BASE_URL="https://github.com/staryxchen/gitrelay/releases/download/${VERSION}"
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "${TMP_DIR}"' EXIT
+
+  curl -fsSL -o "${TMP_DIR}/${BIN}" "${BASE_URL}/${BIN}"
+  curl -fsSL -o "${TMP_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
+
+  # 优先用 gh 校验 SLSA 来源；无 gh 时用 SHA256SUMS 校验当前架构单条记录
+  gh attestation verify "${TMP_DIR}/${BIN}" --repo staryxchen/gitrelay || (
+    cd "${TMP_DIR}" &&
+    awk -v bin="${BIN}" '$2 == bin || $2 == "*" bin { line = $0; n++ } END { if (n == 1) print line; else exit 1 }' SHA256SUMS | sha256sum -c -
+  )
+
+  chmod 0755 "${TMP_DIR}/${BIN}"
+  "${TMP_DIR}/${BIN}" --version
+  install -m 0755 "${TMP_DIR}/${BIN}" /usr/local/bin/gitrelay
+)
+```
+
+- **本地源码编译**：先在本地按 [AGENTS.md](../AGENTS.md) 编译出 `bin/gitrelay`，上传到 Linux 服务器后执行：
 
 ```sh
 install -m 0755 gitrelay /usr/local/bin/gitrelay
+```
+
+随后将 `deploy/gitrelay.service` 上传到服务器，安装并启动 `systemd` 服务：
+
+```sh
 install -m 0644 gitrelay.service /etc/systemd/system/gitrelay.service
 systemctl daemon-reload
 systemctl enable --now gitrelay
@@ -154,33 +192,46 @@ journalctl --disk-usage
 如需在替换前额外使用 GitHub CLI（`gh`）校验 SLSA 构建来源证明，或在不依赖 `ops.sh` 的环境中手工操作：
 
 ```sh
-VERSION="v0.2.0"
-case "$(uname -m)" in
-  x86_64) ARCH="amd64" ;;
-  aarch64) ARCH="arm64" ;;
-  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
-esac
-BIN="gitrelay-linux-${ARCH}"
-BASE_URL="https://github.com/staryxchen/gitrelay/releases/download/${VERSION}"
-TMP_DIR="$(mktemp -d)"
+(
+  set -eu
+  VERSION="v0.2.0"
+  case "$(uname -m)" in
+    x86_64) ARCH="amd64" ;;
+    aarch64) ARCH="arm64" ;;
+    *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+  BIN="gitrelay-linux-${ARCH}"
+  BASE_URL="https://github.com/staryxchen/gitrelay/releases/download/${VERSION}"
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "${TMP_DIR}"' EXIT
 
-curl -fsSL -o "${TMP_DIR}/${BIN}" "${BASE_URL}/${BIN}"
-curl -fsSL -o "${TMP_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
+  curl -fsSL -o "${TMP_DIR}/${BIN}" "${BASE_URL}/${BIN}"
+  curl -fsSL -o "${TMP_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
 
-# 优先用 gh 校验 SLSA 来源；无 gh 时用 SHA256SUMS 校验当前架构单条记录
-gh attestation verify "${TMP_DIR}/${BIN}" --repo staryxchen/gitrelay || (
-  cd "${TMP_DIR}" &&
-  awk -v bin="${BIN}" '$2 == bin || $2 == "*" bin { line = $0; n++ } END { if (n == 1) print line; else exit 1 }' SHA256SUMS | sha256sum -c -
+  # 优先用 gh 校验 SLSA 来源；无 gh 时用 SHA256SUMS 校验当前架构单条记录
+  gh attestation verify "${TMP_DIR}/${BIN}" --repo staryxchen/gitrelay || (
+    cd "${TMP_DIR}" &&
+    awk -v bin="${BIN}" '$2 == bin || $2 == "*" bin { line = $0; n++ } END { if (n == 1) print line; else exit 1 }' SHA256SUMS | sha256sum -c -
+  )
+
+  chmod 0755 "${TMP_DIR}/${BIN}"
+  "${TMP_DIR}/${BIN}" --version
+  if [ -f /usr/local/bin/gitrelay ]; then
+    install -m 0755 /usr/local/bin/gitrelay /usr/local/bin/gitrelay.bak
+  fi
+  install -m 0755 "${TMP_DIR}/${BIN}" /usr/local/bin/gitrelay.new
+  mv -f /usr/local/bin/gitrelay.new /usr/local/bin/gitrelay
+  systemctl restart gitrelay
+  (
+    if [ -f /etc/gitrelay/gitrelay.env ]; then set -a; . /etc/gitrelay/gitrelay.env; fi
+    ok=0
+    for _ in $(seq 1 20); do
+      if /usr/local/bin/gitrelay healthcheck; then ok=1; break; fi
+      sleep 0.5
+    done
+    [ "$ok" -eq 1 ]
+  ) && systemctl is-active --quiet gitrelay
 )
-
-chmod 0755 "${TMP_DIR}/${BIN}"
-"${TMP_DIR}/${BIN}" --version
-[ -f /usr/local/bin/gitrelay ] && install -m 0755 /usr/local/bin/gitrelay /usr/local/bin/gitrelay.bak
-install -m 0755 "${TMP_DIR}/${BIN}" /usr/local/bin/gitrelay.new
-mv -f /usr/local/bin/gitrelay.new /usr/local/bin/gitrelay
-systemctl restart gitrelay
-/usr/local/bin/gitrelay healthcheck && systemctl is-active --quiet gitrelay
-rm -rf "${TMP_DIR}"
 ```
 
 手工回滚：
@@ -189,7 +240,15 @@ rm -rf "${TMP_DIR}"
 install -m 0755 /usr/local/bin/gitrelay.bak /usr/local/bin/gitrelay.rollback
 mv -f /usr/local/bin/gitrelay.rollback /usr/local/bin/gitrelay
 systemctl restart gitrelay
-/usr/local/bin/gitrelay healthcheck && systemctl is-active --quiet gitrelay
+(
+  if [ -f /etc/gitrelay/gitrelay.env ]; then set -a; . /etc/gitrelay/gitrelay.env; fi
+  ok=0
+  for _ in $(seq 1 20); do
+    if /usr/local/bin/gitrelay healthcheck; then ok=1; break; fi
+    sleep 0.5
+  done
+  [ "$ok" -eq 1 ]
+) && systemctl is-active --quiet gitrelay
 ```
 
 ## 5. 开启可选能力（私密仓库、git push、Release、Archive 与 Git LFS）
