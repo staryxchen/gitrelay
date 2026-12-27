@@ -10,9 +10,9 @@ usage:
   ops.sh status [--caddyfile PATH] [--site DOMAIN] [--env-file PATH] [--bin PATH] [--lines N] [--skip-caddy-check]
   ops.sh upgrade [--bin PATH] [--env-file PATH] [--base-url URL] [--no-rollback] <VERSION>
   ops.sh rollback [--bin PATH] [--env-file PATH]
-  ops.sh feature list [--env-file PATH]
+  ops.sh feature list [--env-file PATH] [--skip-caddy-check]
   ops.sh feature enable [--env-file PATH] [--bin PATH] [--caddyfile PATH] [--push-max-bytes BYTES] [--with-auth-passthrough] [--skip-caddy-check] <NAME>
-  ops.sh feature disable [--env-file PATH] [--bin PATH] <NAME>
+  ops.sh feature disable [--env-file PATH] [--bin PATH] [--skip-caddy-check] <NAME>
 
 Manage Caddy allowlist IPs, inspect runtime health, upgrade/rollback gitrelay binaries,
 and toggle optional gitrelay features.
@@ -40,6 +40,7 @@ Environment overrides:
   FLOCK_BIN             flock binary (default: flock)
   HEALTHCHECK_ATTEMPTS  Healthcheck poll attempts after restart (default: 20)
   HEALTHCHECK_INTERVAL  Seconds between healthcheck attempts (default: 0.5)
+  SKIP_CADDY_CHECK      Skip Caddy checks in status and feature commands (true/false/1/0, default: false)
 EOF
 }
 
@@ -53,6 +54,16 @@ resolve_caddy_bin() {
   else
     printf '%s' "caddy"
   fi
+}
+
+parse_bool_value() {
+  local lower
+  lower="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in
+    1|t|true) printf '%s' "true" ;;
+    0|f|false) printf '%s' "false" ;;
+    *) return 1 ;;
+  esac
 }
 
 CADDYFILE_PATH="${CADDYFILE:-/etc/caddy/Caddyfile}"
@@ -70,6 +81,11 @@ INSTALL_CMD="${INSTALL_BIN:-install}"
 FLOCK_CMD="${FLOCK_BIN:-flock}"
 HC_ATTEMPTS="${HEALTHCHECK_ATTEMPTS:-20}"
 HC_INTERVAL="${HEALTHCHECK_INTERVAL:-0.5}"
+SKIP_CADDY_CHECK_RAW="${SKIP_CADDY_CHECK:-false}"
+if ! SKIP_CADDY_CHECK_ENV="$(parse_bool_value "$SKIP_CADDY_CHECK_RAW")"; then
+  echo "error: invalid SKIP_CADDY_CHECK '${SKIP_CADDY_CHECK_RAW}' (expected: true, false, 1, or 0)" >&2
+  exit 1
+fi
 
 readonly AWK_IPV4_HELPERS='
   function is_digits(s) {
@@ -817,6 +833,7 @@ cmd_status() {
   local skip_caddy_check="${2:-false}"
   local fail_count=0
   local warn_count=0
+  local caddy_issue=false
 
   if ! check_systemd_unit gitrelay; then
     fail_count=$((fail_count + 1))
@@ -826,6 +843,7 @@ cmd_status() {
     printf '[INFO] caddy: skipped systemd unit, :443 listener, and Caddyfile allowlist checks (--skip-caddy-check)\n'
   elif ! check_systemd_unit caddy; then
     fail_count=$((fail_count + 1))
+    caddy_issue=true
   fi
 
   local listen_addr="127.0.0.1:8080"
@@ -923,11 +941,13 @@ cmd_status() {
     set -e
     if (( ss_rc == 2 )); then
       warn_count=$((warn_count + 1))
+      caddy_issue=true
     fi
 
     if [[ ! -r "$CADDYFILE_PATH" ]]; then
       printf '[FAIL] Caddyfile allowlist (%s): file not readable\n' "$CADDYFILE_PATH"
       fail_count=$((fail_count + 1))
+      caddy_issue=true
     else
       local allow_summary allow_err
       allow_err="$(mktemp)"
@@ -936,6 +956,7 @@ cmd_status() {
       else
         printf '[FAIL] Caddyfile allowlist (%s): %s\n' "$CADDYFILE_PATH" "$(tr '\n' ' ' < "$allow_err" | sed 's/ $//')"
         fail_count=$((fail_count + 1))
+        caddy_issue=true
       fi
       rm -f "$allow_err"
     fi
@@ -960,6 +981,10 @@ cmd_status() {
         tail -n 5 <<< "$err_lines" | sed 's/^/  /'
       fi
     fi
+  fi
+
+  if [[ "$skip_caddy_check" == false && "$caddy_issue" == true ]]; then
+    printf '[INFO] hint: using a non-Caddy reverse proxy (e.g. Nginx)? Pass --skip-caddy-check or set SKIP_CADDY_CHECK=true\n'
   fi
 
   printf 'Summary: failures=%d, warnings=%d\n' "$fail_count" "$warn_count"
@@ -1518,11 +1543,6 @@ cmd_feature_modify() {
     return 1
   fi
 
-  if [[ "$skip_caddy_check" == true ]] && [[ "$action" != "enable" || ( "$feature_name" != "auth-passthrough" && "$feature_name" != "push" ) ]]; then
-    echo "error: --skip-caddy-check is only valid with 'feature enable auth-passthrough' or 'feature enable push'" >&2
-    return 1
-  fi
-
   local listen_addr
   if ! listen_addr="$(resolve_validated_listen_addr)"; then
     return 1
@@ -1711,7 +1731,8 @@ base_url=""
 no_rollback=false
 push_max_bytes=""
 with_auth_passthrough=false
-skip_caddy_check=false
+skip_caddy_check_cli=false
+skip_caddy_check="$SKIP_CADDY_CHECK_ENV"
 positional=()
 
 while (( $# > 0 )); do
@@ -1781,6 +1802,7 @@ while (( $# > 0 )); do
       shift
       ;;
     --skip-caddy-check)
+      skip_caddy_check_cli=true
       skip_caddy_check=true
       shift
       ;;
@@ -1822,8 +1844,8 @@ reject_upgrade_feature_flags() {
     echo "error: --with-auth-passthrough is only valid with feature enable push" >&2
     exit 1
   fi
-  if [[ "$skip_caddy_check" == true && "$allow_skip_caddy" != true ]]; then
-    echo "error: --skip-caddy-check is only valid with status or feature enable" >&2
+  if [[ "$skip_caddy_check_cli" == true && "$allow_skip_caddy" != true ]]; then
+    echo "error: --skip-caddy-check is only valid with status or feature" >&2
     exit 1
   fi
 }
@@ -1871,8 +1893,8 @@ case "$subcmd" in
       echo "error: --restart is not valid with upgrade" >&2
       exit 1
     fi
-    if [[ "$skip_caddy_check" == true ]]; then
-      echo "error: --skip-caddy-check is only valid with status or feature enable" >&2
+    if [[ "$skip_caddy_check_cli" == true ]]; then
+      echo "error: --skip-caddy-check is only valid with status or feature" >&2
       exit 1
     fi
     if [[ -n "$push_max_bytes" || "$with_auth_passthrough" == true ]]; then
@@ -1914,8 +1936,8 @@ case "$subcmd" in
           echo "error: feature list takes no extra arguments" >&2
           exit 1
         fi
-        if [[ -n "$push_max_bytes" || "$with_auth_passthrough" == true || "$skip_caddy_check" == true ]]; then
-          echo "error: --push-max-bytes, --with-auth-passthrough, and --skip-caddy-check are not valid with feature list" >&2
+        if [[ -n "$push_max_bytes" || "$with_auth_passthrough" == true ]]; then
+          echo "error: --push-max-bytes and --with-auth-passthrough are not valid with feature list" >&2
           exit 1
         fi
         cmd_feature_list
