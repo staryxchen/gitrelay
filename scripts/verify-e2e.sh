@@ -699,6 +699,9 @@ if [[ -n "$lfs_repo" ]]; then
         relay_host="${relay_host#https://}"
         relay_host="${relay_host%%/*}"
         expected_href_prefix="https://${relay_host}/https://"
+        if [[ "$(lower_ascii "$relay_url")" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/|$) ]]; then
+          expected_href_prefix="http://${relay_host}/https://"
+        fi
         if [[ -z "$lfs_href" || "$lfs_href" != "${expected_href_prefix}"* ]]; then
           fail "lfs download batch (${lfs_repo}): missing or non-rewritten download href in response"
         else
@@ -707,14 +710,10 @@ if [[ -n "$lfs_repo" ]]; then
           case "$lfs_upstream_host" in
             objects.githubusercontent.com|github-cloud.s3.amazonaws.com|media.githubusercontent.com)
               pass "lfs download batch (${lfs_repo}): HTTP 200, href rewritten via relay (${lfs_upstream_host}, ${dt}ms)"
-              lfs_dl_url="$lfs_href"
-              if [[ "$relay_url" == http://* ]]; then
-                lfs_dl_url="${relay_url}/${lfs_href#"https://${relay_host}/"}"
-              fi
               lfs_dl_body="${tmp_dir}/lfs-object.bin"
               lfs_dl_err="${tmp_dir}/lfs-object.err"
               t0="$(now_ms)"
-              http_probe "$lfs_dl_body" "$lfs_dl_err" "$lfs_dl_url" -H 'Range: bytes=0-63'
+              http_probe "$lfs_dl_body" "$lfs_dl_err" "$lfs_href" -H 'Range: bytes=0-63'
               lfs_dl_bytes="$(wc -c <"$lfs_dl_body" 2>/dev/null | tr -d ' ' || echo 0)"
               if (( probe_rc == 0 )) && {
                 { [[ "$probe_code" == "206" ]] && (( lfs_dl_bytes > 0 && lfs_dl_bytes <= 64 )); } \

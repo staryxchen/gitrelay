@@ -92,14 +92,37 @@ func loadConfig() (config, error) {
 	if err != nil || port < 1 || port > 65535 {
 		return c, errors.New("LISTEN_ADDR port must be an integer from 1 to 65535")
 	}
-	if !strings.EqualFold(host, "localhost") {
-		ip, err := netip.ParseAddr(host)
-		if err != nil || !ip.Unmap().IsLoopback() {
-			return c, errors.New("LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost)")
-		}
+	if !isLoopbackHost(host) {
+		return c, errors.New("LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost)")
 	}
 	if c.EnablePush && !c.AuthPassthrough {
 		return c, errors.New("ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true")
 	}
 	return c, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+func isLoopbackRequestHost(hostport string) bool {
+	if hostport == "" {
+		return false
+	}
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	} else if strings.HasPrefix(hostport, "[") && strings.HasSuffix(hostport, "]") {
+		ip, err := netip.ParseAddr(hostport[1 : len(hostport)-1])
+		return err == nil && ip.Unmap().IsLoopback()
+	}
+	if strings.HasPrefix(hostport, "[") {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Unmap().IsLoopback()
+	}
+	return isLoopbackHost(host)
 }
