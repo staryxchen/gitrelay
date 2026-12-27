@@ -216,3 +216,31 @@ func TestConfigurationValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestIsLoopbackRequestHost(t *testing.T) {
+	for _, tt := range []struct {
+		hostport string
+		want     bool
+	}{
+		{"", false},
+		{" ", false},
+		{"\t", false},
+		{"localhost", true},
+		{"LOCALHOST", true},
+		{"localhost:8080", true},
+		{"127.0.0.1", true},
+		{"127.0.0.1:18080", true},
+		{"::1", true},
+		{"[::1]", true},
+		{"[::1]:8080", true},
+		{"[localhost]", false},
+		{"[localhost]:8080", false},
+		{"relay.example.com", false},
+		{"relay.example.com:443", false},
+		{"10.0.0.1:8080", false},
+	} {
+		if got := isLoopbackRequestHost(tt.hostport); got != tt.want {
+			t.Errorf("isLoopbackRequestHost(%q) = %v, want %v", tt.hostport, got, tt.want)
+		}
+	}
+}

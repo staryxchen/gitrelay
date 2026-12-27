@@ -398,27 +398,36 @@ func TestLFSAuth401AndPassthroughOff(t *testing.T) {
 			)
 			cfg := lfsTestConfig()
 			cfg.AuthPassthrough = allowAuth
-			h := newHandler(cfg, handlerOptions{Client: client})
+			logger, logs := newTestLogger()
+			h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
 			rec := postLFSBatch(t, h, http.Header{
 				"Authorization": {"Basic dGVzdDp0b2tlbg=="},
 			}, `{"operation":"download"}`)
 
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("status=%d, want 401", rec.Code)
-			}
+			logOut := logs.String()
 			if allowAuth {
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("status=%d, want 401", rec.Code)
+				}
 				if gotAuth != "Basic dGVzdDp0b2tlbg==" {
 					t.Fatalf("gotAuth=%q, want forwarded", gotAuth)
 				}
 				if rec.Header().Get("WWW-Authenticate") != `Basic realm="GitHub"` {
 					t.Fatalf("WWW-Authenticate=%q, want forwarded", rec.Header().Get("WWW-Authenticate"))
 				}
+				if strings.Contains(logOut, `"error_kind":"feature_disabled"`) {
+					t.Fatalf("unexpected feature_disabled in logs: %s", logOut)
+				}
 			} else {
+				assertLFSBatchJSONError(t, rec, http.StatusForbidden, errAuthPassthroughDisabled.Error())
 				if gotAuth != "" {
 					t.Fatalf("gotAuth=%q, want stripped", gotAuth)
 				}
 				if rec.Header().Get("WWW-Authenticate") != "" {
 					t.Fatalf("WWW-Authenticate=%q, want stripped", rec.Header().Get("WWW-Authenticate"))
+				}
+				if !strings.Contains(logOut, `"status":403`) || !strings.Contains(logOut, `"error_kind":"feature_disabled"`) {
+					t.Fatalf("logs missing 403/feature_disabled: %s", logOut)
 				}
 			}
 		})
@@ -879,12 +888,18 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				got, err := rewriteLFSBatchResponse("relay.example.com", []byte(tc.body))
+				got, err := rewriteLFSBatchResponse("https", "relay.example.com", []byte(tc.body))
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("err=%v (got=%q), want %v", err, string(got), tc.wantErr)
 				}
 			})
 		}
+		t.Run("invalid_request_scheme", func(t *testing.T) {
+			got, err := rewriteLFSBatchResponse("ftp", "relay.example.com", []byte(`{"objects":[]}`))
+			if !errors.Is(err, errInvalidLFSHref) {
+				t.Fatalf("err=%v (got=%q), want %v", err, string(got), errInvalidLFSHref)
+			}
+		})
 	})
 
 	t.Run("passthrough_missing_or_null_optional_containers", func(t *testing.T) {
@@ -902,7 +917,7 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				got, err := rewriteLFSBatchResponse("relay.example.com", []byte(tc.body))
+				got, err := rewriteLFSBatchResponse("https", "relay.example.com", []byte(tc.body))
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
@@ -927,7 +942,7 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 			largeSize1, rawHref, largeSize2,
 		)
 
-		out, err := rewriteLFSBatchResponse("relay.example.com", []byte(input))
+		out, err := rewriteLFSBatchResponse("https", "relay.example.com", []byte(input))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -987,6 +1002,103 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 			t.Fatalf("unexpected object[1]: %+v", obj1)
 		}
 	})
+}
+
+func TestRewriteLFSDownloadHref(t *testing.T) {
+	validCases := []struct {
+		name          string
+		requestScheme string
+		requestHost   string
+		rawHref       string
+		want          string
+	}{
+		{
+			name:          "loopback_ipv4_http",
+			requestScheme: "http",
+			requestHost:   "127.0.0.1:18080",
+			rawHref:       "https://objects.githubusercontent.com/lfs/obj1?X-Amz-Signature=AbC",
+			want:          "http://127.0.0.1:18080/https://objects.githubusercontent.com/lfs/obj1?X-Amz-Signature=AbC",
+		},
+		{
+			name:          "loopback_localhost_http",
+			requestScheme: "http",
+			requestHost:   "localhost:8080",
+			rawHref:       "https://github-cloud.s3.amazonaws.com/alambic/media/1/obj2?sig=1",
+			want:          "http://localhost:8080/https://github-cloud.s3.amazonaws.com/alambic/media/1/obj2?sig=1",
+		},
+		{
+			name:          "loopback_ipv6_http",
+			requestScheme: "http",
+			requestHost:   "[::1]:8080",
+			rawHref:       "https://media.githubusercontent.com/media/o/r/main/large.bin",
+			want:          "http://[::1]:8080/https://media.githubusercontent.com/media/o/r/main/large.bin",
+		},
+		{
+			name:          "non_loopback_https",
+			requestScheme: "https",
+			requestHost:   "relay.example.com",
+			rawHref:       "https://objects.githubusercontent.com/lfs/obj1?sig=1",
+			want:          "https://relay.example.com/https://objects.githubusercontent.com/lfs/obj1?sig=1",
+		},
+		{
+			name:          "mixed_case_objects_host_and_scheme",
+			requestScheme: "https",
+			requestHost:   "relay.example.com",
+			rawHref:       "HTTPS://Objects.GitHubUserContent.com/bucket/Item?X-Amz-Signature=AbC123",
+			want:          "https://relay.example.com/https://objects.githubusercontent.com/bucket/Item?X-Amz-Signature=AbC123",
+		},
+		{
+			name:          "mixed_case_s3_host_loopback_http",
+			requestScheme: "http",
+			requestHost:   "127.0.0.1:18080",
+			rawHref:       "HtTpS://GitHub-Cloud.S3.AmazonAWS.COM/alambic/media/1/obj",
+			want:          "http://127.0.0.1:18080/https://github-cloud.s3.amazonaws.com/alambic/media/1/obj",
+		},
+		{
+			name:          "mixed_case_media_host",
+			requestScheme: "https",
+			requestHost:   "relay.example.com",
+			rawHref:       "HTTPS://Media.GitHubUserContent.Com/media/o/r/main/file.bin",
+			want:          "https://relay.example.com/https://media.githubusercontent.com/media/o/r/main/file.bin",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := rewriteLFSDownloadHref(tc.requestScheme, tc.requestHost, tc.rawHref)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name          string
+		requestScheme string
+		requestHost   string
+		rawHref       string
+	}{
+		{"empty_scheme", "", "127.0.0.1:18080", "https://objects.githubusercontent.com/lfs/obj"},
+		{"ftp_scheme", "ftp", "127.0.0.1:18080", "https://objects.githubusercontent.com/lfs/obj"},
+		{"uppercase_http_scheme", "HTTP", "127.0.0.1:18080", "https://objects.githubusercontent.com/lfs/obj"},
+		{"uppercase_https_scheme", "HTTPS", "relay.example.com", "https://objects.githubusercontent.com/lfs/obj"},
+		{"javascript_scheme", "javascript", "relay.example.com", "https://objects.githubusercontent.com/lfs/obj"},
+		{"upstream_http_scheme", "http", "127.0.0.1:18080", "http://objects.githubusercontent.com/lfs/obj"},
+		{"upstream_http_uppercase", "http", "127.0.0.1:18080", "HTTP://Objects.GitHubUserContent.com/lfs/obj"},
+		{"mixed_case_disallowed_host", "https", "relay.example.com", "HTTPS://Evil.Example/lfs/obj"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			got, err := rewriteLFSDownloadHref(tc.requestScheme, tc.requestHost, tc.rawHref)
+			if !errors.Is(err, errInvalidLFSHref) {
+				t.Fatalf("err=%v (got=%q), want %v", err, got, errInvalidLFSHref)
+			}
+		})
+	}
 }
 
 func makeLFSBatchPayload(n int) []byte {
@@ -1049,7 +1161,7 @@ func BenchmarkRewriteLFSBatchResponse(b *testing.B) {
 			b.SetBytes(int64(len(body)))
 			b.ResetTimer()
 			for range b.N {
-				out, err := rewriteLFSBatchResponse("relay.example.com", body)
+				out, err := rewriteLFSBatchResponse("https", "relay.example.com", body)
 				if err != nil {
 					b.Fatal(err)
 				}
