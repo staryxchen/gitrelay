@@ -186,71 +186,357 @@ func marshalJSONNoEscape(v any, capHint int) ([]byte, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
+type lfsJSONScanner struct {
+	data       []byte
+	pos        int
+	out        []byte
+	lastCopied int
+}
+
+func (s *lfsJSONScanner) skipWS() {
+	for s.pos < len(s.data) {
+		switch s.data[s.pos] {
+		case ' ', '\t', '\r', '\n':
+			s.pos++
+		default:
+			return
+		}
+	}
+}
+
+func (s *lfsJSONScanner) scanString() (start, end int, hasEscape bool, ok bool) {
+	if s.pos >= len(s.data) || s.data[s.pos] != '"' {
+		return 0, 0, false, false
+	}
+	start = s.pos
+	s.pos++
+	for s.pos < len(s.data) {
+		c := s.data[s.pos]
+		if c == '"' {
+			s.pos++
+			return start, s.pos, hasEscape, true
+		}
+		if c == '\\' {
+			hasEscape = true
+			s.pos += 2
+			if s.pos > len(s.data) {
+				return 0, 0, false, false
+			}
+			continue
+		}
+		s.pos++
+	}
+	return 0, 0, false, false
+}
+
+func (s *lfsJSONScanner) keyEquals(start, end int, hasEscape bool, target string) (bool, bool) {
+	if !hasEscape {
+		return string(s.data[start+1:end-1]) == target, true
+	}
+	var decoded string
+	if err := json.Unmarshal(s.data[start:end], &decoded); err != nil {
+		return false, false
+	}
+	return decoded == target, true
+}
+
+func (s *lfsJSONScanner) consumeNull() bool {
+	if s.pos+4 <= len(s.data) && string(s.data[s.pos:s.pos+4]) == "null" {
+		s.pos += 4
+		return true
+	}
+	return false
+}
+
+func (s *lfsJSONScanner) skipValue() bool {
+	s.skipWS()
+	if s.pos >= len(s.data) {
+		return false
+	}
+	switch s.data[s.pos] {
+	case '"':
+		_, _, _, ok := s.scanString()
+		return ok
+	case '{', '[':
+		depth := 0
+		for s.pos < len(s.data) {
+			switch s.data[s.pos] {
+			case '"':
+				if _, _, _, ok := s.scanString(); !ok {
+					return false
+				}
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					s.pos++
+					return true
+				}
+			}
+			s.pos++
+		}
+		return false
+	default:
+		for s.pos < len(s.data) {
+			switch s.data[s.pos] {
+			case ' ', '\t', '\r', '\n', ',', ']', '}':
+				return true
+			default:
+				s.pos++
+			}
+		}
+		return true
+	}
+}
+
+func (s *lfsJSONScanner) spliceString(requestHost string, vStart, vEnd int, rewritten string) {
+	if s.out == nil {
+		capHint := len(s.data) + len(s.data)/8 + len(requestHost) + 64
+		s.out = make([]byte, 0, capHint)
+	}
+	s.out = append(s.out, s.data[s.lastCopied:vStart]...)
+	s.out = appendJSONString(s.out, rewritten)
+	s.lastCopied = vEnd
+}
+
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c != '"' && c != '\\' {
+			continue
+		}
+		if start < i {
+			dst = append(dst, s[start:i]...)
+		}
+		switch c {
+		case '"':
+			dst = append(dst, '\\', '"')
+		case '\\':
+			dst = append(dst, '\\', '\\')
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			const hex = "0123456789abcdef"
+			dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0x0f])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	dst = append(dst, '"')
+	return dst
+}
+
+func (s *lfsJSONScanner) scanObjectFields(onField func(kStart, kEnd int, kEsc bool) error) error {
+	if s.pos >= len(s.data) || s.data[s.pos] != '{' {
+		return errInvalidLFSResponse
+	}
+	s.pos++
+	for {
+		s.skipWS()
+		if s.pos >= len(s.data) {
+			return errInvalidLFSResponse
+		}
+		if s.data[s.pos] == '}' {
+			s.pos++
+			return nil
+		}
+		kStart, kEnd, kEsc, ok := s.scanString()
+		if !ok {
+			return errInvalidLFSResponse
+		}
+		s.skipWS()
+		if s.pos >= len(s.data) || s.data[s.pos] != ':' {
+			return errInvalidLFSResponse
+		}
+		s.pos++
+		s.skipWS()
+		if err := onField(kStart, kEnd, kEsc); err != nil {
+			return err
+		}
+		s.skipWS()
+		if s.pos >= len(s.data) {
+			return errInvalidLFSResponse
+		}
+		switch s.data[s.pos] {
+		case ',':
+			s.pos++
+		case '}':
+			s.pos++
+			return nil
+		default:
+			return errInvalidLFSResponse
+		}
+	}
+}
+
+func (s *lfsJSONScanner) scanDownload(requestScheme, requestHost string) error {
+	seenHref := false
+	err := s.scanObjectFields(func(kStart, kEnd int, kEsc bool) error {
+		isHref, ok := s.keyEquals(kStart, kEnd, kEsc, "href")
+		if !ok {
+			return errInvalidLFSResponse
+		}
+		if !isHref {
+			if !s.skipValue() {
+				return errInvalidLFSResponse
+			}
+			return nil
+		}
+		if seenHref {
+			return errInvalidLFSHref
+		}
+		seenHref = true
+		if s.pos >= len(s.data) || s.data[s.pos] != '"' {
+			return errInvalidLFSHref
+		}
+		vStart, vEnd, vEsc, ok := s.scanString()
+		if !ok {
+			return errInvalidLFSHref
+		}
+		var href string
+		if !vEsc {
+			href = string(s.data[vStart+1 : vEnd-1])
+		} else if err := json.Unmarshal(s.data[vStart:vEnd], &href); err != nil {
+			return errInvalidLFSHref
+		}
+		rewritten, err := rewriteLFSDownloadHref(requestScheme, requestHost, href)
+		if err != nil {
+			return err
+		}
+		s.spliceString(requestHost, vStart, vEnd, rewritten)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !seenHref {
+		return errInvalidLFSHref
+	}
+	return nil
+}
+
+func (s *lfsJSONScanner) scanActions(requestScheme, requestHost string) error {
+	seenDownload := false
+	return s.scanObjectFields(func(kStart, kEnd int, kEsc bool) error {
+		isDownload, ok := s.keyEquals(kStart, kEnd, kEsc, "download")
+		if !ok || !isDownload || seenDownload {
+			return errInvalidLFSResponse
+		}
+		seenDownload = true
+		if s.consumeNull() {
+			return nil
+		}
+		return s.scanDownload(requestScheme, requestHost)
+	})
+}
+
+func (s *lfsJSONScanner) scanObject(requestScheme, requestHost string) error {
+	seenActions := false
+	return s.scanObjectFields(func(kStart, kEnd int, kEsc bool) error {
+		isActions, ok := s.keyEquals(kStart, kEnd, kEsc, "actions")
+		if !ok {
+			return errInvalidLFSResponse
+		}
+		if !isActions {
+			if !s.skipValue() {
+				return errInvalidLFSResponse
+			}
+			return nil
+		}
+		if seenActions {
+			return errInvalidLFSResponse
+		}
+		seenActions = true
+		if s.consumeNull() {
+			return nil
+		}
+		return s.scanActions(requestScheme, requestHost)
+	})
+}
+
+func (s *lfsJSONScanner) scanObjectsArray(requestScheme, requestHost string) error {
+	if s.pos >= len(s.data) || s.data[s.pos] != '[' {
+		return errInvalidLFSResponse
+	}
+	s.pos++
+	for {
+		s.skipWS()
+		if s.pos >= len(s.data) {
+			return errInvalidLFSResponse
+		}
+		if s.data[s.pos] == ']' {
+			s.pos++
+			return nil
+		}
+		if err := s.scanObject(requestScheme, requestHost); err != nil {
+			return err
+		}
+		s.skipWS()
+		if s.pos >= len(s.data) {
+			return errInvalidLFSResponse
+		}
+		switch s.data[s.pos] {
+		case ',':
+			s.pos++
+		case ']':
+			s.pos++
+			return nil
+		default:
+			return errInvalidLFSResponse
+		}
+	}
+}
+
 func rewriteLFSBatchResponse(requestScheme, requestHost string, body []byte) ([]byte, error) {
 	if requestScheme != "http" && requestScheme != "https" {
 		return nil, errInvalidLFSHref
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var root map[string]any
-	if err := dec.Decode(&root); err != nil || root == nil {
+	if !json.Valid(body) {
 		return nil, errInvalidLFSResponse
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, errInvalidLFSResponse
-	}
-	rawObjects, ok := root["objects"]
-	if !ok || rawObjects == nil {
-		return marshalJSONNoEscape(root, len(body)+1)
-	}
-	objects, ok := rawObjects.([]any)
-	if !ok {
-		return nil, errInvalidLFSResponse
-	}
-	extraBytes := 0
-	for _, rawObj := range objects {
-		obj, ok := rawObj.(map[string]any)
-		if !ok || obj == nil {
-			return nil, errInvalidLFSResponse
-		}
-		rawActions, ok := obj["actions"]
-		if !ok || rawActions == nil {
-			continue
-		}
-		actions, ok := rawActions.(map[string]any)
+	s := lfsJSONScanner{data: body}
+	s.skipWS()
+	seenObjects := false
+	err := s.scanObjectFields(func(kStart, kEnd int, kEsc bool) error {
+		isObjects, ok := s.keyEquals(kStart, kEnd, kEsc, "objects")
 		if !ok {
-			return nil, errInvalidLFSResponse
+			return errInvalidLFSResponse
 		}
-		for actionName := range actions {
-			if actionName != "download" {
-				return nil, errInvalidLFSResponse
+		if !isObjects {
+			if !s.skipValue() {
+				return errInvalidLFSResponse
 			}
+			return nil
 		}
-		rawDownload, ok := actions["download"]
-		if !ok || rawDownload == nil {
-			continue
+		if seenObjects {
+			return errInvalidLFSResponse
 		}
-		download, ok := rawDownload.(map[string]any)
-		if !ok {
-			return nil, errInvalidLFSResponse
+		seenObjects = true
+		if s.consumeNull() {
+			return nil
 		}
-		rawHref, ok := download["href"]
-		if !ok {
-			return nil, errInvalidLFSHref
-		}
-		href, ok := rawHref.(string)
-		if !ok {
-			return nil, errInvalidLFSHref
-		}
-		rewritten, err := rewriteLFSDownloadHref(requestScheme, requestHost, href)
-		if err != nil {
-			return nil, err
-		}
-		download["href"] = rewritten
-		if delta := len(rewritten) - len(href); delta > 0 {
-			extraBytes += delta
-		}
+		return s.scanObjectsArray(requestScheme, requestHost)
+	})
+	if err != nil {
+		return nil, err
 	}
-	return marshalJSONNoEscape(root, len(body)+extraBytes+1)
+	if s.out == nil {
+		return bytes.Clone(body), nil
+	}
+	s.out = append(s.out, s.data[s.lastCopied:]...)
+	return s.out, nil
 }

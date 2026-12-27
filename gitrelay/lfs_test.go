@@ -887,6 +887,21 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 			{"null_href", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":null}}}]}`, errInvalidLFSHref},
 			{"non_string_href_number", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":123}}}]}`, errInvalidLFSHref},
 			{"non_string_href_object", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":{}}}}]}`, errInvalidLFSHref},
+			{"escaped_unexpected_action_upload", `{"objects":[{"oid":"o1","size":1,"actions":{"\u0075pload":{"href":"https://objects.githubusercontent.com/lfs/u"}}}]}`, errInvalidLFSResponse},
+			{"escaped_unexpected_action_verify", `{"objects":[{"oid":"o1","size":1,"actions":{"\u0076erify":{"href":"https://example.com/v"}}}]}`, errInvalidLFSResponse},
+			{"escaped_href_forbidden_host", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":"https://\u0065vil.example/lfs/o1"}}}]}`, errInvalidLFSHref},
+			{"escaped_href_backslash", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":"https://objects.githubusercontent.com/lfs/a\u005cb"}}}]}`, errInvalidLFSHref},
+			{"escaped_href_newline", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":"https://objects.githubusercontent.com/lfs/a\n"}}}]}`, errInvalidLFSHref},
+			{"duplicate_objects", `{"objects":[],"objects":[]}`, errInvalidLFSResponse},
+			{"duplicate_objects_null_and_escaped", `{"objects":null,"\u006fbjects":[]}`, errInvalidLFSResponse},
+			{"duplicate_actions", `{"objects":[{"oid":"o1","size":1,"actions":null,"actions":{}}]}`, errInvalidLFSResponse},
+			{"duplicate_actions_escaped", `{"objects":[{"oid":"o1","size":1,"actions":{},"a\u0063tions":{}}]}`, errInvalidLFSResponse},
+			{"duplicate_actions_unicode_escaped", `{"objects":[{"oid":"o1","size":1,"actions":{},"actions":{}}]}`, errInvalidLFSResponse},
+			{"duplicate_actions_leading_escaped", `{"objects":[{"oid":"o1","size":1,"actions":null,"\u0061ctions":{}}]}`, errInvalidLFSResponse},
+			{"duplicate_download", `{"objects":[{"oid":"o1","size":1,"actions":{"download":null,"download":null}}]}`, errInvalidLFSResponse},
+			{"duplicate_download_escaped", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":"https://objects.githubusercontent.com/lfs/a"},"\u0064ownload":{"href":"https://objects.githubusercontent.com/lfs/b"}}}]}`, errInvalidLFSResponse},
+			{"duplicate_href", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":"https://objects.githubusercontent.com/lfs/a","href":"https://objects.githubusercontent.com/lfs/b"}}}]}`, errInvalidLFSHref},
+			{"duplicate_href_escaped", `{"objects":[{"oid":"o1","size":1,"actions":{"download":{"href":"https://objects.githubusercontent.com/lfs/a","\u0068ref":"https://objects.githubusercontent.com/lfs/b"}}}]}`, errInvalidLFSHref},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -919,14 +934,50 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				got, err := rewriteLFSBatchResponse("https", "relay.example.com", []byte(tc.body))
+				in := []byte(tc.body)
+				orig := string(in)
+				got, err := rewriteLFSBatchResponse("https", "relay.example.com", in)
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
 				if !json.Valid(got) {
 					t.Fatalf("output is not valid JSON: %s", string(got))
 				}
+				if len(got) > 0 {
+					got[0] = 'X'
+				}
+				if string(in) != orig {
+					t.Fatalf("modifying output mutated caller input: got %q, want %q", string(in), orig)
+				}
 			})
+		}
+	})
+
+	t.Run("escaped_keys_and_escaped_href_values", func(t *testing.T) {
+		input := `{"\u006fbjects":[{"oid":"o1","size":1,"\u0061ctions":{"\u0064ownload":{"\u0068ref":"https:\/\/objects.githubusercontent.com\/lfs\/obj1?a=1\u0026b=2","expires_in":60}}}]}`
+		out, err := rewriteLFSBatchResponse("https", "relay.example.com", []byte(input))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if bytes.Contains(out, []byte(`\u0026`)) {
+			t.Fatalf("output HTML-escaped '&': %s", string(out))
+		}
+		var parsed struct {
+			Objects []struct {
+				Actions struct {
+					Download struct {
+						Href      string `json:"href"`
+						ExpiresIn int    `json:"expires_in"`
+					} `json:"download"`
+				} `json:"actions"`
+			} `json:"objects"`
+		}
+		if err := json.Unmarshal(out, &parsed); err != nil {
+			t.Fatalf("unmarshal output: %v (out=%s)", err, string(out))
+		}
+		want := "https://relay.example.com/https://objects.githubusercontent.com/lfs/obj1?a=1&b=2"
+		if len(parsed.Objects) != 1 || parsed.Objects[0].Actions.Download.Href != want || parsed.Objects[0].Actions.Download.ExpiresIn != 60 {
+			t.Fatalf("unexpected parsed output: %+v", parsed)
 		}
 	})
 
@@ -937,8 +988,8 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 			rawHref    = "https://objects.githubusercontent.com/lfs/obj1?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=abc123&X-Amz-Expires=300"
 		)
 		input := fmt.Sprintf(
-			`{"transfer":"basic","custom_root":{"k":"v"},"objects":[`+
-				`{"oid":"oid1","size":%d,"custom_obj":true,"actions":{"download":{"href":%q,"expires_in":3600,"custom_dl":"keep"}}},`+
+			`{"transfer":"basic","custom_root":{"k":"v","nested":[{"arr":[1,2,{"s":"quote\"brace}bracket]a&b"}]}]},"objects":[`+
+				`{"oid":"oid1","size":%d,"custom_obj":true,"actions":{"download":{"href":%q,"expires_in":3600,"custom_dl":"keep","header":{"X-Note":"a&b\"}"}}}},`+
 				`{"oid":"oid2","size":%d,"error":{"code":404,"message":"missing"}}`+
 				`]}`,
 			largeSize1, rawHref, largeSize2,
@@ -967,17 +1018,18 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 		dec := json.NewDecoder(bytes.NewReader(out))
 		dec.UseNumber()
 		var parsed struct {
-			Transfer   string            `json:"transfer"`
-			CustomRoot map[string]string `json:"custom_root"`
+			Transfer   string         `json:"transfer"`
+			CustomRoot map[string]any `json:"custom_root"`
 			Objects    []struct {
 				OID       string `json:"oid"`
 				Size      int64  `json:"size"`
 				CustomObj bool   `json:"custom_obj"`
 				Actions   *struct {
 					Download *struct {
-						Href      string `json:"href"`
-						ExpiresIn int    `json:"expires_in"`
-						CustomDL  string `json:"custom_dl"`
+						Href      string            `json:"href"`
+						ExpiresIn int               `json:"expires_in"`
+						CustomDL  string            `json:"custom_dl"`
+						Header    map[string]string `json:"header"`
 					} `json:"download"`
 				} `json:"actions"`
 				Error *struct {
@@ -996,7 +1048,8 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 		if obj0.Size != largeSize1 || !obj0.CustomObj ||
 			obj0.Actions == nil ||
 			obj0.Actions.Download == nil || obj0.Actions.Download.Href != wantHref ||
-			obj0.Actions.Download.ExpiresIn != 3600 || obj0.Actions.Download.CustomDL != "keep" {
+			obj0.Actions.Download.ExpiresIn != 3600 || obj0.Actions.Download.CustomDL != "keep" ||
+			obj0.Actions.Download.Header["X-Note"] != `a&b"}` {
 			t.Fatalf("unexpected object[0]: %+v", obj0)
 		}
 		obj1 := parsed.Objects[1]
@@ -1316,6 +1369,25 @@ func TestRewriteLFSDownloadHref(t *testing.T) {
 				t.Fatalf("err=%v (got=%q), want %v", err, got, errInvalidLFSHref)
 			}
 		})
+	}
+}
+
+func TestRewriteLFSBatchResponseAllocs(t *testing.T) {
+	const numObjects = 100
+	body := makeLFSBatchPayload(numObjects)
+	allocs := testing.AllocsPerRun(20, func() {
+		out, err := rewriteLFSBatchResponse("https", "relay.example.com", body)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(out) == 0 {
+			t.Fatal("empty output")
+		}
+	})
+	const maxAllocsPerObject = 10
+	if allocs > float64(numObjects*maxAllocsPerObject) {
+		t.Fatalf("rewriteLFSBatchResponse allocated %.1f allocs/run for %d objects (%.2f/obj), want <= %d (<= %d/obj)",
+			allocs, numObjects, allocs/numObjects, numObjects*maxAllocsPerObject, maxAllocsPerObject)
 	}
 }
 
