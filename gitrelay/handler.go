@@ -176,6 +176,15 @@ func writeTargetError(w http.ResponseWriter, action gitAction, msg string, statu
 	http.Error(w, msg, status)
 }
 
+func writeRateLimitError(w http.ResponseWriter, r *http.Request, msg string) {
+	w.Header().Set("Retry-After", "1")
+	if isLFSBatchRoute(r) {
+		writeLFSBatchError(w, msg, http.StatusTooManyRequests)
+		return
+	}
+	http.Error(w, msg, http.StatusTooManyRequests)
+}
+
 func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	w := &responseLog{ResponseWriter: out}
 	start := h.now()
@@ -232,8 +241,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	if !h.allow() {
 		h.stats.rejectedRateLimit.Add(1)
 		errorKind = "rate_limited"
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "request rate exceeded", http.StatusTooManyRequests)
+		writeRateLimitError(w, r, "request rate exceeded")
 		return
 	}
 	select {
@@ -242,8 +250,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	default:
 		h.stats.rejectedConcurrency.Add(1)
 		errorKind = "concurrency_limited"
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "concurrent request limit exceeded", http.StatusTooManyRequests)
+		writeRateLimitError(w, r, "concurrent request limit exceeded")
 		return
 	}
 	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableLFS)
@@ -564,6 +571,25 @@ func isPublicDownloadRoute(escapedPath, segment string) bool {
 	}
 	parts := strings.Split(rest, "/")
 	return len(parts) >= 3 && parts[2] == segment
+}
+
+func isLFSBatchRoute(r *http.Request) bool {
+	if r.Method != http.MethodPost || r.URL.RawQuery != "" {
+		return false
+	}
+	raw := normalizeUpstreamPrefix(r.URL.EscapedPath())
+	rest, ok := cutPrefixFold(raw, "https://"+allowedUpstreamHost+"/")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	return len(parts) == 6 &&
+		parts[0] != "" &&
+		parts[1] != "" &&
+		parts[2] == "info" &&
+		parts[3] == "lfs" &&
+		parts[4] == "objects" &&
+		parts[5] == "batch"
 }
 
 func (h *handler) checkMethod(r *http.Request) (string, bool) {
