@@ -398,27 +398,36 @@ func TestLFSAuth401AndPassthroughOff(t *testing.T) {
 			)
 			cfg := lfsTestConfig()
 			cfg.AuthPassthrough = allowAuth
-			h := newHandler(cfg, handlerOptions{Client: client})
+			logger, logs := newTestLogger()
+			h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
 			rec := postLFSBatch(t, h, http.Header{
 				"Authorization": {"Basic dGVzdDp0b2tlbg=="},
 			}, `{"operation":"download"}`)
 
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("status=%d, want 401", rec.Code)
-			}
+			logOut := logs.String()
 			if allowAuth {
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("status=%d, want 401", rec.Code)
+				}
 				if gotAuth != "Basic dGVzdDp0b2tlbg==" {
 					t.Fatalf("gotAuth=%q, want forwarded", gotAuth)
 				}
 				if rec.Header().Get("WWW-Authenticate") != `Basic realm="GitHub"` {
 					t.Fatalf("WWW-Authenticate=%q, want forwarded", rec.Header().Get("WWW-Authenticate"))
 				}
+				if strings.Contains(logOut, `"error_kind":"feature_disabled"`) {
+					t.Fatalf("unexpected feature_disabled in logs: %s", logOut)
+				}
 			} else {
+				assertLFSBatchJSONError(t, rec, http.StatusForbidden, errAuthPassthroughDisabled.Error())
 				if gotAuth != "" {
 					t.Fatalf("gotAuth=%q, want stripped", gotAuth)
 				}
 				if rec.Header().Get("WWW-Authenticate") != "" {
 					t.Fatalf("WWW-Authenticate=%q, want stripped", rec.Header().Get("WWW-Authenticate"))
+				}
+				if !strings.Contains(logOut, `"status":403`) || !strings.Contains(logOut, `"error_kind":"feature_disabled"`) {
+					t.Fatalf("logs missing 403/feature_disabled: %s", logOut)
 				}
 			}
 		})
