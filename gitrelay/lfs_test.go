@@ -10,8 +10,10 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const lfsBatchTestURL = "https://relay.example.com/https://github.com/o/r.git/info/lfs/objects/batch"
@@ -1002,6 +1004,222 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 			t.Fatalf("unexpected object[1]: %+v", obj1)
 		}
 	})
+}
+
+func TestIsLFSBatchRoute(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		target string
+		want   bool
+	}{
+		{"full_https_with_git", http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch", true},
+		{"full_https_without_git", http.MethodPost, "/https://github.com/o/r/info/lfs/objects/batch", true},
+		{"collapsed_https", http.MethodPost, "/https:/github.com/o/my.repo/info/lfs/objects/batch", true},
+		{"host_only", http.MethodPost, "/github.com/o/r.git/info/lfs/objects/batch", true},
+		{"mixed_case_prefix", http.MethodPost, "/HTTPS://GitHub.COM/o/r.git/info/lfs/objects/batch", true},
+		{"get_method", http.MethodGet, "/https://github.com/o/r.git/info/lfs/objects/batch", false},
+		{"with_query", http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch?foo=1", false},
+		{"extra_segment", http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch/extra", false},
+		{"trailing_slash", http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch/", false},
+		{"empty_owner", http.MethodPost, "/https://github.com//r.git/info/lfs/objects/batch", false},
+		{"empty_repo", http.MethodPost, "/https://github.com/o//info/lfs/objects/batch", false},
+		{"empty_middle_segment", http.MethodPost, "/https://github.com/o/r.git//info/lfs/objects/batch", false},
+		{"lfs_storage_host", http.MethodPost, "/https://objects.githubusercontent.com/o/r/info/lfs/objects/batch", false},
+		{"lfs_object_download", http.MethodGet, "/https://objects.githubusercontent.com/lfs/obj1?sig=abc", false},
+		{"git_upload_pack", http.MethodPost, "/https://github.com/o/r.git/git-upload-pack", false},
+		{"git_info_refs", http.MethodGet, "/https://github.com/o/r.git/info/refs?service=git-upload-pack", false},
+		{"release_download", http.MethodGet, "/https://github.com/o/r/releases/download/v1/asset.tar.gz", false},
+		{"archive_download", http.MethodGet, "/https://github.com/o/r/archive/refs/heads/main.tar.gz", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, "https://relay.example.com"+tt.target, nil)
+			if got := isLFSBatchRoute(r); got != tt.want {
+				t.Fatalf("isLFSBatchRoute(%s %s) = %v, want %v", tt.method, tt.target, got, tt.want)
+			}
+		})
+	}
+}
+
+func assertPlainText429(t *testing.T, rec *httptest.ResponseRecorder, wantMessage string) {
+	t.Helper()
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status=%d body=%q, want 429", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("Retry-After=%q, want %q", got, "1")
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Fatalf("Content-Type=%q, want %q", got, "text/plain; charset=utf-8")
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != wantMessage {
+		t.Fatalf("body=%q, want %q", rec.Body.String(), wantMessage)
+	}
+}
+
+func TestLFSBatchRateLimit429(t *testing.T) {
+	batchPaths := []struct {
+		name string
+		path string
+	}{
+		{"full_https_git", "/https://github.com/o/r.git/info/lfs/objects/batch"},
+		{"full_https_no_git", "/https://github.com/o/r/info/lfs/objects/batch"},
+		{"collapsed_https", "/https:/github.com/o/r.git/info/lfs/objects/batch"},
+		{"host_only", "/github.com/o/r/info/lfs/objects/batch"},
+	}
+
+	for _, enableLFS := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enable_lfs=%v", enableLFS), func(t *testing.T) {
+			now := time.Unix(1700000000, 0)
+			logger, logs := newTestLogger()
+			var upstreamCalls atomic.Int64
+			cfg := testConfig()
+			cfg.EnableLFS = enableLFS
+			cfg.RequestsPerSec = 1
+			cfg.Burst = 1
+			h := newHandler(cfg, handlerOptions{
+				Client: noUpstreamClient(t, &upstreamCalls),
+				Logger: logger,
+				Now:    func() time.Time { return now },
+			})
+
+			// Exhaust the single burst token.
+			if rec := proxyRequest(t, h, http.MethodGet, "/invalid", nil, ""); rec.Code != http.StatusBadRequest {
+				t.Fatalf("initial burst request status=%d, want 400", rec.Code)
+			}
+
+			hdr := http.Header{"Content-Type": {lfsBatchMediaType}}
+			for _, tc := range batchPaths {
+				t.Run(tc.name, func(t *testing.T) {
+					rec := proxyRequest(t, h, http.MethodPost, "https://relay.example.com"+tc.path, hdr, `{"operation":"download"}`)
+					assertLFSBatchJSONError(t, rec, http.StatusTooManyRequests, "request rate exceeded")
+					if got := rec.Header().Get("Retry-After"); got != "1" {
+						t.Fatalf("Retry-After=%q, want %q", got, "1")
+					}
+				})
+			}
+
+			// Non-batch routes must stay text/plain on 429.
+			nonBatchCases := []struct {
+				name   string
+				method string
+				path   string
+			}{
+				{"git_info_refs", http.MethodGet, "/https://github.com/o/r.git/info/refs?service=git-upload-pack"},
+				{"git_upload_pack", http.MethodPost, "/https://github.com/o/r.git/git-upload-pack"},
+				{"release_download", http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.tar.gz"},
+				{"archive_download", http.MethodGet, "/https://github.com/o/r/archive/refs/heads/main.tar.gz"},
+				{"lfs_object_download", http.MethodGet, "/https://objects.githubusercontent.com/lfs/obj1?sig=abc"},
+				{"batch_get", http.MethodGet, "/https://github.com/o/r.git/info/lfs/objects/batch"},
+				{"batch_with_query", http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch?foo=1"},
+			}
+			for _, tc := range nonBatchCases {
+				t.Run("plain_"+tc.name, func(t *testing.T) {
+					rec := proxyRequest(t, h, tc.method, "https://relay.example.com"+tc.path, nil, "")
+					assertPlainText429(t, rec, "request rate exceeded")
+				})
+			}
+
+			wantRejected := len(batchPaths) + len(nonBatchCases)
+			metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+			wantMetric := fmt.Sprintf("gitrelay_rejected_rate_limit_total %d\n", wantRejected)
+			if metrics.Code != http.StatusOK || !strings.Contains(metrics.Body.String(), wantMetric) {
+				t.Fatalf("metrics=%s, want %q", metrics.Body.String(), wantMetric)
+			}
+			if !strings.Contains(logs.String(), `"error_kind":"rate_limited"`) {
+				t.Fatalf("logs=%s, want error_kind=rate_limited", logs.String())
+			}
+			if upstreamCalls.Load() != 0 {
+				t.Fatalf("upstream called %d times during rate-limit rejections", upstreamCalls.Load())
+			}
+		})
+	}
+}
+
+func TestLFSBatchConcurrencyLimit429(t *testing.T) {
+	batchPaths := []struct {
+		name string
+		path string
+	}{
+		{"full_https_git", "/https://github.com/o/r.git/info/lfs/objects/batch"},
+		{"full_https_no_git", "/https://github.com/o/r/info/lfs/objects/batch"},
+		{"collapsed_https", "/https:/github.com/o/r.git/info/lfs/objects/batch"},
+		{"host_only", "/github.com/o/r/info/lfs/objects/batch"},
+	}
+
+	for _, enableLFS := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enable_lfs=%v", enableLFS), func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			blockingClient := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				close(entered)
+				<-release
+				_, _ = io.WriteString(w, "0000")
+			})
+
+			logger, logs := newTestLogger()
+			cfg := testConfig()
+			cfg.EnableLFS = enableLFS
+			cfg.Concurrency = 1
+			h := newHandler(cfg, handlerOptions{
+				Client: blockingClient,
+				Logger: logger,
+			})
+
+			var firstCode int
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				firstCode = proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r.git/info/refs?service=git-upload-pack", nil, "").Code
+			})
+			<-entered
+
+			hdr := http.Header{"Content-Type": {lfsBatchMediaType}}
+			for _, tc := range batchPaths {
+				t.Run(tc.name, func(t *testing.T) {
+					rec := proxyRequest(t, h, http.MethodPost, "https://relay.example.com"+tc.path, hdr, `{"operation":"download"}`)
+					assertLFSBatchJSONError(t, rec, http.StatusTooManyRequests, "concurrent request limit exceeded")
+					if got := rec.Header().Get("Retry-After"); got != "1" {
+						t.Fatalf("Retry-After=%q, want %q", got, "1")
+					}
+				})
+			}
+
+			// Non-batch routes must stay text/plain on concurrency 429.
+			nonBatchCases := []struct {
+				name   string
+				method string
+				path   string
+			}{
+				{"git_info_refs", http.MethodGet, "/https://github.com/o/r.git/info/refs?service=git-upload-pack"},
+				{"lfs_object_download", http.MethodGet, "/https://objects.githubusercontent.com/lfs/obj1?sig=abc"},
+				{"batch_with_query", http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch?foo=1"},
+			}
+			for _, tc := range nonBatchCases {
+				t.Run("plain_"+tc.name, func(t *testing.T) {
+					rec := proxyRequest(t, h, tc.method, "https://relay.example.com"+tc.path, nil, "")
+					assertPlainText429(t, rec, "concurrent request limit exceeded")
+				})
+			}
+
+			wantRejected := len(batchPaths) + len(nonBatchCases)
+			metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+			wantMetric := fmt.Sprintf("gitrelay_rejected_concurrency_total %d\n", wantRejected)
+			if metrics.Code != http.StatusOK ||
+				!strings.Contains(metrics.Body.String(), "gitrelay_active_requests 1\n") ||
+				!strings.Contains(metrics.Body.String(), wantMetric) {
+				t.Fatalf("metrics=%s, want active=1 and %q", metrics.Body.String(), wantMetric)
+			}
+
+			close(release)
+			wg.Wait()
+			if firstCode != http.StatusOK {
+				t.Fatalf("first in-flight request status=%d, want 200", firstCode)
+			}
+			if !strings.Contains(logs.String(), `"error_kind":"concurrency_limited"`) {
+				t.Fatalf("logs=%s, want error_kind=concurrency_limited", logs.String())
+			}
+		})
+	}
 }
 
 func TestRewriteLFSDownloadHref(t *testing.T) {
