@@ -89,12 +89,12 @@ ss -tlnp | grep :443
 
 ### 2.2 接入宿主机 Nginx
 
-若宿主机使用 Nginx 终结 TLS，可参考 `deploy/gitrelay.nginx.conf` 创建独立站点配置（如 `/etc/nginx/sites-available/gitrelay.conf` 或 `/etc/nginx/conf.d/gitrelay.conf`）：
+若宿主机使用 Nginx 终结 TLS，可参考 `deploy/gitrelay.nginx.conf` 创建独立站点配置（由于模板包含 `http` 上下文指令 `geo`，该文件必须位于 `http` 块内，例如 `/etc/nginx/conf.d/gitrelay.conf`，或 `/etc/nginx/sites-available/gitrelay.conf` 并软链至 `sites-enabled/`）：
 
 - 将 `relay.example.com` 替换为独立子域名，并配置对应的 TLS 证书路径（`ssl_protocols TLSv1.2 TLSv1.3;`）。
-- 将 `allow <ALLOWED_CLIENT_IP>;` 替换为允许访问的固定出口 IP 或 CIDR（多个条目可分多行书写），配合 `deny all;` 实现默认拒绝。
+- 在 `geo $gitrelay_allowed` 块中保留 `default 0;`，并将 `<ALLOWED_CLIENT_IP> 1;` 替换为允许访问的固定出口 IP 或 CIDR（多个条目可分多行书写）；`server` 块在所有 `location` 之前通过 `if ($gitrelay_allowed = 0) { return 444; }` 直接断开非白名单连接且不返回 HTTP 响应（与 Caddy `handle { abort }` 一致），同时保留上游 `gitrelay` 返回的合法 `403` 响应。
 - `/healthz` 和 `/metrics` 通过 `location = /healthz { return 404; }` 与 `location = /metrics { return 404; }` 对公网返回 `404`，仅保留本机回环访问。
-- `proxy_set_header Host $host;` 必须保留：开启 `ENABLE_LFS=true` 时，`gitrelay` 直接使用请求的 `Host` 改写 LFS batch 响应中的下载链接，缺少该头会导致客户端拿到回环地址而下载失败。
+- `proxy_set_header Host $http_host;` 必须保留：开启 `ENABLE_LFS=true` 时，`gitrelay` 直接使用请求的 `Host` 改写 LFS batch 响应中的下载链接；使用 `$http_host` 可保留非 `443` 的自定义监听端口，避免客户端拿到回环地址或丢失端口而下载失败。
 - `proxy_buffering off;` 与 `proxy_request_buffering off;` 必须保留，避免 Nginx 缓冲大体积 packfile、`git push` 上传流或拖慢 Git 进度输出；同时保持 `proxy_http_version 1.1;`、`proxy_connect_timeout 5s;` 与 `proxy_read_timeout 70s;`。
 - `client_max_body_size 128m;` 与默认 `GIT_PUSH_MAX_BYTES=134217728`（128 MiB）对齐；若在 `/etc/gitrelay/gitrelay.env` 中调大 `GIT_PUSH_MAX_BYTES`，需同步提高 `client_max_body_size`，否则大推送会在到达 `gitrelay` 前被 Nginx 以 `413` 拦截。
 - 模板通过 `access_log off;` 关闭逐请求访问日志，并使用 `error_log /var/log/nginx/gitrelay.error.log error;`；`error` 级别日志不会记录敏感请求/响应头（`Authorization`、`Cookie`、`Proxy-Authorization`、`Set-Cookie`），但上游超时或连接错误时的 `error` 级别条目仍可能包含带查询参数的 `request` / `upstream` URL（例如预签名 LFS 链接）。若要求上游报错时也完全不落盘查询参数，可改用 `error_log /dev/null crit;`。
