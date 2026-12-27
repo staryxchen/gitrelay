@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -106,10 +107,23 @@ func TestHealthcheckURL(t *testing.T) {
 		in, want string
 		ok       bool
 	}{
-		{"", "http://127.0.0.1:8080/healthz", true},
+		{"127.0.0.1:8080", "http://127.0.0.1:8080/healthz", true},
 		{"127.0.0.1:18080", "http://127.0.0.1:18080/healthz", true},
 		{"[::1]:9090", "http://[::1]:9090/healthz", true},
+		{"localhost:9090", "http://localhost:9090/healthz", true},
+		{"", "", false},
 		{"bad", "", false},
+		{":8080", "", false},
+		{"0.0.0.0:8080", "", false},
+		{"[::]:8080", "", false},
+		{"10.0.0.1:8080", "", false},
+		{"example.com:8080", "", false},
+		{"127.0.0.1:", "", false},
+		{"127.0.0.1:0", "", false},
+		{"127.0.0.1:-1", "", false},
+		{"127.0.0.1:65536", "", false},
+		{"127.0.0.1:70000", "", false},
+		{"127.0.0.1:abc", "", false},
 	} {
 		got, err := healthcheckURL(tt.in)
 		if (err == nil) != tt.ok || got != tt.want {
@@ -307,7 +321,7 @@ func TestRunCLI(t *testing.T) {
 			&outFlag,
 			&errFlag,
 			info,
-			func() error { return checkHealth(os.Getenv("LISTEN_ADDR")) },
+			func() error { return checkHealth(resolveListenAddr()) },
 			func() error {
 				_, err := loadConfig()
 				return err
@@ -341,7 +355,7 @@ func TestRunCLI(t *testing.T) {
 				&stdout,
 				&stderr,
 				info,
-				func() error { called = true; return checkHealth(os.Getenv("LISTEN_ADDR")) },
+				func() error { called = true; return checkHealth(resolveListenAddr()) },
 				func() error {
 					called = true
 					_, err := loadConfig()
@@ -450,6 +464,11 @@ func TestChildProcess(t *testing.T) {
 		t.Fatalf("healthcheck invalid addr = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
 
+	code, stdout, stderr = runCoverChild(t, "healthcheck", []string{"LISTEN_ADDR="}, nil)
+	if code != 1 || stdout != "" || !strings.Contains(stderr, "invalid LISTEN_ADDR") {
+		t.Fatalf("healthcheck empty addr = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
 	closed := reserveLoopbackAddr(t)
 	code, stdout, stderr = runCoverChild(t, "healthcheck", []string{"LISTEN_ADDR=" + closed}, nil)
 	if code != 1 || stdout != "" || !strings.Contains(stderr, closed) {
@@ -476,21 +495,60 @@ func TestChildProcess(t *testing.T) {
 func TestCheckHealth(t *testing.T) {
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok\n")
 	}))
 	t.Cleanup(okSrv.Close)
 	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(badSrv.Close)
+	emptyBodySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(emptyBodySrv.Close)
+	wrongBodySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(wrongBodySrv.Close)
+	oversizedBodySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok\n"+strings.Repeat("x", 64))
+	}))
+	t.Cleanup(oversizedBodySrv.Close)
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, okSrv.URL+"/healthz", http.StatusFound)
+	}))
+	t.Cleanup(redirectSrv.Close)
+	truncatedBodySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				conn.Close()
+			}
+		}
+	}))
+	t.Cleanup(truncatedBodySrv.Close)
 	closed := reserveLoopbackAddr(t)
 	for _, tt := range []struct {
 		name string
 		addr string
 		ok   bool
 	}{
+		{"empty", "", false},
 		{"bad", "bad", false},
+		{"non_loopback", "0.0.0.0:8080", false},
 		{"closed", closed, false},
 		{"status", strings.TrimPrefix(badSrv.URL, "http://"), false},
+		{"empty_body", strings.TrimPrefix(emptyBodySrv.URL, "http://"), false},
+		{"wrong_body", strings.TrimPrefix(wrongBodySrv.URL, "http://"), false},
+		{"oversized_body", strings.TrimPrefix(oversizedBodySrv.URL, "http://"), false},
+		{"truncated_body", strings.TrimPrefix(truncatedBodySrv.URL, "http://"), false},
+		{"redirect", strings.TrimPrefix(redirectSrv.URL, "http://"), false},
 		{"ok", strings.TrimPrefix(okSrv.URL, "http://"), true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -500,6 +558,24 @@ func TestCheckHealth(t *testing.T) {
 			}
 		})
 	}
+	t.Run("ignores_http_proxy", func(t *testing.T) {
+		var proxyCalled atomic.Bool
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxyCalled.Store(true)
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		t.Cleanup(proxySrv.Close)
+		t.Setenv("HTTP_PROXY", proxySrv.URL)
+		t.Setenv("http_proxy", proxySrv.URL)
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("no_proxy", "")
+		if err := checkHealth(strings.TrimPrefix(okSrv.URL, "http://")); err != nil {
+			t.Fatalf("checkHealth with HTTP_PROXY set failed: %v", err)
+		}
+		if proxyCalled.Load() {
+			t.Fatal("checkHealth contacted HTTP_PROXY instead of connecting directly")
+		}
+	})
 }
 
 func TestRunBusyPort(t *testing.T) {

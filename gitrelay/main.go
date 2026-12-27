@@ -168,7 +168,7 @@ func main() {
 		os.Stdout,
 		os.Stderr,
 		info,
-		func() error { return checkHealth(os.Getenv("LISTEN_ADDR")) },
+		func() error { return checkHealth(resolveListenAddr()) },
 		func() error {
 			err := run(log, info)
 			if err != nil {
@@ -179,30 +179,47 @@ func main() {
 	))
 }
 
+const healthcheckMaxBodyBytes = 16
+
 func checkHealth(listenAddr string) error {
 	target, err := healthcheckURL(listenAddr)
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
+	transport := &http.Transport{
+		Proxy:             nil,
+		DisableKeepAlives: true,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Get(target)
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("unexpected healthcheck status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, healthcheckMaxBodyBytes))
+	if err != nil {
+		return fmt.Errorf("read healthcheck body: %w", err)
+	}
+	if string(body) != "ok\n" {
+		return errors.New("unexpected healthcheck body")
 	}
 	return nil
 }
 
 func healthcheckURL(listenAddr string) (string, error) {
-	if listenAddr == "" {
-		listenAddr = "127.0.0.1:8080"
-	}
-	host, port, err := net.SplitHostPort(listenAddr)
-	if err != nil || port == "" {
-		return "", errors.New("invalid LISTEN_ADDR")
+	host, port, err := validateListenAddr(listenAddr)
+	if err != nil {
+		return "", err
 	}
 	return "http://" + net.JoinHostPort(host, port) + "/healthz", nil
 }
