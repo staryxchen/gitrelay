@@ -3,9 +3,16 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<EOF
-usage: $0 [--public | --loopback] [--skip-large] <RELAY_URL>
+usage: $0 [--public | --loopback] [--skip-large] [--skip-disabled-checks] <RELAY_URL>
 
 Run end-to-end checks against a live gitrelay endpoint.
+
+Options:
+  --public                Check public endpoint behavior (/healthz and /metrics return 404)
+  --loopback              Check loopback endpoint behavior (/healthz and /metrics healthy)
+  --skip-large            Skip shallow streaming clone of E2E_LARGE_REPO
+  --skip-disabled-checks  Skip default-disabled assertions for unset E2E_* overrides
+  -h, --help              Show this help message
 
 Examples:
   $0 https://relay.example.com
@@ -136,6 +143,7 @@ read_err() {
 
 mode="auto"
 skip_large=false
+skip_disabled_checks=false
 
 while (( $# > 0 )); do
   case "$1" in
@@ -149,6 +157,10 @@ while (( $# > 0 )); do
       ;;
     --skip-large)
       skip_large=true
+      shift
+      ;;
+    --skip-disabled-checks)
+      skip_disabled_checks=true
       shift
       ;;
     -h|--help)
@@ -285,6 +297,34 @@ http_status() {
   printf '%s' "$probe_code"
 }
 
+http_head_status() {
+  http_probe /dev/null /dev/null "$1" -I
+  printf '%s' "$probe_code"
+}
+
+check_download_disabled() {
+  local kind="$1"
+  local env_var="$2"
+  local url="$3"
+  local head_code get_code
+
+  head_code="$(http_head_status "$url")"
+  if [[ "$head_code" == "403" ]]; then
+    pass "${kind} download disabled by default (HTTP 403)"
+    return
+  fi
+  if [[ "$head_code" == "405" ]]; then
+    get_code="$(http_status "$url")"
+    if [[ "$get_code" == "403" ]]; then
+      pass "${kind} download disabled by default (HTTP 403)"
+    else
+      fail "expected HTTP 403 for ${kind} path when ${env_var} is unset, got GET ${get_code} (after HEAD 405; if enabled on this relay, set ${env_var} or pass --skip-disabled-checks)"
+    fi
+    return
+  fi
+  fail "expected HTTP 403 for ${kind} path when ${env_var} is unset, got HEAD ${head_code} (if enabled on this relay, set ${env_var} or pass --skip-disabled-checks)"
+}
+
 now_ms() {
   local ns
   ns="$(date +%s%3N 2>/dev/null || true)"
@@ -315,14 +355,14 @@ check_push_rejected() {
   if git -C "$repo_dir" push origin "HEAD:${reject_ref}" >"$out_file" 2>&1; then
     local del_out="${out_file}.delete"
     if delete_remote_ref "$repo_dir" "$reject_ref" "$del_out"; then
-      fail "${label:+${label} }git push unexpectedly succeeded (deleted ${reject_ref})"
+      fail "${label:+${label} }git push unexpectedly succeeded (deleted ${reject_ref}; if push is enabled on this relay, set E2E_PUSH_REPO or pass --skip-disabled-checks)"
     else
-      fail "${label:+${label} }git push unexpectedly succeeded and cleanup delete of ${reject_ref} failed: $(read_err "$del_out")"
+      fail "${label:+${label} }git push unexpectedly succeeded and cleanup delete of ${reject_ref} failed: $(read_err "$del_out") (if push is enabled on this relay, set E2E_PUSH_REPO or pass --skip-disabled-checks)"
     fi
   elif grep -qiE 'error: 400|error: 403|error: 405|disabled on this relay|unsupported GitHub path|not allowed' "$out_file"; then
     pass "$pass_msg"
   else
-    fail "${label:+${label} }git push failed with unexpected reason: $(read_err "$out_file")"
+    fail "${label:+${label} }git push failed with unexpected reason: $(read_err "$out_file") (if push is enabled on this relay, set E2E_PUSH_REPO or pass --skip-disabled-checks)"
   fi
 }
 
@@ -405,38 +445,37 @@ else
 fi
 
 # 6. Reject default-disabled archive, release, and Git LFS paths when corresponding E2E_* overrides are unset
-if [[ -z "$archive_url" ]]; then
-  archive_code="$(http_status "${relay_url}/https://github.com/${repo}/archive/refs/heads/main.tar.gz")"
-  if [[ "$archive_code" == "403" ]]; then
-    pass "archive download disabled by default (HTTP 403)"
-  else
-    fail "expected HTTP 403 for archive path when E2E_ARCHIVE_URL is unset, got ${archive_code}"
+if [[ "$skip_disabled_checks" == "false" ]]; then
+  if [[ -z "$archive_url" ]]; then
+    check_download_disabled \
+      "archive" \
+      "E2E_ARCHIVE_URL" \
+      "${relay_url}/https://github.com/${repo}/archive/refs/heads/main.tar.gz"
   fi
-fi
-if [[ -z "$release_url" ]]; then
-  release_def_code="$(http_status "${relay_url}/https://github.com/${repo}/releases/latest/download/SHA256SUMS")"
-  if [[ "$release_def_code" == "403" ]]; then
-    pass "release download disabled by default (HTTP 403)"
-  else
-    fail "expected HTTP 403 for release path when E2E_RELEASE_URL is unset, got ${release_def_code}"
+  if [[ -z "$release_url" ]]; then
+    check_download_disabled \
+      "release" \
+      "E2E_RELEASE_URL" \
+      "${relay_url}/https://github.com/${repo}/releases/latest/download/SHA256SUMS"
   fi
-fi
-if [[ -z "$lfs_repo" ]]; then
-  lfs_def_err="${tmp_dir}/lfs-default.err"
-  http_probe /dev/null "$lfs_def_err" "${relay_url}/https://github.com/${repo}.git/info/lfs/objects/batch" \
-    -X POST \
-    -H 'Accept: application/vnd.git-lfs+json' \
-    -H 'Content-Type: application/vnd.git-lfs+json' \
-    --data '{"operation":"download","transfers":["basic"],"objects":[]}'
-  if [[ "$probe_code" == "403" ]]; then
-    pass "git lfs disabled by default (HTTP 403)"
-  else
-    fail "expected HTTP 403 for lfs batch path when E2E_LFS_REPO is unset, got ${probe_code} $(read_err "$lfs_def_err")"
+  if [[ -z "$lfs_repo" ]]; then
+    lfs_def_err="${tmp_dir}/lfs-default.err"
+    http_probe /dev/null "$lfs_def_err" "${relay_url}/https://github.com/${repo}.git/info/lfs/objects/batch" \
+      -X POST \
+      -H 'Accept: application/vnd.git-lfs+json' \
+      -H 'Content-Type: application/vnd.git-lfs+json' \
+      --data '{"operation":"download","transfers":["basic"],"objects":[]}'
+    if [[ "$probe_code" == "403" ]]; then
+      pass "git lfs disabled by default (HTTP 403)"
+    else
+      lfs_def_err_msg="$(read_err "$lfs_def_err")"
+      fail "expected HTTP 403 for lfs batch path when E2E_LFS_REPO is unset, got ${probe_code}${lfs_def_err_msg:+ ${lfs_def_err_msg}} (if enabled on this relay, set E2E_LFS_REPO or pass --skip-disabled-checks)"
+    fi
   fi
 fi
 
 # 7. Read-only boundary (git push rejected) when E2E_PUSH_REPO is unset
-if [[ -z "$push_repo" ]]; then
+if [[ "$skip_disabled_checks" == "false" && -z "$push_repo" ]]; then
   check_push_rejected \
     "${tmp_dir}/repo" \
     "${tmp_dir}/push.out" \
@@ -472,7 +511,7 @@ if [[ -n "$private_repo" ]]; then
     fail "private repo clone (${private_repo}) failed: $(read_err "${tmp_dir}/priv-clone.err")"
   fi
 
-  if [[ -z "$push_repo" ]]; then
+  if [[ "$skip_disabled_checks" == "false" && -z "$push_repo" ]]; then
     check_push_rejected \
       "$priv_dir" \
       "${tmp_dir}/priv-push.out" \

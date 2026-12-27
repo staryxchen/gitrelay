@@ -10,6 +10,8 @@ import (
 	"strings"
 )
 
+const defaultListenAddr = "127.0.0.1:8080"
+
 type config struct {
 	Listen                string
 	Concurrency           int
@@ -26,15 +28,12 @@ type config struct {
 
 func loadConfig() (config, error) {
 	c := config{
-		Listen:          "127.0.0.1:8080",
+		Listen:          resolveListenAddr(),
 		Concurrency:     8,
 		RequestsPerSec:  10,
 		Burst:           20,
 		GitRequestBytes: 32 << 20,
 		GitPushBytes:    128 << 20,
-	}
-	if value, ok := os.LookupEnv("LISTEN_ADDR"); ok {
-		c.Listen = value
 	}
 	for _, limit := range []struct {
 		name string
@@ -84,21 +83,35 @@ func loadConfig() (config, error) {
 			*b.dest = enabled
 		}
 	}
-	host, portStr, err := net.SplitHostPort(c.Listen)
-	if err != nil {
-		return c, fmt.Errorf("invalid LISTEN_ADDR: %w", err)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return c, errors.New("LISTEN_ADDR port must be an integer from 1 to 65535")
-	}
-	if !isLoopbackHost(host) {
-		return c, errors.New("LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost)")
+	if _, _, err := validateListenAddr(c.Listen); err != nil {
+		return c, err
 	}
 	if c.EnablePush && !c.AuthPassthrough {
 		return c, errors.New("ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true")
 	}
 	return c, nil
+}
+
+func resolveListenAddr() string {
+	if value, ok := os.LookupEnv("LISTEN_ADDR"); ok {
+		return value
+	}
+	return defaultListenAddr
+}
+
+func validateListenAddr(addr string) (string, string, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid LISTEN_ADDR: %w", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", "", errors.New("LISTEN_ADDR port must be an integer from 1 to 65535")
+	}
+	if !isLoopbackHost(host) {
+		return "", "", errors.New("LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost)")
+	}
+	return host, strconv.Itoa(port), nil
 }
 
 func isLoopbackHost(host string) bool {

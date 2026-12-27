@@ -112,20 +112,26 @@ curl -f -o commit.zip \
 ./scripts/verify-e2e.sh https://relay.example.com
 ```
 
-服务端按 [服务端部署与运维](server.md) 开启可选能力后，可通过环境变量扩展同一脚本（填写不带 `.git` 后缀的 `OWNER/REPO`；脚本固定 `GIT_TERMINAL_PROMPT=0` 并复用本机 `credential.helper`）：
+服务端按 [服务端部署与运维](server.md) 开启可选能力后，可通过环境变量扩展同一脚本（填写不带 `.git` 后缀的 `OWNER/REPO`；脚本固定 `GIT_TERMINAL_PROMPT=0` 并复用本机 `credential.helper`）。默认情况下，凡是未设置的 `E2E_*` 变量都会触发对应的“默认关闭”边界断言；因此当服务端同时开启多项可选能力时，需一次性传入全部已开启能力对应的 `E2E_*` 变量，或添加 `--skip-disabled-checks` 仅校验目标单项能力：
 
-- `E2E_PRIVATE_REPO=OWNER/REPO`：验证无凭据探针返回 `401` 与 `WWW-Authenticate`，随后完成浅克隆与 `fetch --prune`；未设置 `E2E_PUSH_REPO` 时还会检查推送被只读边界拒绝。
+- `E2E_PRIVATE_REPO=OWNER/REPO`：验证无凭据探针返回 `401` 与 `WWW-Authenticate`，随后完成浅克隆与 `fetch --prune`；未设置 `E2E_PUSH_REPO` 且未传 `--skip-disabled-checks` 时还会检查推送被只读边界拒绝。
 - `E2E_PUSH_REPO=OWNER/REPO`：验证 `git push`，须与公开测试仓库 `E2E_REPO` 不同（可与 `E2E_PRIVATE_REPO` 指向同一可写私密测试仓库）。脚本会创建临时空提交并推送至 `refs/heads/gitrelay-e2e-<随机后缀>`，拉取确认后自动删除该分支；设置后仅向 `E2E_PUSH_REPO` 发送 `git-receive-pack`。
-- `E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/...`：验证开启 `ENABLE_RELEASE_DOWNLOAD=true` 后的公开 Release 资产流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`Range: bytes=0-63` 的 `206` 断点续传与携带查询参数返回 `400`）；未设置时会检查默认关闭返回 `403`。
-- `E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/...`：验证开启 `ENABLE_ARCHIVE_DOWNLOAD=true` 后的公开 Archive 源码包流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`GET 200` 非空流与携带查询参数返回 `400`）；未设置时会检查默认关闭返回 `403`。
-- `E2E_LFS_REPO=OWNER/REPO`：验证开启 `ENABLE_LFS=true` 后的只读 Git LFS 行为（校验 `upload` batch 返回 `403`、携带查询参数返回 `400`、`download` batch 返回 `200` 且将 `href` 改写为中继地址，以及白名单对象存储流式下载）；未设置时会检查默认关闭返回 `403`。
+- `E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/...`：验证开启 `ENABLE_RELEASE_DOWNLOAD=true` 后的公开 Release 资产流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`Range: bytes=0-63` 的 `206` 断点续传与携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
+- `E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/...`：验证开启 `ENABLE_ARCHIVE_DOWNLOAD=true` 后的公开 Archive 源码包流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`GET 200` 非空流与携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
+- `E2E_LFS_REPO=OWNER/REPO`：验证开启 `ENABLE_LFS=true` 后的只读 Git LFS 行为（校验 `upload` batch 返回 `403`、携带查询参数返回 `400`、`download` batch 返回 `200` 且将 `href` 改写为中继地址，以及白名单对象存储流式下载）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
 
 ```sh
-E2E_PRIVATE_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
-E2E_PUSH_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
-E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUMS ./scripts/verify-e2e.sh https://relay.example.com
-E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz ./scripts/verify-e2e.sh https://relay.example.com
-E2E_LFS_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
+# 服务端同时开启多项可选能力时，一并传入全部已开启能力对应的 E2E_* 变量
+E2E_PRIVATE_REPO=OWNER/PRIVATE_REPO \
+E2E_PUSH_REPO=OWNER/PUSH_REPO \
+E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUMS \
+E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz \
+E2E_LFS_REPO=OWNER/LFS_REPO \
+  ./scripts/verify-e2e.sh https://relay.example.com
+
+# 仅针对多能力中继执行单项校验时，使用 --skip-disabled-checks 跳过其余默认关闭断言
+E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUMS \
+  ./scripts/verify-e2e.sh --skip-disabled-checks https://relay.example.com
 ```
 
 常见报错排查：
@@ -133,7 +139,8 @@ E2E_LFS_REPO=OWNER/REPO ./scripts/verify-e2e.sh https://relay.example.com
 | 现象或状态码 | 原因 | 处理方式 |
 |---|---|---|
 | `Empty reply from server` 或 HTTP/2 `INTERNAL_ERROR` / reset | 当前机器公网出口 IP 未在反代白名单 | 用 `curl -s https://ifconfig.me` 核对出口 IP，联系服务端加入白名单 |
-| `401` 且报 `terminal prompts disabled` | 未给 `relay.example.com` 配置 `credential.helper`，或服务端未开认证透传 | 按第 3 节配置辅助器，用 `printf "protocol=https\nhost=relay.example.com\n\n" \| git credential fill` 自检 |
+| `401` 且报 `terminal prompts disabled` | 服务端已开启认证透传，但本地未给 `relay.example.com` 配置 `credential.helper` 或凭据无效 | 按第 3 节配置辅助器，用 `printf "protocol=https\nhost=relay.example.com\n\n" \| git credential fill` 自检 |
+| 访问私有仓库或 LFS batch 返回 `403`（`authentication passthrough is disabled on this relay`） | 服务端未开启 `ENABLE_AUTH_PASSTHROUGH=true`，上游返回 `401` 后由中继直接以 `403` 拒绝 | 联系服务端开启 `ENABLE_AUTH_PASSTHROUGH=true`，或改用直连访问私有仓库 |
 | `git push` 返回 `403`（`git push is disabled on this relay`） | 服务端处于默认只读模式（未开启 `ENABLE_PUSH`） | 如需直推，按第 2 节配置 `pushInsteadOf` 或请服务端开启 `ENABLE_PUSH` |
 | 下载公开 Release / Archive 返回 `403`（`release downloads are disabled on this relay` / `archive downloads are disabled on this relay`） | 路径格式合法，但服务端未开启对应可选下载开关 | 联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true` 或 `ENABLE_ARCHIVE_DOWNLOAD=true` |
 | Git LFS 拉取或推送返回 `403`（`git lfs is disabled on this relay` / `git lfs upload is disabled on this relay`） | 服务端未开启 `ENABLE_LFS=true`，或触发了 LFS 上传（只读 LFS 代理无条件拒绝 `operation: "upload"`，与 `ENABLE_PUSH` 无关） | 联系服务端开启 `ENABLE_LFS=true`；只读中继不支持 LFS 上传，推送请直连上游 |

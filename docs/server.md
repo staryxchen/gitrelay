@@ -106,7 +106,7 @@ nginx -t
 systemctl reload nginx
 ```
 
-在未安装 Caddy 的 Nginx 宿主机上，排查运行状态时为 `scripts/ops.sh status` 传入 `--skip-caddy-check`（见 [6.2 常用排查命令](#62-常用排查命令)）。
+在未安装 Caddy 的 Nginx 宿主机上，排查运行状态或切换可选能力时可为 `scripts/ops.sh status` / `scripts/ops.sh feature` 传入 `--skip-caddy-check`，或设置环境变量 `SKIP_CADDY_CHECK=true`（见 [5.1 用 ops.sh 管理可选能力（推荐）](#51-用-opssh-管理可选能力推荐) 与 [6.2 常用排查命令](#62-常用排查命令)）。
 
 ## 3. 限制 journald 日志容量（建议）
 
@@ -226,7 +226,7 @@ systemctl restart gitrelay
 ```
 
 - `feature enable` 与 `feature disable` 在 `flock` 锁保护下原位更新 `/etc/gitrelay/gitrelay.env`（目录不存在时自动创建），保留注释与无关配置，原子替换并保持原文件权限，随后重启 `gitrelay`、轮询 `healthcheck` 并核对 `journalctl` 启动日志中的生效开关。
-- 开启 `auth-passthrough` 或 `push` 前，脚本会自动执行 `caddy validate` 与 `caddy adapt`，确认未开启 `"log_credentials": true` 且 `format filter` 已删除 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`。若使用 Nginx 等非 Caddy 反代，确认反代日志已脱敏后可显式传入 `--skip-caddy-check`。
+- 开启 `auth-passthrough` 或 `push` 前，脚本会自动执行 `caddy validate` 与 `caddy adapt`，确认未开启 `"log_credentials": true` 且 `format filter` 已删除 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`。若使用 Nginx 等非 Caddy 反代，确认反代日志已脱敏后可显式传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`。
 - 依赖与边界校验：`feature enable push` 要求 `ENABLE_AUTH_PASSTHROUGH=true`（已开启或同时传入 `--with-auth-passthrough`）；`feature disable auth-passthrough` 在 `ENABLE_PUSH=true` 时拒绝执行；`--push-max-bytes` 校验范围为 `1` 到 `1073741824`（1 GiB）。
 
 ### 5.2 手工核查 Caddy 脱敏与编辑环境变量（回退方案）
@@ -243,7 +243,7 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 - 全局 `apps.http.servers` 未启用 `"log_credentials": true`（避免上游错误写入 `http.log.error` 时泄漏凭据）。
 - 站点日志编码器使用 `filter` 并包含 `wrap: json`，且将 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`（JSON 输出中 `>` 转义为 `\u003e`）全部设为 `delete`。
 
-校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true` 或 `ENABLE_LFS=true`），执行 `systemctl restart gitrelay && ./scripts/ops.sh status` 确认 `[OK] features:` 与预期一致。
+校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true` 或 `ENABLE_LFS=true`），执行 `systemctl restart gitrelay && ./scripts/ops.sh status` 确认 `[OK] features:` 与预期一致（若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`）。
 
 ## 6. 配置、日志与 `/metrics` 参考
 
@@ -267,12 +267,13 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 
 ### 6.2 常用排查命令
 
-`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay --version` 二进制版本、`/etc/gitrelay/gitrelay.env` 中各可选能力开关状态、`gitrelay healthcheck`、回环 `/metrics` 摘要（含存在时的推送、Release/Archive 下载与 Git LFS 计数）、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`；若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 跳过 Caddy 单元、`:443` 监听与 `Caddyfile` 白名单检查，同时保留全部 `gitrelay` 检查项：
+`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay --version` 二进制版本、`/etc/gitrelay/gitrelay.env` 中各可选能力开关状态、`gitrelay healthcheck`、回环 `/metrics` 摘要（含存在时的推送、Release/Archive 下载与 Git LFS 计数）、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`；若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true` 跳过 Caddy 单元、`:443` 监听与 `Caddyfile` 白名单检查，同时保留全部 `gitrelay` 检查项：
 
 ```sh
 ./scripts/ops.sh status
 ./scripts/ops.sh status --lines 500
 ./scripts/ops.sh status --skip-caddy-check
+SKIP_CADDY_CHECK=true ./scripts/ops.sh status
 ```
 
 也可以分别手工查看：
@@ -317,4 +318,4 @@ curl -s http://127.0.0.1:8080/metrics
 
 ## 7. 上线验收
 
-在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若开启可选能力，可附带 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL`、`E2E_ARCHIVE_URL` 与 `E2E_LFS_REPO`），确认全部用例通过。同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
+在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若服务端同时开启多项可选能力，需一并传入全部已开启能力对应的 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL`、`E2E_ARCHIVE_URL` 与 `E2E_LFS_REPO`，或仅做单项校验时附带 `--skip-disabled-checks`），确认全部用例通过。同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。

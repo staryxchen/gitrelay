@@ -28,14 +28,15 @@ func (e featureDisabledError) Error() string { return string(e) }
 func (e featureDisabledError) Is(target error) bool { return target == errFeatureDisabled }
 
 var (
-	errUnsupportedRedirect = errors.New("unsupported upstream redirect")
-	errRedirectLoop        = errors.New("upstream redirect loop")
-	errRedirectLimit       = errors.New("upstream redirect limit exceeded")
-	errFeatureDisabled     = errors.New("feature disabled")
-	errPushDisabled        = featureDisabledError("git push is disabled on this relay")
-	errReleaseDisabled     = featureDisabledError("release downloads are disabled on this relay")
-	errArchiveDisabled     = featureDisabledError("archive downloads are disabled on this relay")
-	errLFSDisabled         = featureDisabledError("git lfs is disabled on this relay")
+	errUnsupportedRedirect     = errors.New("unsupported upstream redirect")
+	errRedirectLoop            = errors.New("upstream redirect loop")
+	errRedirectLimit           = errors.New("upstream redirect limit exceeded")
+	errFeatureDisabled         = errors.New("feature disabled")
+	errAuthPassthroughDisabled = featureDisabledError("authentication passthrough is disabled on this relay")
+	errPushDisabled            = featureDisabledError("git push is disabled on this relay")
+	errReleaseDisabled         = featureDisabledError("release downloads are disabled on this relay")
+	errArchiveDisabled         = featureDisabledError("archive downloads are disabled on this relay")
+	errLFSDisabled             = featureDisabledError("git lfs is disabled on this relay")
 )
 
 func isASCIIAlphaNum(b byte) bool {

@@ -421,6 +421,12 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
+	if !h.cfg.AuthPassthrough && !target.Action.isObjectDownload() && resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		errorKind = "feature_disabled"
+		writeTargetError(w, target.Action, errAuthPassthroughDisabled.Error(), http.StatusForbidden)
+		return
+	}
 	if target.Action == actionLFSBatch && resp.StatusCode == http.StatusOK {
 		if ce := resp.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
 			h.stats.upstreamErrors.Add(1)

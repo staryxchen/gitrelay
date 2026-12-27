@@ -343,13 +343,20 @@ func TestRealGitAuthPassthrough(t *testing.T) {
 	assertRequestLog(text)
 
 	logs = serve(false)
-	h.run(t, false, "-c", "credential.helper="+gitCredentialHelper(authUser, "TEST_PAT"), "clone", "--quiet", proxy.URL+repo, filepath.Join(t.TempDir(), "disabled-helper"))
-	h.run(t, false, "-c", "http.extraHeader=Authorization: "+validAuth, "clone", "--quiet", proxy.URL+repo, filepath.Join(t.TempDir(), "disabled-header"))
+	noHelperOut := h.run(t, false, "clone", "--quiet", proxy.URL+repo, filepath.Join(t.TempDir(), "disabled-no-helper"))
+	helperOut := h.run(t, false, "-c", "credential.helper="+gitCredentialHelper(authUser, "TEST_PAT"), "clone", "--quiet", proxy.URL+repo, filepath.Join(t.TempDir(), "disabled-helper"))
+	headerOut := h.run(t, false, "-c", "http.extraHeader=Authorization: "+validAuth, "clone", "--quiet", proxy.URL+repo, filepath.Join(t.TempDir(), "disabled-header"))
 	text = finish(logs)
-	if leakedAuth.Load() != 0 || challenges.Load() == 0 {
-		t.Fatalf("disabled leakedAuth=%d challenges=%d", leakedAuth.Load(), challenges.Load())
+	if leakedAuth.Load() != 0 || challenges.Load() == 0 ||
+		!strings.Contains(noHelperOut, errAuthPassthroughDisabled.Error()) ||
+		!strings.Contains(helperOut, errAuthPassthroughDisabled.Error()) ||
+		!strings.Contains(headerOut, errAuthPassthroughDisabled.Error()) ||
+		!strings.Contains(text, `"status":403`) ||
+		!strings.Contains(text, `"error_kind":"feature_disabled"`) {
+		t.Fatalf("disabled leakedAuth=%d challenges=%d noHelperOut=%s helperOut=%s headerOut=%s logs=%s",
+			leakedAuth.Load(), challenges.Load(), noHelperOut, helperOut, headerOut, text)
 	}
-	assertNoCredentials(t, text, authUser, authPAT)
+	assertNoCredentials(t, text+noHelperOut+helperOut+headerOut, authUser, authPAT)
 	assertRequestLog(text)
 
 	logs = serve(true)

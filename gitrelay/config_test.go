@@ -62,14 +62,19 @@ func TestConfigurationValidation(t *testing.T) {
 		})
 	}
 	for _, tt := range []struct{ name, value string }{
+		{"LISTEN_ADDR", ""},
 		{"LISTEN_ADDR", "bad"},
 		{"LISTEN_ADDR", ":8080"},
 		{"LISTEN_ADDR", "0.0.0.0:8080"},
 		{"LISTEN_ADDR", "[::]:8080"},
 		{"LISTEN_ADDR", "10.0.0.1:8080"},
 		{"LISTEN_ADDR", "example.com:8080"},
+		{"LISTEN_ADDR", "127.0.0.1:"},
 		{"LISTEN_ADDR", "127.0.0.1:0"},
+		{"LISTEN_ADDR", "127.0.0.1:-1"},
+		{"LISTEN_ADDR", "127.0.0.1:65536"},
 		{"LISTEN_ADDR", "127.0.0.1:70000"},
+		{"LISTEN_ADDR", "127.0.0.1:abc"},
 		{"MAX_CONCURRENT", "0"},
 		{"REQUEST_BURST", "10001"},
 		{"ENABLE_AUTH_PASSTHROUGH", ""},

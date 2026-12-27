@@ -542,17 +542,18 @@ func TestAuthPassthroughHeaders(t *testing.T) {
 	for _, tt := range []struct {
 		name                                string
 		allow, hop, wantAuth, wantChallenge bool
-		status                              int
+		upstreamStatus, wantStatus          int
+		wantBody, wantErrorKind             string
 	}{
-		{"disabled", false, false, false, false, http.StatusUnauthorized},
-		{"challenge", true, false, true, true, http.StatusUnauthorized},
-		{"ok", true, false, true, false, http.StatusOK},
-		{"forbidden", true, false, true, false, http.StatusForbidden},
-		{"server_error", true, false, true, false, http.StatusInternalServerError},
-		{"connection_hop", true, true, false, false, http.StatusOK},
+		{"disabled", false, false, false, false, http.StatusUnauthorized, http.StatusForbidden, errAuthPassthroughDisabled.Error() + "\n", "feature_disabled"},
+		{"challenge", true, false, true, true, http.StatusUnauthorized, http.StatusUnauthorized, "body", ""},
+		{"ok", true, false, true, false, http.StatusOK, http.StatusOK, "body", ""},
+		{"forbidden", true, false, true, false, http.StatusForbidden, http.StatusForbidden, "body", ""},
+		{"server_error", true, false, true, false, http.StatusInternalServerError, http.StatusInternalServerError, "body", "upstream_5xx"},
+		{"connection_hop", true, true, false, false, http.StatusOK, http.StatusOK, "body", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			client := scriptUpstream(tt.status, upstreamHdr, "body", func(r *http.Request) {
+			client := scriptUpstream(tt.upstreamStatus, upstreamHdr, "body", func(r *http.Request) {
 				gotAuth := r.Header.Values("Authorization")
 				switch {
 				case tt.wantAuth && (len(gotAuth) != 1 || gotAuth[0] != sentinelAuthorization):
@@ -566,13 +567,14 @@ func TestAuthPassthroughHeaders(t *testing.T) {
 			})
 			cfg := testConfig()
 			cfg.AuthPassthrough = tt.allow
+			logger, logs := newTestLogger()
 			hdr := clientHeaders.Clone()
 			if tt.hop {
 				hdr.Set("Connection", "Authorization")
 			}
-			got := proxyRequest(t, newHandler(cfg, handlerOptions{Client: client}), "GET", infoRefsPath, hdr, "")
-			if got.Code != tt.status {
-				t.Fatalf("code=%d body=%s", got.Code, got.Body.String())
+			got := proxyRequest(t, newHandler(cfg, handlerOptions{Client: client, Logger: logger}), "GET", infoRefsPath, hdr, "")
+			if got.Code != tt.wantStatus || got.Body.String() != tt.wantBody {
+				t.Fatalf("code=%d body=%q, want code=%d body=%q", got.Code, got.Body.String(), tt.wantStatus, tt.wantBody)
 			}
 			vals := got.Header().Values("WWW-Authenticate")
 			if tt.wantChallenge {
@@ -585,6 +587,60 @@ func TestAuthPassthroughHeaders(t *testing.T) {
 			if got.Header().Get("Set-Cookie") != "" || got.Header().Get("Cache-Control") != "private, no-store" {
 				t.Fatalf("Set-Cookie=%q Cache-Control=%q", got.Header().Get("Set-Cookie"), got.Header().Get("Cache-Control"))
 			}
+			text := logs.String()
+			if tt.wantErrorKind != "" {
+				if !strings.Contains(text, `"error_kind":"`+tt.wantErrorKind+`"`) {
+					t.Fatalf("logs missing error_kind=%q: %s", tt.wantErrorKind, text)
+				}
+			} else if strings.Contains(text, `"error_kind":"feature_disabled"`) {
+				t.Fatalf("unexpected feature_disabled error_kind in logs: %s", text)
+			}
+			assertNoSentinel(t, text, got)
+		})
+	}
+}
+
+func TestObjectDownload401NotRewrittenWhenAuthPassthroughDisabled(t *testing.T) {
+	const upstreamBody = "upstream unauthorized"
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{"release_download", "/https://github.com/o/r/releases/download/v1/app.tar.gz"},
+		{"archive_download", "/https://github.com/o/r/archive/refs/tags/v1.tar.gz"},
+		{"lfs_object_download", "/https://objects.githubusercontent.com/lfs/object-1?sig=test"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client := scriptUpstream(
+				http.StatusUnauthorized,
+				http.Header{"WWW-Authenticate": {`Basic realm="GitHub"`}},
+				upstreamBody,
+				func(r *http.Request) {
+					if r.Header.Get("Authorization") != "" {
+						t.Errorf("Authorization unexpectedly forwarded: %q", r.Header.Get("Authorization"))
+					}
+				},
+			)
+			cfg := testConfig()
+			cfg.AuthPassthrough = false
+			cfg.EnableReleaseDownload = true
+			cfg.EnableArchiveDownload = true
+			cfg.EnableLFS = true
+			logger, logs := newTestLogger()
+			got := proxyRequest(t, newHandler(cfg, handlerOptions{Client: client, Logger: logger}), http.MethodGet, tt.path, http.Header{
+				"Authorization": {sentinelAuthorization},
+			}, "")
+			if got.Code != http.StatusUnauthorized || got.Body.String() != upstreamBody {
+				t.Fatalf("code=%d body=%q, want 401 %q", got.Code, got.Body.String(), upstreamBody)
+			}
+			if got.Header().Get("WWW-Authenticate") != "" {
+				t.Fatalf("WWW-Authenticate=%q, want stripped", got.Header().Get("WWW-Authenticate"))
+			}
+			text := logs.String()
+			if strings.Contains(text, `"error_kind":"feature_disabled"`) {
+				t.Fatalf("object download 401 should not set feature_disabled: %s", text)
+			}
+			assertNoSentinel(t, text, got)
 		})
 	}
 }
