@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -626,7 +627,7 @@ func TestSentinelCredentialAbsentFromLogsAndErrors(t *testing.T) {
 		{"403", "/https://github.com/o/r/archive/refs/heads/main.zip", "archive downloads are disabled on this relay\n", `"error_kind":"feature_disabled"`, "", "", noUpstream, http.StatusForbidden},
 		{"401", infoRefsPath, "", "", "", "", scriptUpstream(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {`Basic realm="GitHub"`}}, "unauthorized", nil), http.StatusUnauthorized},
 		{"500", infoRefsPath, "", `"msg":"upstream error response"`, "", "", scriptUpstream(http.StatusInternalServerError, nil, "upstream", nil), http.StatusInternalServerError},
-		{"502_upstream_error", infoRefsPath, "upstream request failed\n", `"msg":"upstream request failed"`, "", "", sentinelErr, http.StatusBadGateway},
+		{"502_upstream_error", infoRefsPath, "upstream request failed\n", `"error_type":"*errors.errorString"`, "", "https://github.com", sentinelErr, http.StatusBadGateway},
 		{"302_redirect", infoRefsPath, "", "", rewritten, "", scriptUpstream(http.StatusFound, http.Header{"Location": {"https://github.com/o/new.git/info/refs?service=git-upload-pack"}}, "redirected", nil), http.StatusFound},
 		{"502_redirect", infoRefsPath, "unsupported upstream redirect\n", "", "", crossHost, scriptUpstream(http.StatusFound, http.Header{"Location": {crossHost}}, "redirected", nil), http.StatusBadGateway},
 	} {
@@ -645,6 +646,9 @@ func TestSentinelCredentialAbsentFromLogsAndErrors(t *testing.T) {
 			text := logs.String()
 			if !strings.Contains(text, `"msg":"request"`) || (tt.log != "" && !strings.Contains(text, tt.log)) {
 				t.Fatalf("logs=%s", text)
+			}
+			if strings.Contains(text, `"error_type":"*url.Error"`) {
+				t.Fatalf("logged raw *url.Error: %s", text)
 			}
 			assertNoSentinel(t, text, got)
 			if tt.absent != "" {
@@ -1104,7 +1108,11 @@ func TestClientAbortAndUpstreamTimeout(t *testing.T) {
 		Logger: logger,
 	})
 	out = proxyRequest(t, h, http.MethodGet, infoRefsPath, nil, "")
-	if out.Code != http.StatusGatewayTimeout || out.Body.String() != "upstream request timed out\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_timeout"`) {
+	if out.Code != http.StatusGatewayTimeout || out.Body.String() != "upstream request timed out\n" ||
+		!strings.Contains(logs.String(), `"error_kind":"upstream_timeout"`) ||
+		!strings.Contains(logs.String(), `"error_type":"timeout"`) ||
+		strings.Contains(logs.String(), `"*url.Error"`) ||
+		strings.Contains(logs.String(), "service=git-upload-pack") {
 		t.Fatalf("code=%d body=%q logs=%s", out.Code, out.Body.String(), logs.String())
 	}
 	metrics = proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
@@ -1118,7 +1126,11 @@ func TestClientAbortAndUpstreamTimeout(t *testing.T) {
 		Logger: logger,
 	})
 	out = proxyRequest(t, h, http.MethodGet, infoRefsPath, nil, "")
-	if out.Code != http.StatusBadGateway || out.Body.String() != "upstream request failed\n" || !strings.Contains(logs.String(), `"error_kind":"upstream_error"`) {
+	if out.Code != http.StatusBadGateway || out.Body.String() != "upstream request failed\n" ||
+		!strings.Contains(logs.String(), `"error_kind":"upstream_error"`) ||
+		!strings.Contains(logs.String(), `"error_type":"*errors.errorString"`) ||
+		strings.Contains(logs.String(), `"*url.Error"`) ||
+		strings.Contains(logs.String(), "service=git-upload-pack") {
 		t.Fatalf("non-timeout code=%d body=%q logs=%s", out.Code, out.Body.String(), logs.String())
 	}
 	metrics = proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
@@ -2040,4 +2052,137 @@ func TestSchemeLessGitHubPaths(t *testing.T) {
 	if doubleSlashGet.Code != http.StatusBadRequest {
 		t.Fatalf("double-slash GET status=%d, want 400", doubleSlashGet.Code)
 	}
+}
+
+type customUpstreamErr struct{}
+
+func (customUpstreamErr) Error() string { return "secret-custom-error-with-url" }
+
+func TestClassifyUpstreamError(t *testing.T) {
+	wrapURL := func(err error) error {
+		return &url.Error{Op: "Get", URL: "https://github.com/o/r.git/info/refs?service=git-upload-pack&sig=SECRET", Err: err}
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil_error", nil, "unknown"},
+		{"nil_url_inner", &url.Error{Op: "Get", URL: "https://github.com/o/r", Err: nil}, "*url.Error"},
+		{"non_public_ip", wrapURL(errNonPublicIP), "non_public_ip"},
+		{"invalid_dial_addr", wrapURL(errInvalidDialAddr), "invalid_dial_addr"},
+		{"dns_no_addrs", wrapURL(errDNSNoAddrs), "dns_no_addrs"},
+		{"dns_lookup", wrapURL(&net.DNSError{Err: "no such host", Name: "github.com"}), "dns"},
+		{"dns_timeout", wrapURL(&net.DNSError{Err: "i/o timeout", Name: "github.com", IsTimeout: true}), "timeout"},
+		{"dial_op_wrapped", wrapURL(fmt.Errorf("connect upstream: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")})), "dial"},
+		{"dial_timeout_wrapped", wrapURL(fmt.Errorf("connect upstream: %w", &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded})), "timeout"},
+		{"network_read_op", wrapURL(&net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}), "network"},
+		{"context_deadline", wrapURL(context.DeadlineExceeded), "timeout"},
+		{"os_deadline", wrapURL(os.ErrDeadlineExceeded), "timeout"},
+		{"tls_cert_verify", wrapURL(&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}), "tls"},
+		{"tls_record_header", wrapURL(tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}), "tls"},
+		{"tls_alert", wrapURL(tls.AlertError(40)), "tls"},
+		{"tls_ech_rejection", wrapURL(&tls.ECHRejectionError{}), "tls"},
+		{"x509_hostname", wrapURL(x509.HostnameError{Host: "github.com"}), "tls"},
+		{"x509_cert_invalid", wrapURL(x509.CertificateInvalidError{Reason: x509.Expired}), "tls"},
+		{"x509_unknown_authority", wrapURL(x509.UnknownAuthorityError{}), "tls"},
+		{"x509_system_roots", wrapURL(x509.SystemRootsError{Err: errors.New("no roots")}), "tls"},
+		{"x509_constraint_violation", wrapURL(x509.ConstraintViolationError{}), "tls"},
+		{"x509_insecure_algorithm", wrapURL(x509.InsecureAlgorithmError(x509.MD5WithRSA)), "tls"},
+		{"eof", wrapURL(io.EOF), "eof"},
+		{"unexpected_eof", wrapURL(io.ErrUnexpectedEOF), "eof"},
+		{"fallback_error_string", wrapURL(errors.New("unexpected upstream failure")), "*errors.errorString"},
+		{"fallback_custom_type", wrapURL(customUpstreamErr{}), "main.customUpstreamErr"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyUpstreamError(tc.err); got != tc.want {
+				t.Fatalf("classifyUpstreamError(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpstreamFailureLogsClassifiedErrorType(t *testing.T) {
+	auth := http.Header{"Authorization": {sentinelAuthorization}}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode int
+		wantKind string
+		wantType string
+	}{
+		{"non_public_ip", errNonPublicIP, http.StatusBadGateway, "upstream_error", "non_public_ip"},
+		{"invalid_dial_addr", errInvalidDialAddr, http.StatusBadGateway, "upstream_error", "invalid_dial_addr"},
+		{"dns_no_addrs", errDNSNoAddrs, http.StatusBadGateway, "upstream_error", "dns_no_addrs"},
+		{"dns_lookup", &net.DNSError{Err: "no such host", Name: "github.com"}, http.StatusBadGateway, "upstream_error", "dns"},
+		{"dial_wrapped", fmt.Errorf("connect upstream: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}), http.StatusBadGateway, "upstream_error", "dial"},
+		{"network_read", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset")}, http.StatusBadGateway, "upstream_error", "network"},
+		{"tls_handshake", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, http.StatusBadGateway, "upstream_error", "tls"},
+		{"timeout", context.DeadlineExceeded, http.StatusGatewayTimeout, "upstream_timeout", "timeout"},
+		{"dial_timeout_wrapped", fmt.Errorf("connect upstream: %w", &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}), http.StatusBadGateway, "upstream_error", "timeout"},
+		{"eof", io.ErrUnexpectedEOF, http.StatusBadGateway, "upstream_error", "eof"},
+		{"fallback", customUpstreamErr{}, http.StatusBadGateway, "upstream_error", "main.customUpstreamErr"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.AuthPassthrough = true
+			logger, logs := newTestLogger()
+			h := newHandler(cfg, handlerOptions{Client: errorClient(tc.err), Logger: logger})
+			rec := proxyRequest(t, h, http.MethodGet, infoRefsPath, auth, "")
+			if rec.Code != tc.wantCode {
+				t.Fatalf("code=%d, want %d (body=%q)", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			text := logs.String()
+			wantKind := fmt.Sprintf(`"error_kind":%q`, tc.wantKind)
+			wantType := fmt.Sprintf(`"error_type":%q`, tc.wantType)
+			if !strings.Contains(text, `"msg":"upstream request failed"`) ||
+				!strings.Contains(text, wantKind) ||
+				!strings.Contains(text, wantType) {
+				t.Fatalf("logs=%s, want %s and %s", text, wantKind, wantType)
+			}
+			if strings.Contains(text, `"error_type":"*url.Error"`) {
+				t.Fatalf("logged raw *url.Error: %s", text)
+			}
+			if strings.Contains(text, "https://github.com") || strings.Contains(text, "service=git-upload-pack") {
+				t.Fatalf("URL or query leaked in logs: %s", text)
+			}
+			assertNoSentinel(t, text, rec)
+		})
+	}
+
+	t.Run("public_download_redirect_hop_error", func(t *testing.T) {
+		const secretSig = "SECRET_SAS_HOP_SIG"
+		cfg := testConfig()
+		cfg.EnableReleaseDownload = true
+		logger, logs := newTestLogger()
+		calls := 0
+		client := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {"https://release-assets.githubusercontent.com/asset/1?sig=" + secretSig}},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    r,
+					}, nil
+				}
+				return nil, errNonPublicIP
+			}),
+		}
+		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/download/v1/app.tar.gz", auth, "")
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("code=%d, want 502", rec.Code)
+		}
+		text := logs.String()
+		if !strings.Contains(text, `"error_type":"non_public_ip"`) ||
+			strings.Contains(text, `"error_type":"*url.Error"`) ||
+			strings.Contains(text, secretSig) ||
+			strings.Contains(text, "release-assets.githubusercontent.com") {
+			t.Fatalf("logs=%s", text)
+		}
+		assertNoSentinel(t, text, rec)
+	})
 }

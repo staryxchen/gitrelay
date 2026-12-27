@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -153,6 +155,83 @@ func formatByteLimit(limit int64) string {
 		return fmt.Sprintf("%d MiB, %d bytes", limit/mib, limit)
 	}
 	return fmt.Sprintf("%.2f MiB, %d bytes", float64(limit)/float64(mib), limit)
+}
+
+func isTLSError(err error) bool {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[tls.AlertError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*tls.ECHRejectionError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.SystemRootsError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.ConstraintViolationError](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[x509.InsecureAlgorithmError](err); ok {
+		return true
+	}
+	return false
+}
+
+func classifyUpstreamError(err error) string {
+	if err == nil {
+		return "unknown"
+	}
+	unwrapped := err
+	for {
+		urlErr, ok := errors.AsType[*url.Error](unwrapped)
+		if !ok || urlErr.Err == nil {
+			break
+		}
+		unwrapped = urlErr.Err
+	}
+	switch {
+	case errors.Is(unwrapped, errNonPublicIP):
+		return "non_public_ip"
+	case errors.Is(unwrapped, errInvalidDialAddr):
+		return "invalid_dial_addr"
+	case errors.Is(unwrapped, errDNSNoAddrs):
+		return "dns_no_addrs"
+	case errors.Is(unwrapped, context.DeadlineExceeded):
+		return "timeout"
+	}
+	if netErr, ok := errors.AsType[net.Error](unwrapped); ok && netErr.Timeout() {
+		return "timeout"
+	}
+	if _, ok := errors.AsType[*net.DNSError](unwrapped); ok {
+		return "dns"
+	}
+	if isTLSError(unwrapped) {
+		return "tls"
+	}
+	if opErr, ok := errors.AsType[*net.OpError](unwrapped); ok {
+		if opErr.Op == "dial" {
+			return "dial"
+		}
+		return "network"
+	}
+	if errors.Is(unwrapped, io.EOF) || errors.Is(unwrapped, io.ErrUnexpectedEOF) {
+		return "eof"
+	}
+	return fmt.Sprintf("%T", unwrapped)
 }
 
 func redirectErrorDetails(err error) (errorKind, message string, ok bool) {
@@ -390,7 +469,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			msg = "upstream request timed out"
 		}
 		h.log.Error("upstream request failed", "action", action, "repo", repo,
-			"error_kind", errorKind, "error_type", fmt.Sprintf("%T", err))
+			"error_kind", errorKind, "error_type", classifyUpstreamError(err))
 		writeTargetError(w, target.Action, msg, status)
 		return
 	}
