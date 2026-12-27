@@ -11,6 +11,10 @@ import (
 )
 
 var (
+	errInvalidDialAddr = errors.New("invalid upstream dial address")
+	errDNSNoAddrs      = errors.New("upstream DNS returned no addresses")
+	errNonPublicIP     = errors.New("upstream DNS returned a non-public address")
+
 	globalIPv6        = netip.MustParsePrefix("2000::/3")
 	forbiddenNetworks = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("10.0.0.0/8"),
@@ -110,18 +114,18 @@ func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease, allowArchive, a
 		defer cancel()
 		host, port, err := net.SplitHostPort(address)
 		if err != nil || port != "443" || !isAllowedDialHost(host, allowRelease, allowArchive, allowLFS) {
-			return nil, errors.New("invalid upstream dial address")
+			return nil, errInvalidDialAddr
 		}
 		ips, err := lookup(ctx, "ip", host)
 		if err != nil {
 			return nil, err
 		}
 		if len(ips) == 0 {
-			return nil, errors.New("upstream DNS returned no addresses")
+			return nil, errDNSNoAddrs
 		}
 		for _, ip := range ips {
 			if !publicIP(ip) {
-				return nil, errors.New("upstream DNS returned a non-public address")
+				return nil, errNonPublicIP
 			}
 		}
 		ips = interleaveIPs(ips)
