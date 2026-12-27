@@ -318,4 +318,4 @@ curl -s http://127.0.0.1:8080/metrics
 
 ## 7. 上线验收
 
-在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若开启可选能力，可附带 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL`、`E2E_ARCHIVE_URL` 与 `E2E_LFS_REPO`），确认全部用例通过。同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
+在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若服务端同时开启多项可选能力，需一并传入全部已开启能力对应的 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL`、`E2E_ARCHIVE_URL` 与 `E2E_LFS_REPO`，或仅做单项校验时附带 `--skip-disabled-checks`），确认全部用例通过。同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
