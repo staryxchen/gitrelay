@@ -104,6 +104,11 @@ func TestParseLFSTargetBoundaries(t *testing.T) {
 			"https://objects.githubusercontent.com/github-production-lfs-object-1/abc?X-Amz-Signature=sig1&X-Amz-Expires=300",
 		},
 		{
+			"GET", "/https://github-cloud.githubusercontent.com/alambic/media/1234/oid?X-Amz-Signature=sig3",
+			true, true, actionLFSObjectDownload, "", "",
+			"https://github-cloud.githubusercontent.com/alambic/media/1234/oid?X-Amz-Signature=sig3",
+		},
+		{
 			"GET", "/https:/github-cloud.s3.amazonaws.com/alambic/media/1234/oid?X-Amz-Signature=sig2",
 			true, true, actionLFSObjectDownload, "", "",
 			"https://github-cloud.s3.amazonaws.com/alambic/media/1234/oid?X-Amz-Signature=sig2",
@@ -1324,6 +1329,13 @@ func TestRewriteLFSDownloadHref(t *testing.T) {
 			requestHost:   "127.0.0.1:18080",
 			rawHref:       "HtTpS://GitHub-Cloud.S3.AmazonAWS.COM/alambic/media/1/obj",
 			want:          "http://127.0.0.1:18080/https://github-cloud.s3.amazonaws.com/alambic/media/1/obj",
+		},
+		{
+			name:          "mixed_case_github_cloud_host",
+			requestScheme: "https",
+			requestHost:   "relay.example.com",
+			rawHref:       "HTTPS://GitHub-Cloud.GitHubUserContent.Com/alambic/media/1/obj?X-Amz-Signature=sig",
+			want:          "https://relay.example.com/https://github-cloud.githubusercontent.com/alambic/media/1/obj?X-Amz-Signature=sig",
 		},
 		{
 			name:          "mixed_case_media_host",

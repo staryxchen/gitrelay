@@ -13,6 +13,7 @@ const (
 	allowedUpstreamHost       = "github.com"
 	releaseAssetsUpstreamHost = "release-assets.githubusercontent.com"
 	objectsUpstreamHost       = "objects.githubusercontent.com"
+	lfsCloudUpstreamHost      = "github-cloud.githubusercontent.com"
 	lfsS3UpstreamHost         = "github-cloud.s3.amazonaws.com"
 	lfsMediaUpstreamHost      = "media.githubusercontent.com"
 	codeloadUpstreamHost      = "codeload.github.com"
@@ -403,7 +404,7 @@ func isReleaseAssetHost(host string) bool {
 }
 
 func isLFSStorageHost(host string) bool {
-	return host == objectsUpstreamHost || host == lfsS3UpstreamHost || host == lfsMediaUpstreamHost
+	return host == objectsUpstreamHost || host == lfsCloudUpstreamHost || host == lfsS3UpstreamHost || host == lfsMediaUpstreamHost
 }
 
 func isSafeHTTPSURL(u *url.URL) bool {
