@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -2346,4 +2347,196 @@ func TestLFSBatchRewriteSchemeAndCasing(t *testing.T) {
 			t.Fatalf("status=%d body=%q, want 502", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+func TestLFSBatchStalledBodyReadTimeoutDoesNotExhaustSlots(t *testing.T) {
+	const batchPath = "/https://github.com/o/r.git/info/lfs/objects/batch"
+
+	var upstreamBatchCalls atomic.Int64
+	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/o/r.git/info/lfs/objects/batch" {
+			upstreamBatchCalls.Add(1)
+			t.Errorf("stalled LFS batch request unexpectedly reached upstream")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		_, _ = io.WriteString(w, "0000")
+	})
+
+	logger, logs := newTestLogger()
+	cfg := testConfig()
+	cfg.EnableLFS = true
+	cfg.Concurrency = 2
+	h := newHandler(cfg, handlerOptions{
+		Client:              client,
+		Logger:              logger,
+		LFSBatchReadTimeout: 200 * time.Millisecond,
+	})
+
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	reqHeaders := fmt.Sprintf(
+		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: 64\r\n\r\n",
+		batchPath,
+		srv.Listener.Addr().String(),
+		lfsBatchMediaType,
+	)
+
+	conns := make([]net.Conn, cfg.Concurrency)
+	for i := range conns {
+		conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial stalled conn %d: %v", i, err)
+		}
+		conns[i] = conn
+		t.Cleanup(func() { _ = conn.Close() })
+		if _, err := io.WriteString(conn, reqHeaders); err != nil {
+			t.Fatalf("write headers on conn %d: %v", i, err)
+		}
+	}
+
+	// Give the server goroutines a moment to enter io.ReadAll on the stalled bodies.
+	time.Sleep(40 * time.Millisecond)
+
+	// While all MAX_CONCURRENT stalled LFS batch POSTs are in progress,
+	// neither invalid probes nor valid upstream requests should hit HTTP 429.
+	probeResp, err := srv.Client().Get(srv.URL + "/invalid-probe-path")
+	if err != nil {
+		t.Fatalf("probe invalid path while stalled: %v", err)
+	}
+	_ = probeResp.Body.Close()
+	if probeResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("probe invalid path while stalled: got %d, want 400", probeResp.StatusCode)
+	}
+
+	validResp, err := srv.Client().Get(srv.URL + infoRefsPath)
+	if err != nil {
+		t.Fatalf("probe valid info/refs while stalled: %v", err)
+	}
+	validBody, _ := io.ReadAll(validResp.Body)
+	_ = validResp.Body.Close()
+	if validResp.StatusCode != http.StatusOK || string(validBody) != "0000" {
+		t.Fatalf("probe valid info/refs while stalled: status=%d body=%q, want 200 \"0000\"", validResp.StatusCode, string(validBody))
+	}
+
+	// Both stalled LFS batch requests must time out with HTTP 408 Request Timeout.
+	for i, conn := range conns {
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("read timeout response on conn %d: %v", i, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestTimeout {
+			t.Fatalf("conn %d status=%d body=%q, want 408", i, resp.StatusCode, string(body))
+		}
+		if got := resp.Header.Get("Content-Type"); got != lfsBatchMediaType {
+			t.Fatalf("conn %d Content-Type=%q, want %q", i, got, lfsBatchMediaType)
+		}
+		var errBody lfsBatchErrorBody
+		if err := json.Unmarshal(body, &errBody); err != nil || errBody.Message != "git lfs batch request body read timed out" {
+			t.Fatalf("conn %d unexpected error body: %q (err=%v)", i, string(body), err)
+		}
+	}
+
+	// Subsequent requests after timeout must also succeed without 429 slot exhaustion.
+	afterResp, err := srv.Client().Get(srv.URL + "/invalid-probe-path")
+	if err != nil {
+		t.Fatalf("probe invalid path after timeout: %v", err)
+	}
+	_ = afterResp.Body.Close()
+	if afterResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("probe invalid path after timeout: got %d, want 400", afterResp.StatusCode)
+	}
+
+	metricsResp, err := srv.Client().Get(srv.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	metricsBody, _ := io.ReadAll(metricsResp.Body)
+	_ = metricsResp.Body.Close()
+	for _, want := range []string{
+		"gitrelay_active_requests 0\n",
+		"gitrelay_rejected_concurrency_total 0\n",
+		"gitrelay_lfs_batch_total 2\n",
+	} {
+		if !strings.Contains(string(metricsBody), want) {
+			t.Fatalf("metrics missing %q:\n%s", want, string(metricsBody))
+		}
+	}
+	if upstreamBatchCalls.Load() != 0 {
+		t.Fatalf("upstreamBatchCalls=%d, want 0", upstreamBatchCalls.Load())
+	}
+	srv.Close()
+	if !strings.Contains(logs.String(), `"error_kind":"request_timeout"`) {
+		t.Fatalf("logs missing error_kind=request_timeout:\n%s", logs.String())
+	}
+}
+
+func TestLFSBatchClearsReadDeadlineForKeepAliveReuse(t *testing.T) {
+	const (
+		batchPath    = "/https://github.com/o/r.git/info/lfs/objects/batch"
+		reqBody      = `{"operation":"download"}`
+		upstreamResp = `{"transfer":"basic","objects":[{"oid":"oid1","size":42,"actions":{"download":{"href":"https://objects.githubusercontent.com/lfs/obj1"}}}]}`
+	)
+
+	client := scriptUpstream(
+		http.StatusOK,
+		http.Header{"Content-Type": {lfsBatchMediaType}},
+		upstreamResp,
+		nil,
+	)
+	cfg := testConfig()
+	cfg.EnableLFS = true
+	h := newHandler(cfg, handlerOptions{
+		Client:              client,
+		LFSBatchReadTimeout: 100 * time.Millisecond,
+	})
+
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.IdleTimeout = 5 * time.Second
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	br := bufio.NewReader(conn)
+
+	rawReq := fmt.Sprintf(
+		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n%s",
+		batchPath,
+		srv.Listener.Addr().String(),
+		lfsBatchMediaType,
+		len(reqBody),
+		reqBody,
+	)
+
+	sendAndCheck := func(attempt int) {
+		t.Helper()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.WriteString(conn, rawReq); err != nil {
+			t.Fatalf("attempt %d write: %v", attempt, err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("attempt %d read response: %v", attempt, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("attempt %d status=%d body=%q, want 200", attempt, resp.StatusCode, string(body))
+		}
+	}
+
+	sendAndCheck(1)
+	// Wait longer than LFSBatchReadTimeout (100ms) but well below IdleTimeout (5s).
+	// If the read deadline was not cleared, the keep-alive connection would time out.
+	time.Sleep(200 * time.Millisecond)
+	sendAndCheck(2)
 }
