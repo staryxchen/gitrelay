@@ -747,7 +747,7 @@ if [[ -n "$lfs_repo" ]]; then
           lfs_upstream_host="${lfs_href#"${expected_href_prefix}"}"
           lfs_upstream_host="${lfs_upstream_host%%/*}"
           case "$lfs_upstream_host" in
-            objects.githubusercontent.com|github-cloud.s3.amazonaws.com|media.githubusercontent.com)
+            objects.githubusercontent.com|github-cloud.githubusercontent.com|github-cloud.s3.amazonaws.com|media.githubusercontent.com)
               pass "lfs download batch (${lfs_repo}): HTTP 200, href rewritten via relay (${lfs_upstream_host}, ${dt}ms)"
               lfs_dl_body="${tmp_dir}/lfs-object.bin"
               lfs_dl_err="${tmp_dir}/lfs-object.err"

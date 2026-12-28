@@ -101,7 +101,7 @@ curl -f -o commit.zip \
   https://relay.example.com/https://github.com/OWNER/REPO/archive/COMMIT_SHA.zip
 ```
 
-- **Git LFS 只读拉取（需服务端开启 `ENABLE_LFS=true`）**：当服务端开启 `ENABLE_LFS=true` 后，客户端按常规方式通过中继克隆或拉取包含 Git LFS 资产的公开仓库即可；服务端会自动代理 `POST /info/lfs/objects/batch`、将响应中的 `actions.download.href` 改写为中继地址，并流式转发白名单对象存储（`objects.githubusercontent.com`、`github-cloud.s3.amazonaws.com`、`media.githubusercontent.com`）的下载流量（支持 `Range` 断点续传）。克隆私密 LFS 仓库需服务端同时开启 `ENABLE_AUTH_PASSTHROUGH=true`，客户端沿用第 3 节的本地 `credential.helper`，凭据仅在 batch 请求阶段发往 `github.com`，对象存储下载跳会自动剥离 `Authorization` 与 `Cookie`。本功能为只读模式，不支持 LFS 上传推送。
+- **Git LFS 只读拉取（需服务端开启 `ENABLE_LFS=true`）**：当服务端开启 `ENABLE_LFS=true` 后，客户端按常规方式通过中继克隆或拉取包含 Git LFS 资产的公开仓库即可；服务端会自动代理 `POST /info/lfs/objects/batch`、将响应中的 `actions.download.href` 改写为中继地址，并流式转发白名单对象存储（`objects.githubusercontent.com`、`github-cloud.githubusercontent.com`、`github-cloud.s3.amazonaws.com`、`media.githubusercontent.com`）的下载流量（支持 `Range` 断点续传）。克隆私密 LFS 仓库需服务端同时开启 `ENABLE_AUTH_PASSTHROUGH=true`，客户端沿用第 3 节的本地 `credential.helper`，凭据仅在 batch 请求阶段发往 `github.com`，对象存储下载跳会自动剥离 `Authorization` 与 `Cookie`。本功能为只读模式，不支持 LFS 上传推送。
 - **边界提醒**：`gitrelay` 默认仅代理 Git Smart HTTP，不代理 `raw.githubusercontent.com`；公开 Release 资产下载、公开 Archive 源码包下载与只读 Git LFS 代理需服务端分别显式开启 `ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true` 与 `ENABLE_LFS=true`。默认未开启 `ENABLE_LFS` 时，克隆含 LFS 资产的仓库会返回 `403`。
 
 ## 5. 端到端自检与常见报错排查

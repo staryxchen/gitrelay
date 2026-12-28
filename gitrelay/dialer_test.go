@@ -76,6 +76,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 		"codeload.github.com:443",
 		"release-assets.githubusercontent.com:443",
 		"objects.githubusercontent.com:443",
+		"github-cloud.githubusercontent.com:443",
 		"github-cloud.s3.amazonaws.com:443",
 		"media.githubusercontent.com:443",
 		"github.com:80",
@@ -151,6 +152,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 			allowedHosts: []string{
 				"github.com:443",
 				"objects.githubusercontent.com:443",
+				"github-cloud.githubusercontent.com:443",
 				"github-cloud.s3.amazonaws.com:443",
 				"media.githubusercontent.com:443",
 			},
@@ -160,6 +162,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 				"raw.githubusercontent.com:443",
 				"api.github.com:443",
 				"objects.githubusercontent.com:80",
+				"github-cloud.githubusercontent.com:80",
 				"github-cloud.s3.amazonaws.com:80",
 				"media.githubusercontent.com:80",
 			},
