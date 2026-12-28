@@ -55,7 +55,7 @@ git config core.hooksPath .githooks
 
 - `./scripts/check.sh --fast`：执行 `gofmt -l .`（失败时输出 `gofmt -d .`）、`go vet ./...`、`bash -n`（`scripts/*.sh` 与 `.githooks/*`），对应 `test` 与 `build` job 中的快速静态检查。
 - `./scripts/check.sh`：在上述快速检查基础上继续执行 `go test -race -count=1 ./...`、`./scripts/test-ops.sh`、`./scripts/test-verify-e2e.sh` 与 Linux 静态构建，覆盖 `test` 与 `build` job 的核心验证。
-- 额外 CI 静态检查：`shellcheck scripts/*.sh`、`actionlint`（`build` job）以及 `govulncheck`（`vulncheck` job）。
+- 额外 CI 静态检查：`shellcheck scripts/*.sh .githooks/*`、`actionlint`（`build` job）以及 `govulncheck`（`vulncheck` job）。
 
 ### 单元测试、竞态检测与静态构建
 
@@ -65,8 +65,8 @@ git config core.hooksPath .githooks
 gofmt -d .
 go vet ./...
 go test -race -count=1 ./...
-bash -n scripts/*.sh
-shellcheck scripts/*.sh
+for script in scripts/*.sh .githooks/*; do if [ -f "$script" ]; then bash -n "$script"; fi; done
+shellcheck scripts/*.sh .githooks/*
 ./scripts/test-ops.sh
 ./scripts/test-verify-e2e.sh
 go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
