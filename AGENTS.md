@@ -59,10 +59,10 @@ git config core.hooksPath .githooks
 
 ### 单元测试、竞态检测与静态构建
 
-如需分步手动执行各项本地校验（格式与 `gofmt` 不一致时，`gofmt -d .` 把 diff 打到标准输出）：
+如需分步手动执行各项本地校验（`test -z "$(gofmt -l .)"` 在存在未格式化文件时返回非零退出码；执行 `./scripts/check.sh --fast` 会在格式不一致时输出完整 `gofmt -d .` diff 并返回非零退出码）：
 
 ```sh
-gofmt -d .
+test -z "$(gofmt -l .)"
 go vet ./...
 go test -race -count=1 ./...
 bash -n scripts/*.sh
