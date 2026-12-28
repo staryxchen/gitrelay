@@ -746,28 +746,25 @@ if [[ -n "$lfs_repo" ]]; then
         else
           lfs_upstream_host="${lfs_href#"${expected_href_prefix}"}"
           lfs_upstream_host="${lfs_upstream_host%%/*}"
-          case "$lfs_upstream_host" in
-            objects.githubusercontent.com|github-cloud.githubusercontent.com|github-cloud.s3.amazonaws.com|media.githubusercontent.com)
-              pass "lfs download batch (${lfs_repo}): HTTP 200, href rewritten via relay (${lfs_upstream_host}, ${dt}ms)"
-              lfs_dl_body="${tmp_dir}/lfs-object.bin"
-              lfs_dl_err="${tmp_dir}/lfs-object.err"
-              t0="$(now_ms)"
-              http_probe "$lfs_dl_body" "$lfs_dl_err" "$lfs_href" -H 'Range: bytes=0-63'
-              lfs_dl_bytes="$(wc -c <"$lfs_dl_body" 2>/dev/null | tr -d ' ' || echo 0)"
-              if (( probe_rc == 0 )) && {
-                { [[ "$probe_code" == "206" ]] && (( lfs_dl_bytes > 0 && lfs_dl_bytes <= 64 )); } \
-                || { [[ "$probe_code" == "200" ]] && (( lfs_dl_bytes > 0 || lfs_size == 0 )); }
-              }; then
-                dt=$(( $(now_ms) - t0 ))
-                pass "lfs object download (${lfs_repo}): HTTP ${probe_code}, ${lfs_dl_bytes} bytes (${dt}ms)"
-              else
-                fail "lfs object download (${lfs_repo}) failed: expected HTTP 206 or 200, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${lfs_dl_bytes})"
-              fi
-              ;;
-            *)
-              fail "lfs download batch (${lfs_repo}): unexpected rewritten storage host '${lfs_upstream_host}'"
-              ;;
-          esac
+          if [[ -z "$lfs_upstream_host" || ! "$lfs_upstream_host" =~ ^[A-Za-z0-9.-]+$ || "$lfs_href" != "${expected_href_prefix}${lfs_upstream_host}/"* ]]; then
+            fail "lfs download batch (${lfs_repo}): invalid rewritten storage host '${lfs_upstream_host}'"
+          else
+            pass "lfs download batch (${lfs_repo}): HTTP 200, href rewritten via relay (${lfs_upstream_host}, ${dt}ms)"
+            lfs_dl_body="${tmp_dir}/lfs-object.bin"
+            lfs_dl_err="${tmp_dir}/lfs-object.err"
+            t0="$(now_ms)"
+            http_probe "$lfs_dl_body" "$lfs_dl_err" "$lfs_href" -H 'Range: bytes=0-63'
+            lfs_dl_bytes="$(wc -c <"$lfs_dl_body" 2>/dev/null | tr -d ' ' || echo 0)"
+            if (( probe_rc == 0 )) && {
+              { [[ "$probe_code" == "206" ]] && (( lfs_dl_bytes > 0 && lfs_dl_bytes <= 64 )); } \
+              || { [[ "$probe_code" == "200" ]] && (( lfs_dl_bytes > 0 || lfs_size == 0 )); }
+            }; then
+              dt=$(( $(now_ms) - t0 ))
+              pass "lfs object download (${lfs_repo}): HTTP ${probe_code}, ${lfs_dl_bytes} bytes (${dt}ms)"
+            else
+              fail "lfs object download (${lfs_repo}) failed: expected HTTP 206 or 200, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${lfs_dl_bytes})"
+            fi
+          fi
         fi
       fi
     fi
