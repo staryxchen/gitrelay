@@ -214,6 +214,78 @@ EOF
   chmod 0755 "${stubs}/journalctl"
 }
 
+make_stub_flock() {
+  local path="$1"
+  cat > "$path" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${STUB_FLOCK_LOG:-}" ]]; then
+  echo "$*" >> "$STUB_FLOCK_LOG"
+fi
+if [[ "${STUB_FLOCK_FAIL:-0}" == "1" ]]; then
+  exit 1
+fi
+exit 0
+EOF
+  chmod 0755 "$path"
+}
+
+make_stub_systemctl_nocaddy() {
+  local path="$1"
+  cat > "$path" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "is-active" ]]; then
+  if [[ "${2:-}" == "gitrelay" ]]; then
+    echo "active"
+    exit 0
+  fi
+  echo "inactive"
+  exit 3
+fi
+exit 0
+EOF
+  chmod 0755 "$path"
+}
+
+make_stub_curl_metrics() {
+  local path="$1"
+  local requests="$2"
+  local active="$3"
+  local upstream_errors="$4"
+  local uptime_s="$5"
+  cat > "$path" <<EOF
+#!/usr/bin/env bash
+cat <<'METRICS'
+gitrelay_requests_total ${requests}
+gitrelay_active_requests ${active}
+gitrelay_upstream_errors_total ${upstream_errors}
+gitrelay_uptime_seconds ${uptime_s}
+METRICS
+EOF
+  chmod 0755 "$path"
+}
+
+make_stub_ss_fail() {
+  local path="$1"
+  cat > "$path" <<'EOF'
+#!/usr/bin/env bash
+echo "ss stub should not be called" >&2
+exit 1
+EOF
+  chmod 0755 "$path"
+}
+
+make_stub_ss_listen() {
+  local path="$1"
+  local line="$2"
+  local quoted_line
+  printf -v quoted_line '%q' "$line"
+  cat > "$path" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' ${quoted_line}
+EOF
+  chmod 0755 "$path"
+}
+
 setup_stub_env() {
   local dir="$1"
   local ver="$2"
@@ -819,11 +891,7 @@ gitrelay_uptime_seconds 300
 EOF
 
   local ss_stub="${dir}/stubs/ss"
-  cat > "$ss_stub" <<'EOF'
-#!/usr/bin/env bash
-echo 'LISTEN 0 4096 *:443 *:* users:(("caddy",pid=1234,fd=7))'
-EOF
-  chmod 0755 "$ss_stub"
+  make_stub_ss_listen "$ss_stub" 'LISTEN 0 4096 *:443 *:* users:(("caddy",pid=1234,fd=7))'
 
   local out
   out="$(
@@ -867,17 +935,7 @@ test_allow_modify_honors_flock_bin() {
   sed 's/<ALLOWED_CLIENT_IP>/203.0.113.10/' "${repo_root}/deploy/gitrelay.caddy" > "$caddyfile"
 
   local flock_stub="${dir}/stubs/flock"
-  cat > "$flock_stub" <<'EOF'
-#!/usr/bin/env bash
-if [[ -n "${STUB_FLOCK_LOG:-}" ]]; then
-  echo "$*" >> "$STUB_FLOCK_LOG"
-fi
-if [[ "${STUB_FLOCK_FAIL:-0}" == "1" ]]; then
-  exit 1
-fi
-exit 0
-EOF
-  chmod 0755 "$flock_stub"
+  make_stub_flock "$flock_stub"
 
   local out
   out="$(
@@ -997,17 +1055,7 @@ test_upgrade_and_rollback_lock_timeout() {
   prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
 
   local flock_stub="${dir}/stubs/flock"
-  cat > "$flock_stub" <<'EOF'
-#!/usr/bin/env bash
-if [[ -n "${STUB_FLOCK_LOG:-}" ]]; then
-  echo "$*" >> "$STUB_FLOCK_LOG"
-fi
-if [[ "${STUB_FLOCK_FAIL:-0}" == "1" ]]; then
-  exit 1
-fi
-exit 0
-EOF
-  chmod 0755 "$flock_stub"
+  make_stub_flock "$flock_stub"
 
   local err_out=""
   if err_out="$(
@@ -1241,41 +1289,15 @@ EOF
 
   # Custom systemctl stub: gitrelay is active, caddy is inactive/missing
   local systemctl_stub="${dir}/stubs/systemctl_nocaddy"
-  cat > "$systemctl_stub" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "is-active" ]]; then
-  if [[ "${2:-}" == "gitrelay" ]]; then
-    echo "active"
-    exit 0
-  fi
-  echo "inactive"
-  exit 3
-fi
-exit 0
-EOF
-  chmod 0755 "$systemctl_stub"
+  make_stub_systemctl_nocaddy "$systemctl_stub"
 
   # Custom curl stub serving loopback /metrics payload
   local curl_stub="${dir}/stubs/curl_metrics"
-  cat > "$curl_stub" <<'EOF'
-#!/usr/bin/env bash
-cat <<'METRICS'
-gitrelay_requests_total 42
-gitrelay_active_requests 1
-gitrelay_upstream_errors_total 0
-gitrelay_uptime_seconds 3600
-METRICS
-EOF
-  chmod 0755 "$curl_stub"
+  make_stub_curl_metrics "$curl_stub" 42 1 0 3600
 
   # Custom ss stub that fails if invoked when Caddy checks are skipped
   local ss_stub="${dir}/stubs/ss_fail"
-  cat > "$ss_stub" <<'EOF'
-#!/usr/bin/env bash
-echo "ss stub should not be called" >&2
-exit 1
-EOF
-  chmod 0755 "$ss_stub"
+  make_stub_ss_fail "$ss_stub"
 
   # 1. With --skip-caddy-check on a host without Caddy, status exits 0, keeps all gitrelay checks, and emits no hint
   local out
@@ -1379,39 +1401,13 @@ ENABLE_AUTH_PASSTHROUGH=false
 EOF
 
   local systemctl_stub="${dir}/stubs/systemctl_nocaddy"
-  cat > "$systemctl_stub" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "is-active" ]]; then
-  if [[ "${2:-}" == "gitrelay" ]]; then
-    echo "active"
-    exit 0
-  fi
-  echo "inactive"
-  exit 3
-fi
-exit 0
-EOF
-  chmod 0755 "$systemctl_stub"
+  make_stub_systemctl_nocaddy "$systemctl_stub"
 
   local curl_stub="${dir}/stubs/curl_metrics"
-  cat > "$curl_stub" <<'EOF'
-#!/usr/bin/env bash
-cat <<'METRICS'
-gitrelay_requests_total 10
-gitrelay_active_requests 0
-gitrelay_upstream_errors_total 0
-gitrelay_uptime_seconds 60
-METRICS
-EOF
-  chmod 0755 "$curl_stub"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
 
   local ss_stub="${dir}/stubs/ss_fail"
-  cat > "$ss_stub" <<'EOF'
-#!/usr/bin/env bash
-echo "ss stub should not be called" >&2
-exit 1
-EOF
-  chmod 0755 "$ss_stub"
+  make_stub_ss_fail "$ss_stub"
 
   # 1. SKIP_CADDY_CHECK=true and SKIP_CADDY_CHECK=1 work on status without --skip-caddy-check
   local out
@@ -1485,30 +1481,13 @@ LISTEN_ADDR=127.0.0.1:8080
 EOF
 
   local curl_stub="${dir}/stubs/curl_metrics"
-  cat > "$curl_stub" <<'EOF'
-#!/usr/bin/env bash
-cat <<'METRICS'
-gitrelay_requests_total 5
-gitrelay_active_requests 0
-gitrelay_upstream_errors_total 0
-gitrelay_uptime_seconds 30
-METRICS
-EOF
-  chmod 0755 "$curl_stub"
+  make_stub_curl_metrics "$curl_stub" 5 0 0 30
 
   local ss_warn="${dir}/stubs/ss_warn"
-  cat > "$ss_warn" <<'EOF'
-#!/usr/bin/env bash
-echo 'LISTEN 0 4096 *:443 *:* users:(("nginx",pid=100,fd=6))'
-EOF
-  chmod 0755 "$ss_warn"
+  make_stub_ss_listen "$ss_warn" 'LISTEN 0 4096 *:443 *:* users:(("nginx",pid=100,fd=6))'
 
   local ss_ok="${dir}/stubs/ss_ok"
-  cat > "$ss_ok" <<'EOF'
-#!/usr/bin/env bash
-echo 'LISTEN 0 4096 *:443 *:* users:(("caddy",pid=200,fd=6))'
-EOF
-  chmod 0755 "$ss_ok"
+  make_stub_ss_listen "$ss_ok" 'LISTEN 0 4096 *:443 *:* users:(("caddy",pid=200,fd=6))'
 
   # 1. When systemd caddy and Caddyfile are OK but :443 warns, status exits 0 with 1 warning and emits the hint
   local out
