@@ -42,6 +42,7 @@ jobs:
       - run: bash -n scripts/*.sh
       - run: shellcheck scripts/*.sh
       - run: ./scripts/test-ops.sh
+      - run: ./scripts/test-verify-e2e.sh
       - uses: ./.github/actions/actionlint
       - env:
           GITRELAY_VERSION: ${{ inputs.version }}
