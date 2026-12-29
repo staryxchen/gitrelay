@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1294,6 +1295,142 @@ func TestLFSBatchConcurrencyLimit429(t *testing.T) {
 			}
 		})
 	}
+}
+
+type panicReader struct{}
+
+func (panicReader) Read([]byte) (int, error) {
+	panic("simulated body read panic")
+}
+
+func TestLFSReadSlotsCapAndRelease(t *testing.T) {
+	t.Run("capacity_clamped_to_maxLFSBatchReadSlots", func(t *testing.T) {
+		for _, tc := range []struct {
+			concurrency int
+			wantCap     int
+		}{
+			{1, 1},
+			{2, 2},
+			{8, 8},
+			{16, 16},
+			{64, maxLFSBatchReadSlots},
+		} {
+			cfg := lfsTestConfig()
+			cfg.Concurrency = tc.concurrency
+			h := newHandler(cfg, handlerOptions{})
+			if got := cap(h.lfsReadSlots); got != tc.wantCap {
+				t.Fatalf("Concurrency=%d: cap(lfsReadSlots)=%d, want %d", tc.concurrency, got, tc.wantCap)
+			}
+		}
+	})
+
+	t.Run("released_on_all_errors_and_before_upstream_slot", func(t *testing.T) {
+		var (
+			upstreamEntered   = make(chan struct{})
+			upstreamRelease   = make(chan struct{})
+			readSlotsInFlight atomic.Int64
+			slotsInFlight     atomic.Int64
+		)
+		var h *handler
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				readSlotsInFlight.Store(int64(len(h.lfsReadSlots)))
+				slotsInFlight.Store(int64(len(h.slots)))
+				close(upstreamEntered)
+				<-upstreamRelease
+				body := `{"transfer":"basic","objects":[]}`
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {lfsBatchMediaType}},
+					Body:          io.NopCloser(strings.NewReader(body)),
+					ContentLength: int64(len(body)),
+				}, nil
+			}),
+		}
+
+		cfg := lfsTestConfig()
+		cfg.Concurrency = 1
+		h = newHandler(cfg, handlerOptions{Client: client})
+
+		// 1. Read error
+		reqErr := httptest.NewRequest(http.MethodPost, lfsBatchTestURL, errReader{err: errors.New("read failed")})
+		reqErr.Header.Set("Content-Type", lfsBatchMediaType)
+		recErr := httptest.NewRecorder()
+		h.ServeHTTP(recErr, reqErr)
+		assertLFSBatchJSONError(t, recErr, http.StatusBadRequest, "failed to read git lfs batch request")
+		if len(h.lfsReadSlots) != 0 {
+			t.Fatalf("lfsReadSlots leaked after read error: len=%d", len(h.lfsReadSlots))
+		}
+
+		// 2. MaxBytesError (chunked body exceeding 1 MiB)
+		reqBig := httptest.NewRequest(http.MethodPost, lfsBatchTestURL, strings.NewReader(strings.Repeat("a", int(lfsBatchMaxRequestBytes)+1)))
+		reqBig.ContentLength = -1
+		reqBig.Header.Set("Content-Type", lfsBatchMediaType)
+		recBig := httptest.NewRecorder()
+		h.ServeHTTP(recBig, reqBig)
+		assertLFSBatchJSONError(t, recBig, http.StatusRequestEntityTooLarge, "git lfs batch request body too large (limit: 1 MiB, 1048576 bytes)")
+		if len(h.lfsReadSlots) != 0 {
+			t.Fatalf("lfsReadSlots leaked after MaxBytesError: len=%d", len(h.lfsReadSlots))
+		}
+
+		// 3. Invalid JSON
+		recBadJSON := postLFSBatch(t, h, nil, `{invalid`)
+		assertLFSBatchJSONError(t, recBadJSON, http.StatusBadRequest, "invalid git lfs batch request")
+		if len(h.lfsReadSlots) != 0 {
+			t.Fatalf("lfsReadSlots leaked after invalid JSON: len=%d", len(h.lfsReadSlots))
+		}
+
+		// 4. Upload disabled
+		recUpload := postLFSBatch(t, h, nil, `{"operation":"upload"}`)
+		assertLFSBatchJSONError(t, recUpload, http.StatusForbidden, errLFSUploadDisabled.Error())
+		if len(h.lfsReadSlots) != 0 {
+			t.Fatalf("lfsReadSlots leaked after upload disabled: len=%d", len(h.lfsReadSlots))
+		}
+
+		// 5. Client abort
+		abortCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		reqAbort := httptest.NewRequest(http.MethodPost, lfsBatchTestURL, errReader{err: context.Canceled}).WithContext(abortCtx)
+		reqAbort.Header.Set("Content-Type", lfsBatchMediaType)
+		recAbort := httptest.NewRecorder()
+		h.ServeHTTP(recAbort, reqAbort)
+		if len(h.lfsReadSlots) != 0 {
+			t.Fatalf("lfsReadSlots leaked after client abort: len=%d", len(h.lfsReadSlots))
+		}
+
+		// 6. Panic during body read
+		func() {
+			defer func() { _ = recover() }()
+			reqPanic := httptest.NewRequest(http.MethodPost, lfsBatchTestURL, panicReader{})
+			reqPanic.Header.Set("Content-Type", lfsBatchMediaType)
+			h.ServeHTTP(httptest.NewRecorder(), reqPanic)
+		}()
+		if len(h.lfsReadSlots) != 0 {
+			t.Fatalf("lfsReadSlots leaked after panic: len=%d", len(h.lfsReadSlots))
+		}
+
+		// 7. Valid request releases lfsReadSlots before acquiring h.slots
+		var recOK *httptest.ResponseRecorder
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			recOK = postLFSBatch(t, h, nil, `{"operation":"download"}`)
+		})
+		<-upstreamEntered
+		if readSlotsInFlight.Load() != 0 {
+			t.Fatalf("lfsReadSlots still held during upstream call: len=%d, want 0", readSlotsInFlight.Load())
+		}
+		if slotsInFlight.Load() != 1 {
+			t.Fatalf("h.slots not held during upstream call: len=%d, want 1", slotsInFlight.Load())
+		}
+		close(upstreamRelease)
+		wg.Wait()
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("valid LFS batch status=%d body=%q, want 200", recOK.Code, recOK.Body.String())
+		}
+		if len(h.lfsReadSlots) != 0 || len(h.slots) != 0 {
+			t.Fatalf("slots leaked after valid request: lfsReadSlots=%d slots=%d", len(h.lfsReadSlots), len(h.slots))
+		}
+	})
 }
 
 func TestRewriteLFSDownloadHref(t *testing.T) {
