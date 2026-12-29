@@ -2540,3 +2540,379 @@ func TestLFSBatchClearsReadDeadlineForKeepAliveReuse(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	sendAndCheck(2)
 }
+
+func TestAPIMetadataProxyDisabledByDefault(t *testing.T) {
+	logger, logs := newTestLogger()
+	var upstreamCalls atomic.Int64
+	h := newHandler(testConfig(), handlerOptions{
+		Client: noUpstreamClient(t, &upstreamCalls),
+		Logger: logger,
+	})
+
+	rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", nil, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status=%d body=%q, want 403", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), `"error_kind":"feature_disabled"`) {
+		t.Fatalf("logs missing feature_disabled: %s", logs.String())
+	}
+
+	logs.Reset()
+	bad := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/issues", nil, "")
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%q, want 400", bad.Code, bad.Body.String())
+	}
+	if !strings.Contains(logs.String(), `"error_kind":"invalid_target"`) {
+		t.Fatalf("logs missing invalid_target: %s", logs.String())
+	}
+
+	headRec := proxyRequest(t, h, http.MethodHead, "/https://api.github.com/repos/o/r/releases/latest", nil, "")
+	if headRec.Code != http.StatusMethodNotAllowed || headRec.Header().Get("Allow") != "GET, POST" {
+		t.Fatalf("HEAD disabled: status=%d allow=%q, want 405 GET, POST", headRec.Code, headRec.Header().Get("Allow"))
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream called %d times, want 0", upstreamCalls.Load())
+	}
+}
+
+func TestAPIMetadataProxyRoutesHeadersAndMetrics(t *testing.T) {
+	const secretTag = "v9.9.9-secret-tag"
+	var gotRequests int
+	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		gotRequests++
+		if r.Host != apiUpstreamHost {
+			t.Errorf("upstream Host = %q, want %q", r.Host, apiUpstreamHost)
+		}
+		if r.Header.Get("Cookie") != "" {
+			t.Errorf("Cookie leaked to upstream: %q", r.Header.Get("Cookie"))
+		}
+		if r.Header.Get("Authorization") != "" {
+			t.Errorf("Authorization leaked when AuthPassthrough=false: %q", r.Header.Get("Authorization"))
+		}
+		if r.Header.Get("X-Custom-Drop") != "" {
+			t.Errorf("unexpected header forwarded: %q", r.Header.Get("X-Custom-Drop"))
+		}
+		if r.Header.Get("Accept") != "application/vnd.github+json" ||
+			r.Header.Get("X-GitHub-Api-Version") != "2022-11-28" ||
+			r.Header.Get("If-None-Match") != `"etag-req"` ||
+			r.Header.Get("If-Modified-Since") != "Mon, 01 Jan 2026 00:00:00 GMT" {
+			t.Errorf("missing expected API headers: %v", r.Header)
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("ETag", `"etag-resp"`)
+		w.Header().Set("Last-Modified", "Tue, 02 Jan 2026 00:00:00 GMT")
+		w.Header().Set("X-RateLimit-Limit", "60")
+		w.Header().Set("X-RateLimit-Remaining", "59")
+		w.Header().Set("X-RateLimit-Reset", "1700000000")
+		w.Header().Set("Retry-After", "60")
+		w.Header().Set("Set-Cookie", "gh_sess=secret")
+		w.Header().Set("X-Upstream-Secret", "dropme")
+		body := `{"tag_name":"` + secretTag + `"}`
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = io.WriteString(w, body)
+		}
+	})
+
+	cfg := testConfig()
+	cfg.EnableAPIProxy = true
+	logger, logs := newTestLogger()
+	h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+
+	hdr := make(http.Header)
+	hdr.Set("Accept", "application/vnd.github+json")
+	hdr.Set("Accept-Encoding", "gzip")
+	hdr.Set("X-GitHub-Api-Version", "2022-11-28")
+	hdr.Set("If-None-Match", `"etag-req"`)
+	hdr.Set("If-Modified-Since", "Mon, 01 Jan 2026 00:00:00 GMT")
+	hdr.Set("Authorization", "Bearer "+sentinelToken)
+	hdr.Set("Cookie", "session=secret")
+	hdr.Set("X-Custom-Drop", "nope")
+
+	paths := []string{
+		"/https://api.github.com/repos/o/r/releases",
+		"/https://api.github.com/repos/o/r/releases?per_page=10&page=2",
+		"/https://api.github.com/repos/o/r/releases/latest",
+		"/api.github.com/repos/o/r/releases/tags/" + secretTag,
+		"/https://api.github.com/repos/o/r/releases/12345",
+		"/https://api.github.com/repos/o/r/tags?per_page=5",
+	}
+	for _, p := range paths {
+		rec := proxyRequest(t, h, http.MethodGet, p, hdr, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d body=%q", p, rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("ETag") != `"etag-resp"` ||
+			rec.Header().Get("Last-Modified") != "Tue, 02 Jan 2026 00:00:00 GMT" ||
+			rec.Header().Get("X-RateLimit-Limit") != "60" ||
+			rec.Header().Get("X-RateLimit-Remaining") != "59" ||
+			rec.Header().Get("X-RateLimit-Reset") != "1700000000" ||
+			rec.Header().Get("Retry-After") != "60" {
+			t.Fatalf("GET %s: missing API response headers: %v", p, rec.Header())
+		}
+		if rec.Header().Get("Set-Cookie") != "" || rec.Header().Get("X-Upstream-Secret") != "" {
+			t.Fatalf("GET %s: leaked disallowed response headers: %v", p, rec.Header())
+		}
+	}
+
+	headRec := proxyRequest(t, h, http.MethodHead, "/https://api.github.com/repos/o/r/releases/latest", hdr, "")
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD API: status=%d bodyLen=%d", headRec.Code, headRec.Body.Len())
+	}
+
+	// HEAD must remain blocked on /healthz, /metrics, and Git Smart HTTP routes.
+	for _, tc := range []struct {
+		path      string
+		wantAllow string
+	}{
+		{"/healthz", "GET"},
+		{"/metrics", "GET"},
+		{infoRefsPath, "GET, POST"},
+	} {
+		rec := proxyRequest(t, h, http.MethodHead, tc.path, nil, "")
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != tc.wantAllow {
+			t.Fatalf("HEAD %s: status=%d allow=%q, want 405 %q", tc.path, rec.Code, rec.Header().Get("Allow"), tc.wantAllow)
+		}
+	}
+
+	// POST, PUT, unsupported API paths, and GET with body must fail cleanly.
+	if rec := proxyRequest(t, h, http.MethodPost, "/https://api.github.com/repos/o/r/releases/latest", nil, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST API: status=%d, want 400", rec.Code)
+	}
+	if rec := proxyRequest(t, h, http.MethodPut, "/https://api.github.com/repos/o/r/releases/latest", nil, ""); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("PUT API: status=%d, want 405", rec.Code)
+	}
+	if rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", nil, "unexpected"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET API with body: status=%d, want 400", rec.Code)
+	}
+	if rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/issues", nil, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /issues: status=%d, want 400", rec.Code)
+	}
+	if rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/users/o", nil, ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /users/o: status=%d, want 400", rec.Code)
+	}
+
+	// Verify /metrics increments gitrelay_api_requests_total.
+	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+	wantMetric := fmt.Sprintf("gitrelay_api_requests_total %d\n", len(paths)+2) // 6 GET + 1 HEAD + 1 GET with body
+	if !strings.Contains(metrics.Body.String(), wantMetric) {
+		t.Fatalf("metrics missing %q:\n%s", wantMetric, metrics.Body.String())
+	}
+
+	// Verify log privacy: action="api_metadata", repo="o/r", no tag/path/token/cookie.
+	logText := logs.String()
+	if !strings.Contains(logText, `"action":"api_metadata"`) || !strings.Contains(logText, `"repo":"o/r"`) {
+		t.Fatalf("logs missing action/repo: %s", logText)
+	}
+	for _, forbidden := range []string{secretTag, sentinelToken, "session=secret", "releases/latest", "per_page"} {
+		if strings.Contains(logText, forbidden) {
+			t.Fatalf("logs leaked %q: %s", forbidden, logText)
+		}
+	}
+}
+
+func TestAPIMetadataProxyAuthAndRedirects(t *testing.T) {
+	t.Run("auth_passthrough_enabled_forwards_auth_and_401_challenge", func(t *testing.T) {
+		var sawAuth string
+		client := scriptUpstream(http.StatusUnauthorized, http.Header{
+			"WWW-Authenticate": {`Bearer realm="api.github.com"`},
+			"Content-Type":     {"application/json"},
+		}, `{"message":"Requires authentication"}`, func(r *http.Request) {
+			sawAuth = r.Header.Get("Authorization")
+		})
+		cfg := testConfig()
+		cfg.EnableAPIProxy = true
+		cfg.AuthPassthrough = true
+		h := newHandler(cfg, handlerOptions{Client: client})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", http.Header{
+			"Authorization": {"Bearer " + sentinelToken},
+		}, "")
+		if sawAuth != "Bearer "+sentinelToken {
+			t.Fatalf("upstream Authorization = %q, want Bearer %s", sawAuth, sentinelToken)
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status=%d, want 401", rec.Code)
+		}
+		if rec.Header().Get("WWW-Authenticate") != `Bearer realm="api.github.com"` {
+			t.Fatalf("WWW-Authenticate = %q", rec.Header().Get("WWW-Authenticate"))
+		}
+	})
+
+	t.Run("auth_passthrough_disabled_strips_auth_and_rewrites_401_to_403", func(t *testing.T) {
+		var sawAuth string
+		client := scriptUpstream(http.StatusUnauthorized, http.Header{
+			"WWW-Authenticate": {`Bearer realm="api.github.com"`},
+		}, `{"message":"Requires authentication"}`, func(r *http.Request) {
+			sawAuth = r.Header.Get("Authorization")
+		})
+		cfg := testConfig()
+		cfg.EnableAPIProxy = true
+		cfg.AuthPassthrough = false
+		logger, logs := newTestLogger()
+		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", http.Header{
+			"Authorization": {"Bearer " + sentinelToken},
+		}, "")
+		if sawAuth != "" {
+			t.Fatalf("upstream Authorization = %q, want empty", sawAuth)
+		}
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status=%d, want 403", rec.Code)
+		}
+		if rec.Header().Get("WWW-Authenticate") != "" {
+			t.Fatalf("WWW-Authenticate leaked: %q", rec.Header().Get("WWW-Authenticate"))
+		}
+		if !strings.Contains(logs.String(), `"error_kind":"feature_disabled"`) {
+			t.Fatalf("logs missing feature_disabled: %s", logs.String())
+		}
+	})
+
+	t.Run("3xx_redirects_rejected_with_502_and_never_followed", func(t *testing.T) {
+		for _, status := range []int{
+			http.StatusMovedPermanently,
+			http.StatusFound,
+			http.StatusSeeOther,
+			http.StatusTemporaryRedirect,
+			http.StatusPermanentRedirect,
+		} {
+			t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+				var calls int
+				client := scriptUpstream(status, http.Header{
+					"Location": {"https://evil.example/steal-token"},
+				}, "", func(r *http.Request) {
+					calls++
+					if r.URL.Host != apiUpstreamHost {
+						t.Errorf("redirect followed to %q", r.URL.Host)
+					}
+				})
+				cfg := testConfig()
+				cfg.EnableAPIProxy = true
+				cfg.AuthPassthrough = true
+				logger, logs := newTestLogger()
+				h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+
+				rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", http.Header{
+					"Authorization": {"Bearer " + sentinelToken},
+				}, "")
+				if calls != 1 {
+					t.Fatalf("upstream calls=%d, want 1", calls)
+				}
+				if rec.Code != http.StatusBadGateway {
+					t.Fatalf("status=%d, want 502", rec.Code)
+				}
+				if rec.Header().Get("Location") != "" {
+					t.Fatalf("Location leaked: %q", rec.Header().Get("Location"))
+				}
+				if !strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) {
+					t.Fatalf("logs missing upstream_redirect: %s", logs.String())
+				}
+				if strings.Contains(logs.String(), "evil.example") || strings.Contains(logs.String(), sentinelToken) {
+					t.Fatalf("logs leaked redirect target or token: %s", logs.String())
+				}
+			})
+		}
+	})
+
+	t.Run("304_not_modified_allowed_without_location", func(t *testing.T) {
+		client := scriptUpstream(http.StatusNotModified, http.Header{
+			"ETag":                  {`"v1"`},
+			"X-RateLimit-Remaining": {"59"},
+		}, "", nil)
+		cfg := testConfig()
+		cfg.EnableAPIProxy = true
+		h := newHandler(cfg, handlerOptions{Client: client})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", http.Header{
+			"If-None-Match": {`"v1"`},
+		}, "")
+		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+			t.Fatalf("status=%d bodyLen=%d, want 304 empty", rec.Code, rec.Body.Len())
+		}
+		if rec.Header().Get("ETag") != `"v1"` {
+			t.Fatalf("ETag=%q, want %q", rec.Header().Get("ETag"), `"v1"`)
+		}
+	})
+}
+
+func TestAPIMetadataProxyResponseSizeCeiling(t *testing.T) {
+	t.Run("known_content_length_over_4MiB_returns_502", func(t *testing.T) {
+		client := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {"application/json"}},
+					Body:          io.NopCloser(bytes.NewReader(nil)),
+					ContentLength: apiMaxResponseBytes + 1,
+					Request:       r,
+				}, nil
+			}),
+		}
+		cfg := testConfig()
+		cfg.EnableAPIProxy = true
+		logger, logs := newTestLogger()
+		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases", nil, "")
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d, want 502", rec.Code)
+		}
+		if !strings.Contains(logs.String(), `"error_kind":"api_response_too_large"`) {
+			t.Fatalf("logs missing api_response_too_large: %s", logs.String())
+		}
+	})
+
+	t.Run("chunked_stream_at_4MiB_succeeds", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("a"), apiMaxResponseBytes)
+		client := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {"application/json"}},
+					Body:          io.NopCloser(bytes.NewReader(payload)),
+					ContentLength: -1,
+					Request:       r,
+				}, nil
+			}),
+		}
+		cfg := testConfig()
+		cfg.EnableAPIProxy = true
+		h := newHandler(cfg, handlerOptions{Client: client})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases", nil, "")
+		if rec.Code != http.StatusOK || rec.Body.Len() != apiMaxResponseBytes {
+			t.Fatalf("status=%d len=%d, want 200 and %d", rec.Code, rec.Body.Len(), apiMaxResponseBytes)
+		}
+	})
+
+	t.Run("chunked_stream_over_4MiB_aborts_and_records_upstream_error", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("a"), apiMaxResponseBytes+1)
+		client := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {"application/json"}},
+					Body:          io.NopCloser(bytes.NewReader(payload)),
+					ContentLength: -1,
+					Request:       r,
+				}, nil
+			}),
+		}
+		cfg := testConfig()
+		cfg.EnableAPIProxy = true
+		logger, logs := newTestLogger()
+		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+
+		assertAbortAndUpstreamError(t, h, func() {
+			proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases", nil, "")
+		})
+		if !strings.Contains(logs.String(), `"error_kind":"api_response_too_large"`) {
+			t.Fatalf("logs missing api_response_too_large: %s", logs.String())
+		}
+	})
+}

@@ -259,7 +259,7 @@ func TestParseTargetBoundaries(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush, tt.allowRelease, false, false)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush, tt.allowRelease, false, false, false)
 			if (err == nil) != tt.ok {
 				t.Fatalf("push=%v release=%v target=%+v err=%v", tt.allowPush, tt.allowRelease, got, err)
 			}
@@ -272,11 +272,11 @@ func TestParseTargetBoundaries(t *testing.T) {
 			}
 		})
 	}
-	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false, false, false)
+	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false, false, false, false)
 	if err == nil || err.Error() != "invalid upstream URL: expected an https://github.com URL" {
 		t.Fatalf("newline path err=%v", err)
 	}
-	_, err = parseTarget(http.MethodGet, "//github.com/o/r.git/info/refs", "service=git-upload-pack", false, false, false, false)
+	_, err = parseTarget(http.MethodGet, "//github.com/o/r.git/info/refs", "service=git-upload-pack", false, false, false, false, false)
 	if err == nil || err.Error() != "invalid upstream URL scheme: only https://github.com URLs are supported" {
 		t.Fatalf("double-slash path err=%v", err)
 	}
@@ -288,7 +288,7 @@ func TestParseTargetBoundaries(t *testing.T) {
 		Host:     "GitHub.com",
 		Path:     "/o/r.git/info/refs",
 		RawQuery: "service=git-upload-pack",
-	}, false, false, false, false)
+	}, false, false, false, false, false)
 	if err != nil || direct.UpstreamURL.Scheme != "https" || direct.UpstreamURL.Host != allowedUpstreamHost {
 		t.Fatalf("direct parseUpstreamURL got=%+v err=%v", direct, err)
 	}
@@ -410,7 +410,7 @@ func TestParseTargetErrorMessages(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, tt.allowLFS)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, tt.allowLFS, false)
 			if err == nil {
 				t.Fatalf("expected error %q, got nil", tt.wantErr)
 			}
@@ -432,7 +432,7 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			Path:     "/o/r.git/info/refs",
 			RawQuery: "service=git-upload-pack",
 			Fragment: "secret-frag",
-		}, false, false, false, false)
+		}, false, false, false, false, false)
 		want := "upstream URL must not include a fragment; only https://github.com URLs are supported"
 		if err == nil || err.Error() != want {
 			t.Fatalf("err=%v, want %q", err, want)
@@ -458,11 +458,17 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodGet, "/https://github.com/o/r/archive/a52073a.zip", "archive downloads are disabled on this relay"},
 		{http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch", "git lfs is disabled on this relay"},
 		{http.MethodPost, "/https://github.com/o/r/info/lfs/objects/batch", "git lfs is disabled on this relay"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/releases", "api metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", "api metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/releases/tags/v1.0.0", "api metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/releases/12345", "api metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/tags?per_page=10&page=2", "api metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/api.github.com/repos/o/r/releases/latest", "api metadata proxy is disabled on this relay"},
 	}
 	for _, tt := range disabledCases {
 		t.Run("disabled_"+tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, false)
 			if !errors.Is(err, errFeatureDisabled) {
 				t.Fatalf("err=%v, want errors.Is(err, errFeatureDisabled)", err)
 			}
@@ -493,11 +499,16 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodGet, "/https://github.com/o/r.git/info/lfs/objects/batch"},
 		{http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch?extra=1"},
 		{http.MethodGet, "/https://objects.githubusercontent.com/github-production-lfs-object-1/abc"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/issues"},
+		{http.MethodGet, "/https://api.github.com/users/o"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r.git/releases/latest"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest?page=1"},
+		{http.MethodPost, "/https://api.github.com/repos/o/r/releases"},
 	}
 	for _, tt := range malformedCases {
 		t.Run("malformed_"+tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, false)
 			if err == nil {
 				t.Fatal("expected error, got nil")
 			}
@@ -559,7 +570,7 @@ func TestParseArchiveTargetBoundaries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, tt.allowArchive, false)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, tt.allowArchive, false, false)
 			if (err == nil) != tt.ok {
 				t.Fatalf("allowArchive=%v got=%+v err=%v", tt.allowArchive, got, err)
 			}
@@ -573,7 +584,7 @@ func TestParseArchiveTargetBoundaries(t *testing.T) {
 func mustTarget(t *testing.T, allowPush bool, method, path string) target {
 	t.Helper()
 	r := httptest.NewRequest(method, path, nil)
-	got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, allowPush, false, false, false)
+	got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, allowPush, false, false, false, false)
 	if err != nil {
 		t.Fatalf("parse %s %s: %v", method, path, err)
 	}
@@ -991,10 +1002,93 @@ func TestIsSafeHTTPSURL(t *testing.T) {
 	}
 }
 
+func TestParseAPIMetadataTargetBoundaries(t *testing.T) {
+	tests := []struct {
+		method, path string
+		allowAPI     bool
+		ok           bool
+		wantDisabled bool
+		owner, repo  string
+		wantURL      string
+	}{
+		{"GET", "/https://api.github.com/repos/o/r/releases", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases"},
+		{"HEAD", "/https://api.github.com/repos/o/r/releases", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases"},
+		{"GET", "/https://api.github.com/repos/o/r/releases?per_page=10&page=2", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases?per_page=10&page=2"},
+		{"GET", "/https://api.github.com/repos/o/r/releases?page=3&per_page=25", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases?per_page=25&page=3"},
+		{"GET", "/https://api.github.com/repos/o/r/releases/latest", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases/latest"},
+		{"HEAD", "/https:/api.github.com/repos/o/r/releases/latest", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases/latest"},
+		{"GET", "/api.github.com/repos/o/my.repo/releases/latest", true, true, false, "o", "my.repo", "https://api.github.com/repos/o/my.repo/releases/latest"},
+		{"GET", "/API.GITHUB.COM/repos/o/r/releases/tags/v1.2.3", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases/tags/v1.2.3"},
+		{"GET", "/https://api.github.com/repos/o/r/releases/tags/v1.0%2Bbuild.1", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases/tags/v1.0+build.1"},
+		{"GET", "/https://api.github.com/repos/o/r/releases/tags/v1%23beta", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases/tags/v1%23beta"},
+		{"GET", "/https://api.github.com/repos/o/r/releases/123456789", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases/123456789"},
+		{"HEAD", "/https://api.github.com/repos/o/r/releases/42", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases/42"},
+		{"GET", "/https://api.github.com/repos/o/r/tags", true, true, false, "o", "r", "https://api.github.com/repos/o/r/tags"},
+		{"GET", "/api.github.com/repos/o/r/tags?per_page=50&page=1", true, true, false, "o", "r", "https://api.github.com/repos/o/r/tags?per_page=50&page=1"},
+		{"GET", "/https://api.github.com/repos/o/r/releases/latest", false, false, true, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/tags", false, false, true, "", "", ""},
+		// Disallowed methods, paths, suffixes, traversal, control chars, and queries
+		{"POST", "/https://api.github.com/repos/o/r/releases", true, false, false, "", "", ""},
+		{"POST", "/https://api.github.com/repos/o/r/releases/latest", true, false, false, "", "", ""},
+		{"DELETE", "/https://api.github.com/repos/o/r/releases/123", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r.git/releases/latest", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r.git/tags", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/../releases/latest", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/./releases/latest", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/tags/..", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/tags/.", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/tags/v1%2f..", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/tags/v1%5c", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/tags/%252e%252e", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/tags/v1%7f", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/0", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/0123", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/-1", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/abc", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/issues", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/users/o", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/graphql", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com:443/repos/o/r/releases/latest", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com.evil.test/repos/o/r/releases/latest", true, false, false, "", "", ""},
+		{"GET", "/http://api.github.com/repos/o/r/releases/latest", true, false, false, "", "", ""},
+		{"GET", "/https://u:p@api.github.com/repos/o/r/releases/latest", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases?foo=1", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases?per_page=abc", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases?per_page=0", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases?per_page=-5", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases?page=1&page=2", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases?per_page=10&", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases?per_page=10;page=1", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/latest?per_page=1", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/tags/v1?page=1", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/releases/123?page=1", true, false, false, "", "", ""},
+		{"GET", "/https://api.github.com/repos/o/r/tags?unknown=1", true, false, false, "", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.path, nil)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, tt.allowAPI)
+			if (err == nil) != tt.ok {
+				t.Fatalf("allowAPI=%v got=%+v err=%v", tt.allowAPI, got, err)
+			}
+			if tt.wantDisabled && !errors.Is(err, errAPIDisabled) {
+				t.Fatalf("err=%v, want errAPIDisabled", err)
+			}
+			if !tt.ok && !tt.wantDisabled && errors.Is(err, errFeatureDisabled) {
+				t.Fatalf("invalid API path returned errFeatureDisabled: %v", err)
+			}
+			if tt.ok && (got.Action != actionAPIMetadata || got.Owner != tt.owner || got.Repo != tt.repo || got.UpstreamURL.String() != tt.wantURL) {
+				t.Fatalf("got=%+v url=%q want owner=%q repo=%q url=%q", got, got.UpstreamURL.String(), tt.owner, tt.repo, tt.wantURL)
+			}
+		})
+	}
+}
+
 func BenchmarkParseTargetInfoRefs(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world.git/info/refs", "service=git-upload-pack", false, false, false, false)
+		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world.git/info/refs", "service=git-upload-pack", false, false, false, false, false)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -1005,7 +1099,7 @@ func BenchmarkParseTargetInfoRefs(b *testing.B) {
 func BenchmarkParseTargetUploadPack(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		got, err := parseTarget(http.MethodPost, "/https://github.com/octocat/hello-world.git/git-upload-pack", "", false, false, false, false)
+		got, err := parseTarget(http.MethodPost, "/https://github.com/octocat/hello-world.git/git-upload-pack", "", false, false, false, false, false)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -1016,7 +1110,7 @@ func BenchmarkParseTargetUploadPack(b *testing.B) {
 func BenchmarkParseTargetArchiveDisabled(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world/archive/refs/heads/main.tar.gz", "", false, false, false, false)
+		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world/archive/refs/heads/main.tar.gz", "", false, false, false, false, false)
 		if err == nil {
 			b.Fatalf("expected error, got %+v", got)
 		}
