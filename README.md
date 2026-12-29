@@ -44,6 +44,7 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 | 公开 Archive 源码包下载 | `ENABLE_ARCHIVE_DOWNLOAD` | `false` | 放行 `GET`/`HEAD`（`.tar.gz`/`.zip`），最多 2 跳跟随至 `codeload.github.com`，零凭据透传 |
 | 只读 Git LFS 拉取 | `ENABLE_LFS` | `false` | 放行 LFS batch 下载并改写 `href` 至中继，流式代理白名单对象存储下载（零存储凭据透传） |
 | 公开 Release/Tag 元数据 API | `ENABLE_RELEASE_METADATA` | `false` | 放行 `GET`/`HEAD` 查询 `api.github.com` 5 个只读 Release/Tag 端点（`4 MiB` 上限，零凭据透传，支持 `304` 条件缓存） |
+| 根路径纯文本用法与能力页 | `ENABLE_LANDING_PAGE` | `true` | 在 `GET /` 返回 `text/plain` 用法模板与当前实例已开启的能力清单；设为 `false` 时返回 `400` |
 
 ## 工作原理
 
