@@ -47,8 +47,22 @@ case "\${1:-}" in
     exit 0
     ;;
   healthcheck)
+    hc_attempt=1
+    if [[ -n "\${STUB_HC_LOG:-}" ]]; then
+      echo "healthcheck" >> "\$STUB_HC_LOG"
+      hc_attempt="\$(wc -l < "\$STUB_HC_LOG" | tr -d ' ')"
+    fi
+    if [[ -n "\${STUB_HC_PASS_AFTER:-}" ]] && (( hc_attempt >= STUB_HC_PASS_AFTER )); then
+      exit 0
+    fi
     if [[ "${hc_mode}" == "pass" ]]; then
       exit 0
+    fi
+    if [[ -n "\${STUB_HC_STDOUT:-}" ]]; then
+      printf '%s\n' "\$STUB_HC_STDOUT"
+    fi
+    if [[ -n "\${STUB_HC_STDERR:-}" ]]; then
+      printf '%s\n' "\$STUB_HC_STDERR" >&2
     fi
     exit 1
     ;;
@@ -78,6 +92,15 @@ case "${1:-}" in
     exit 0
     ;;
   is-active)
+    if [[ -n "${STUB_SYSTEMCTL_STATE:-}" ]]; then
+      if [[ "${2:-}" != "--quiet" ]]; then
+        echo "$STUB_SYSTEMCTL_STATE"
+      fi
+      if [[ "$STUB_SYSTEMCTL_STATE" == "active" ]]; then
+        exit 0
+      fi
+      exit 3
+    fi
     if [[ "${STUB_SYSTEMCTL_ACTIVE:-1}" == "1" ]]; then
       if [[ "${2:-}" != "--quiet" ]]; then
         echo "active"
@@ -1806,6 +1829,207 @@ test_upgrade_with_ops_flag_validation() {
   fi
 }
 
+test_status_surfaces_healthcheck_stderr() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "fail"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+EOF
+
+  local curl_stub="${dir}/stubs/curl_metrics"
+  make_stub_curl_metrics "$curl_stub" 1 0 0 10
+
+  # 1. Multi-line stderr with CRLF, extra whitespace, and trailing blank line collapses to last non-empty line; stdout is ignored
+  local err_msg=$'first warning line\n  healthcheck:\tdial tcp 127.0.0.1:8080:   connect: connection refused  \r\n   \n'
+  local out=""
+  if out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_ENV_FILE="$envf" \
+    STUB_HC_STDOUT="ignored stdout noise" \
+    STUB_HC_STDERR="$err_msg" \
+    run_ops "$dir" status --skip-caddy-check --bin "$bin" --env-file "$envf" 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] gitrelay healthcheck (127\.0\.0\.1:8080): failed (healthcheck: dial tcp 127\.0\.0\.1:8080: connect: connection refused)$' <<< "$out"
+  if grep -q 'ignored stdout noise' <<< "$out"; then
+    return 1
+  fi
+
+  # 2. Empty healthcheck stderr keeps exact generic failure line
+  out=""
+  if out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" status --skip-caddy-check --bin "$bin" --env-file "$envf" 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] gitrelay healthcheck (127\.0\.0\.1:8080): failed$' <<< "$out"
+}
+
+test_wait_healthy_exhaustion_stderr_and_journal_tail() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "fail"
+
+  local jfile="${dir}/journal.out"
+  cat > "$jfile" <<'EOF'
+{"level":"INFO","msg":"line 1 old"}
+{"level":"INFO","msg":"line 2 old"}
+{"level":"ERROR","msg":"line 3 startup error"}
+{"level":"ERROR","msg":"line 4 bind error"}
+{"level":"ERROR","msg":"line 5 retry"}
+{"level":"ERROR","msg":"line 6 config"}
+{"level":"ERROR","msg":"line 7 service stopped"}
+EOF
+
+  # 1. Exhaustion surfaces last stderr line, passes --since to journalctl, and bounds journalctl tail to last 5 lines
+  local err_out=""
+  if err_out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    STUB_HC_LOG="${dir}/hc.log" \
+    STUB_HC_STDERR="healthcheck: status 503 Service Unavailable" \
+    STUB_JOURNAL_FILE="$jfile" \
+    STUB_JOURNAL_LOG="${dir}/journal.args" \
+    HEALTHCHECK_ATTEMPTS=3 \
+    HEALTHCHECK_INTERVAL=0 \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --no-rollback v0.2.0 2>&1
+  )"; then
+    return 1
+  fi
+  local hc_count
+  hc_count="$(wc -l < "${dir}/hc.log" | tr -d ' ')"
+  [[ "$hc_count" == "3" ]]
+  grep -q 'error: gitrelay healthcheck (127\.0\.0\.1:8080) failed after 3 attempts: healthcheck: status 503 Service Unavailable' <<< "$err_out"
+  grep -q 'recent gitrelay journalctl output:' <<< "$err_out"
+  grep -q 'line 3 startup error' <<< "$err_out"
+  grep -q 'line 7 service stopped' <<< "$err_out"
+  if grep -q 'line 2 old' <<< "$err_out"; then
+    return 1
+  fi
+  grep -q -- '--since ' "${dir}/journal.args"
+
+  # 2. Missing journalctl and empty stderr do not fail under set -euo pipefail
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  err_out=""
+  if err_out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    JOURNALCTL_BIN="${dir}/nonexistent-journalctl" \
+    HEALTHCHECK_ATTEMPTS=2 \
+    HEALTHCHECK_INTERVAL=0 \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --no-rollback v0.2.0 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^error: gitrelay healthcheck (127\.0\.0\.1:8080) failed after 2 attempts$' <<< "$err_out"
+  if grep -q 'recent gitrelay journalctl output:' <<< "$err_out"; then
+    return 1
+  fi
+}
+
+test_wait_healthy_breaks_early_on_failed_state() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "fail"
+
+  local jfile="${dir}/journal.out"
+  cat > "$jfile" <<'EOF'
+{"level":"ERROR","msg":"service stopped","error":"ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true"}
+EOF
+
+  local err_out=""
+  if err_out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    STUB_SYSTEMCTL_STATE="failed" \
+    STUB_HC_LOG="${dir}/hc.log" \
+    STUB_HC_STDERR="healthcheck: dial tcp 127.0.0.1:8080: connect: connection refused" \
+    STUB_JOURNAL_FILE="$jfile" \
+    HEALTHCHECK_ATTEMPTS=5 \
+    HEALTHCHECK_INTERVAL=0 \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --no-rollback v0.2.0 2>&1
+  )"; then
+    return 1
+  fi
+  local hc_count
+  hc_count="$(wc -l < "${dir}/hc.log" | tr -d ' ')"
+  [[ "$hc_count" == "1" ]]
+  grep -q 'error: gitrelay service entered failed state after 1 healthcheck attempt(s) (127\.0\.0\.1:8080): healthcheck: dial tcp 127\.0\.0\.1:8080: connect: connection refused' <<< "$err_out"
+  grep -q 'ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true' <<< "$err_out"
+}
+
+test_wait_healthy_continues_polling_on_activating_state() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "fail"
+
+  # 1. Persistent activating state does NOT break early; polls all 4 attempts
+  local err_out=""
+  if err_out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    STUB_SYSTEMCTL_STATE="activating" \
+    STUB_HC_LOG="${dir}/hc_exhaust.log" \
+    STUB_HC_STDERR="healthcheck: dial tcp 127.0.0.1:8080: connect: connection refused" \
+    HEALTHCHECK_ATTEMPTS=4 \
+    HEALTHCHECK_INTERVAL=0 \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --no-rollback v0.2.0 2>&1
+  )"; then
+    return 1
+  fi
+  local hc_count
+  hc_count="$(wc -l < "${dir}/hc_exhaust.log" | tr -d ' ')"
+  [[ "$hc_count" == "4" ]]
+  grep -q 'error: gitrelay healthcheck (127\.0\.0\.1:8080) failed after 4 attempts: healthcheck: dial tcp 127\.0\.0\.1:8080: connect: connection refused' <<< "$err_out"
+
+  # 2. Transient activating state that recovers on attempt 3 succeeds
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local systemctl_recover="${dir}/stubs/systemctl_recover"
+  cat > "$systemctl_recover" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  restart)
+    exit 0
+    ;;
+  is-active)
+    if [[ "${2:-}" == "--quiet" ]]; then
+      exit 0
+    fi
+    echo "activating"
+    exit 3
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+  chmod 0755 "$systemctl_recover"
+
+  local ok_out=""
+  ok_out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    SYSTEMCTL_BIN="$systemctl_recover" \
+    STUB_HC_LOG="${dir}/hc_recover.log" \
+    STUB_HC_PASS_AFTER=3 \
+    STUB_HC_STDERR="healthcheck: dial tcp 127.0.0.1:8080: connect: connection refused" \
+    HEALTHCHECK_ATTEMPTS=5 \
+    HEALTHCHECK_INTERVAL=0 \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --no-rollback v0.2.0
+  )"
+  hc_count="$(wc -l < "${dir}/hc_recover.log" | tr -d ' ')"
+  [[ "$hc_count" == "3" ]]
+  grep -q '^upgraded: .* (gitrelay v0\.2\.0 ' <<< "$ok_out"
+}
+
 run_test "help documents new commands and flags" test_help_output
 run_test "upgrade succeeds on x86_64/amd64 with backup and atomic swap" test_upgrade_success_amd64
 run_test "upgrade succeeds on aarch64/arm64" test_upgrade_success_arm64
@@ -1844,6 +2068,10 @@ run_test "upgrade --with-ops rejects archive path traversal entries before extra
 run_test "upgrade --with-ops skips ops.sh update when binary upgrade fails" test_upgrade_with_ops_skips_ops_on_binary_failure
 run_test "default binary-only upgrade skips ops bundle download and prints --with-ops hint" test_upgrade_default_binary_only_and_hint
 run_test "upgrade --with-ops flags are validated on upgrade and rejected on other subcommands" test_upgrade_with_ops_flag_validation
+run_test "status surfaces collapsed healthcheck stderr and preserves empty-stderr fallback" test_status_surfaces_healthcheck_stderr
+run_test "wait_for_gitrelay_healthy surfaces stderr and bounded journalctl tail on exhaustion" test_wait_healthy_exhaustion_stderr_and_journal_tail
+run_test "wait_for_gitrelay_healthy breaks early on systemd failed state" test_wait_healthy_breaks_early_on_failed_state
+run_test "wait_for_gitrelay_healthy continues polling on systemd activating state" test_wait_healthy_continues_polling_on_activating_state
 
 printf '\nResults: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 if (( TESTS_FAILED > 0 )); then

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,8 +22,9 @@ import (
 )
 
 const (
-	copyBufSize      = 32 << 10
-	gitFlushInterval = 50 * time.Millisecond
+	copyBufSize         = 32 << 10
+	gitFlushInterval    = 50 * time.Millisecond
+	lfsBatchReadTimeout = 10 * time.Second
 )
 
 var copyBufPool = sync.Pool{
@@ -33,9 +35,10 @@ var copyBufPool = sync.Pool{
 }
 
 type handlerOptions struct {
-	Client *http.Client
-	Logger *slog.Logger
-	Now    func() time.Time
+	Client              *http.Client
+	Logger              *slog.Logger
+	Now                 func() time.Time
+	LFSBatchReadTimeout time.Duration
 }
 
 type counters struct {
@@ -57,16 +60,17 @@ type counters struct {
 }
 
 type handler struct {
-	cfg     config
-	client  *http.Client
-	log     *slog.Logger
-	now     func() time.Time
-	started time.Time
-	slots   chan struct{}
-	stats   counters
-	mu      sync.Mutex
-	tokens  float64
-	last    time.Time
+	cfg                 config
+	client              *http.Client
+	log                 *slog.Logger
+	now                 func() time.Time
+	lfsBatchReadTimeout time.Duration
+	started             time.Time
+	slots               chan struct{}
+	stats               counters
+	mu                  sync.Mutex
+	tokens              float64
+	last                time.Time
 }
 
 func newHandler(cfg config, opts handlerOptions) *handler {
@@ -78,16 +82,21 @@ func newHandler(cfg config, opts handlerOptions) *handler {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	readTimeout := opts.LFSBatchReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = lfsBatchReadTimeout
+	}
 	started := nowFn()
 	return &handler{
-		cfg:     cfg,
-		client:  opts.Client,
-		log:     log,
-		now:     nowFn,
-		started: started,
-		slots:   make(chan struct{}, cfg.Concurrency),
-		tokens:  float64(cfg.Burst),
-		last:    started,
+		cfg:                 cfg,
+		client:              opts.Client,
+		log:                 log,
+		now:                 nowFn,
+		lfsBatchReadTimeout: readTimeout,
+		started:             started,
+		slots:               make(chan struct{}, cfg.Concurrency),
+		tokens:              float64(cfg.Burst),
+		last:                started,
 	}
 }
 
@@ -247,6 +256,14 @@ func redirectErrorDetails(err error) (errorKind, message string, ok bool) {
 	}
 }
 
+func isReadTimeoutError(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	netErr, ok := errors.AsType[net.Error](err)
+	return ok && netErr.Timeout()
+}
+
 func writeTargetError(w http.ResponseWriter, action gitAction, msg string, status int) {
 	if action == actionLFSBatch {
 		writeLFSBatchError(w, msg, status)
@@ -323,15 +340,6 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		writeRateLimitError(w, r, "request rate exceeded")
 		return
 	}
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	default:
-		h.stats.rejectedConcurrency.Add(1)
-		errorKind = "concurrency_limited"
-		writeRateLimitError(w, r, "concurrent request limit exceeded")
-		return
-	}
 	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableLFS)
 	if err != nil {
 		if errors.Is(err, errFeatureDisabled) {
@@ -388,11 +396,22 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, lfsBatchMaxRequestBytes)}
+		rc := http.NewResponseController(w)
+		deadlineSet := rc.SetReadDeadline(h.now().Add(h.lfsBatchReadTimeout)) == nil
 		reqBody, readErr := io.ReadAll(reqCounter)
+		if readErr == nil && deadlineSet {
+			_ = rc.SetReadDeadline(time.Time{})
+		}
 		if readErr != nil {
 			if _, ok := errors.AsType[*http.MaxBytesError](readErr); ok {
 				errorKind = "body_too_large"
 				writeLFSBatchError(w, fmt.Sprintf("git lfs batch request body too large (limit: %s)", formatByteLimit(lfsBatchMaxRequestBytes)), http.StatusRequestEntityTooLarge)
+				return
+			}
+			if isReadTimeoutError(readErr) {
+				errorKind = "request_timeout"
+				w.Header().Set("Connection", "close")
+				writeLFSBatchError(w, "git lfs batch request body read timed out", http.StatusRequestTimeout)
 				return
 			}
 			if r.Context().Err() != nil {
@@ -434,6 +453,16 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, limit)}
 		body = reqCounter
 		bodyBytes = r.ContentLength
+	}
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	default:
+		h.stats.rejectedConcurrency.Add(1)
+		errorKind = "concurrency_limited"
+		w.Header().Set("Retry-After", "1")
+		writeTargetError(w, target.Action, "concurrent request limit exceeded", http.StatusTooManyRequests)
+		return
 	}
 	var resp *http.Response
 	if target.Action.isPublicDownload() {

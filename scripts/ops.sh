@@ -830,6 +830,32 @@ validate_loopback_listen_addr() {
   '
 }
 
+run_gitrelay_healthcheck() {
+  local listen_addr="$1"
+  local raw_err=""
+  local rc=0
+  if raw_err="$(LISTEN_ADDR="$listen_addr" "$BIN_PATH" healthcheck 2>&1 >/dev/null)"; then
+    return 0
+  else
+    rc=$?
+  fi
+  if [[ -n "$raw_err" ]]; then
+    awk '
+      {
+        sub(/\r$/, "")
+        gsub(/[ \t\r]+/, " ")
+        sub(/^ /, "")
+        sub(/ $/, "")
+        if ($0 != "") last = $0
+      }
+      END {
+        if (last != "") printf "%s", last
+      }
+    ' <<< "$raw_err"
+  fi
+  return "$rc"
+}
+
 check_systemd_unit() {
   local unit="$1"
   local state
@@ -909,11 +935,18 @@ cmd_status() {
     if [[ ! -x "$BIN_PATH" ]]; then
       printf '[FAIL] gitrelay healthcheck: binary missing or not executable at %s\n' "$BIN_PATH"
       fail_count=$((fail_count + 1))
-    elif LISTEN_ADDR="$listen_addr" "$BIN_PATH" healthcheck >/dev/null 2>&1; then
-      printf '[OK] gitrelay healthcheck (%s): passed\n' "$listen_addr"
     else
-      printf '[FAIL] gitrelay healthcheck (%s): failed\n' "$listen_addr"
-      fail_count=$((fail_count + 1))
+      local hc_err=""
+      if hc_err="$(run_gitrelay_healthcheck "$listen_addr")"; then
+        printf '[OK] gitrelay healthcheck (%s): passed\n' "$listen_addr"
+      else
+        if [[ -n "$hc_err" ]]; then
+          printf '[FAIL] gitrelay healthcheck (%s): failed (%s)\n' "$listen_addr" "$hc_err"
+        else
+          printf '[FAIL] gitrelay healthcheck (%s): failed\n' "$listen_addr"
+        fi
+        fail_count=$((fail_count + 1))
+      fi
     fi
 
     local metrics_url="http://${listen_addr}/metrics"
@@ -1022,8 +1055,52 @@ resolve_validated_listen_addr() {
   printf '%s' "$listen_addr"
 }
 
+print_gitrelay_journal_tail() {
+  local since_ts="${1:-}"
+  if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
+    return 0
+  fi
+
+  local j_args=(-u gitrelay -n 5 --no-pager -o cat)
+  if [[ -n "$since_ts" ]]; then
+    j_args+=(--since "$since_ts")
+  fi
+
+  local j_out=""
+  if ! j_out="$("$JOURNALCTL_CMD" "${j_args[@]}" 2>/dev/null)"; then
+    return 0
+  fi
+
+  if [[ -z "$j_out" ]]; then
+    return 0
+  fi
+
+  local j_tail=""
+  j_tail="$(awk '
+    {
+      sub(/\r$/, "")
+      if ($0 ~ /[^ \t]/) {
+        lines[++n] = $0
+      }
+    }
+    END {
+      start = n - 4
+      if (start < 1) start = 1
+      for (i = start; i <= n; i++) {
+        print "  " lines[i]
+      }
+    }
+  ' <<< "$j_out")"
+
+  if [[ -n "$j_tail" ]]; then
+    echo "recent gitrelay journalctl output:" >&2
+    printf '%s\n' "$j_tail" >&2
+  fi
+}
+
 wait_for_gitrelay_healthy() {
   local listen_addr="$1"
+  local since_ts="${2:-}"
   local attempts="$HC_ATTEMPTS"
   local interval="$HC_INTERVAL"
   if [[ ! "$attempts" =~ ^[0-9]+$ ]] || (( 10#$attempts <= 0 )); then
@@ -1031,23 +1108,50 @@ wait_for_gitrelay_healthy() {
   fi
 
   local ok=0
+  local unit_failed=0
+  local last_hc_err=""
+  local hc_err=""
+  local unit_state=""
+  local attempt_count=0
   local i
   for (( i = 1; i <= 10#$attempts; i++ )); do
-    if LISTEN_ADDR="$listen_addr" "$BIN_PATH" healthcheck >/dev/null 2>&1; then
+    attempt_count="$i"
+    hc_err=""
+    if hc_err="$(run_gitrelay_healthcheck "$listen_addr")"; then
       ok=1
       break
     fi
+    if [[ -n "$hc_err" ]]; then
+      last_hc_err="$hc_err"
+    fi
+
+    unit_state="$("$SYSTEMCTL_CMD" is-active gitrelay 2>/dev/null || true)"
+    if [[ "$unit_state" == "failed" ]]; then
+      unit_failed=1
+      break
+    fi
+
     if (( i < 10#$attempts )); then
       sleep "$interval"
     fi
   done
 
   if (( ok != 1 )); then
-    echo "error: gitrelay healthcheck (${listen_addr}) failed after ${attempts} attempts" >&2
+    local detail=""
+    if [[ -n "$last_hc_err" ]]; then
+      detail=": ${last_hc_err}"
+    fi
+    if (( unit_failed == 1 )); then
+      echo "error: gitrelay service entered failed state after ${attempt_count} healthcheck attempt(s) (${listen_addr})${detail}" >&2
+    else
+      echo "error: gitrelay healthcheck (${listen_addr}) failed after ${attempts} attempts${detail}" >&2
+    fi
+    print_gitrelay_journal_tail "$since_ts"
     return 1
   fi
   if ! "$SYSTEMCTL_CMD" is-active --quiet gitrelay; then
     echo "error: gitrelay service is not active after restart" >&2
+    print_gitrelay_journal_tail "$since_ts"
     return 1
   fi
   return 0
@@ -1056,13 +1160,15 @@ wait_for_gitrelay_healthy() {
 restart_gitrelay_and_wait() {
   local listen_addr="$1"
   local restart_err="${2:-}"
+  local restart_since
+  restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
   if ! "$SYSTEMCTL_CMD" restart gitrelay; then
     if [[ -n "$restart_err" ]]; then
       echo "$restart_err" >&2
     fi
     return 1
   fi
-  wait_for_gitrelay_healthy "$listen_addr"
+  wait_for_gitrelay_healthy "$listen_addr" "$restart_since"
 }
 
 atomic_install_file() {

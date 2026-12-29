@@ -55,18 +55,18 @@ git config core.hooksPath .githooks
 
 - `./scripts/check.sh --fast`：执行 `gofmt -l .`（失败时输出 `gofmt -d .`）、`go vet ./...`、`bash -n`（`scripts/*.sh` 与 `.githooks/*`），对应 `test` 与 `build` job 中的快速静态检查。
 - `./scripts/check.sh`：在上述快速检查基础上继续执行 `go test -race -count=1 ./...`、`./scripts/test-ops.sh`、`./scripts/test-verify-e2e.sh` 与 Linux 静态构建，覆盖 `test` 与 `build` job 的核心验证。
-- 额外 CI 静态检查：`shellcheck scripts/*.sh`、`actionlint`（`build` job）以及 `govulncheck`（`vulncheck` job）。
+- 额外 CI 静态检查：`shellcheck scripts/*.sh .githooks/*`、`actionlint`（`build` job）以及 `govulncheck`（`vulncheck` job）。
 
 ### 单元测试、竞态检测与静态构建
 
-如需分步手动执行各项本地校验（格式与 `gofmt` 不一致时，`gofmt -d .` 把 diff 打到标准输出）：
+如需分步手动执行各项本地校验（`test -z "$(gofmt -l .)"` 在存在未格式化文件时返回非零退出码；执行 `./scripts/check.sh --fast` 会在格式不一致时输出完整 `gofmt -d .` diff 并返回非零退出码）：
 
 ```sh
-gofmt -d .
+test -z "$(gofmt -l .)"
 go vet ./...
 go test -race -count=1 ./...
-bash -n scripts/*.sh
-shellcheck scripts/*.sh
+for script in scripts/*.sh .githooks/*; do if [ -f "$script" ]; then bash -n "$script"; fi; done
+shellcheck scripts/*.sh .githooks/*
 ./scripts/test-ops.sh
 ./scripts/test-verify-e2e.sh
 go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
