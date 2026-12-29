@@ -21,7 +21,7 @@ apt-get install -y caddy
 
 先选择以下任一方式将 `gitrelay` 二进制安装到 `/usr/local/bin/gitrelay`：
 
-- **无 Go 环境（推荐）**：直接从 GitHub Release 下载并校验当前架构的预编译二进制（不重启尚不存在的服务）：
+- **无 Go 环境（推荐）**：直接从 GitHub Release 下载并校验当前架构的预编译二进制与运维工具包 `gitrelay-ops.tar.gz`（含 `scripts/ops.sh` 与全部 `deploy/*` 模板，无需 `git clone` 或安装 Go）：
 
 ```sh
 (
@@ -33,24 +33,33 @@ apt-get install -y caddy
     *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
   esac
   BIN="gitrelay-linux-${ARCH}"
+  OPS_BUNDLE="gitrelay-ops.tar.gz"
   BASE_URL="https://github.com/staryxchen/gitrelay/releases/download/${VERSION}"
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "${TMP_DIR}"' EXIT
 
   curl -fsSL -o "${TMP_DIR}/${BIN}" "${BASE_URL}/${BIN}"
+  curl -fsSL -o "${TMP_DIR}/${OPS_BUNDLE}" "${BASE_URL}/${OPS_BUNDLE}"
   curl -fsSL -o "${TMP_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
 
-  # 优先用 gh 校验 SLSA 来源；无 gh 时用 SHA256SUMS 校验当前架构单条记录
-  gh attestation verify "${TMP_DIR}/${BIN}" --repo staryxchen/gitrelay || (
-    cd "${TMP_DIR}" &&
-    awk -v bin="${BIN}" '$2 == bin || $2 == "*" bin { line = $0; n++ } END { if (n == 1) print line; else exit 1 }' SHA256SUMS | sha256sum -c -
-  )
+  # 优先用 gh 校验 SLSA 来源；无 gh 时用 SHA256SUMS 逐项校验单条记录
+  for ASSET in "${BIN}" "${OPS_BUNDLE}"; do
+    gh attestation verify "${TMP_DIR}/${ASSET}" --repo staryxchen/gitrelay || (
+      cd "${TMP_DIR}" &&
+      awk -v asset="${ASSET}" '$2 == asset || $2 == "*" asset { line = $0; n++ } END { if (n == 1) print line; else exit 1 }' SHA256SUMS | sha256sum -c -
+    )
+  done
 
   chmod 0755 "${TMP_DIR}/${BIN}"
   "${TMP_DIR}/${BIN}" --version
   install -m 0755 "${TMP_DIR}/${BIN}" /usr/local/bin/gitrelay
+
+  mkdir -p /opt/gitrelay
+  tar -xzf "${TMP_DIR}/${OPS_BUNDLE}" -C /opt/gitrelay
 )
 ```
+
+解压后 `/opt/gitrelay/scripts/ops.sh`（可执行）与 `/opt/gitrelay/deploy/` 下的四个配置模板（`gitrelay.service`、`gitrelay.env.example`、`gitrelay.caddy`、`gitrelay.nginx.conf`）即已就绪；后续步骤可在 `/opt/gitrelay` 目录中直接执行 `./scripts/ops.sh` 与引用 `deploy/*`。
 
 - **本地源码编译**：先在本地按 [AGENTS.md](../AGENTS.md) 编译出 `bin/gitrelay`，上传到 Linux 服务器后执行：
 
@@ -58,10 +67,10 @@ apt-get install -y caddy
 install -m 0755 gitrelay /usr/local/bin/gitrelay
 ```
 
-随后将 `deploy/gitrelay.service` 上传到服务器，安装并启动 `systemd` 服务：
+随后安装并启动 `systemd` 服务（无 Go 安装位于 `/opt/gitrelay/deploy/gitrelay.service`，源码仓库位于 `deploy/gitrelay.service`）：
 
 ```sh
-install -m 0644 gitrelay.service /etc/systemd/system/gitrelay.service
+install -m 0644 /opt/gitrelay/deploy/gitrelay.service /etc/systemd/system/gitrelay.service
 systemctl daemon-reload
 systemctl enable --now gitrelay
 systemctl status gitrelay --no-pager
@@ -175,16 +184,22 @@ journalctl --disk-usage
 无 Go 环境的 Linux 服务器推荐直接使用 `scripts/ops.sh` 完成原地升级与回滚：
 
 ```sh
-# 升级到正式版本或每日构建
+# 默认仅升级二进制（保持向后兼容；若 Release 包含 gitrelay-ops.tar.gz 会提示 --with-ops）
 ./scripts/ops.sh upgrade v0.2.0
 ./scripts/ops.sh upgrade nightly
+
+# 升级二进制并同步更新 ops.sh（可选通过 --templates-dir 暂存新版 deploy/* 参考模板）
+./scripts/ops.sh upgrade --with-ops v0.2.0
+./scripts/ops.sh upgrade --with-ops --templates-dir /opt/gitrelay/deploy-latest v0.2.0
 
 # 如需回滚到升级前自动备份的 /usr/local/bin/gitrelay.bak
 ./scripts/ops.sh rollback
 ```
 
-- `upgrade` 会自动映射当前架构（`x86_64` → `amd64`、`aarch64` → `arm64`），下载 `gitrelay-linux-<arch>` 与 `SHA256SUMS` 到临时目录并校验单条匹配摘要，对新二进制预检 `--version`，将旧二进制备份为 `/usr/local/bin/gitrelay.bak`，通过同文件系统 `install` + `mv -f` 原子替换（避免运行中进程触发 `ETXTBSY`），重启 `gitrelay` 并按 `/etc/gitrelay/gitrelay.env` 中的回环 `LISTEN_ADDR` 最多轮询 20 次 `healthcheck` 与 `systemctl is-active`。
+- `upgrade` 默认只下载 `gitrelay-linux-<arch>` 与 `SHA256SUMS` 并校验单条匹配摘要，对新二进制预检 `--version`，将旧二进制备份为 `/usr/local/bin/gitrelay.bak`，通过同文件系统 `install` + `mv -f` 原子替换（避免运行中进程触发 `ETXTBSY`），重启 `gitrelay` 并按 `/etc/gitrelay/gitrelay.env` 中的回环 `LISTEN_ADDR` 最多轮询 20 次 `healthcheck` 与 `systemctl is-active`。
 - 若重启或健康检查失败，默认自动原子回滚到 `/usr/local/bin/gitrelay.bak` 并重新拉起服务，随后以非 `0` 退出码返回（传入 `--no-rollback` 可关闭自动回滚）。路径与下载地址可通过 `--bin`、`--env-file`、`--base-url` 覆盖。
+- 传入 `--with-ops` 时，在二进制升级与健康检查成功后，继续下载并校验 `gitrelay-ops.tar.gz` 的单条 `SHA256SUMS` 摘要，拒绝含绝对路径或 `..` 路径穿越的归档条目，解压 `scripts/ops.sh` 到临时目录并用 `bash -n` 校验语法，将旧脚本备份为 `<ops_path>.bak` 后原子替换（目标路径默认取当前脚本真实路径，可通过 `--ops-path PATH` 或环境变量 `OPS_SCRIPT_PATH` 覆盖）。
+- `--with-ops` 绝不覆盖 `/etc/systemd/system/`、`/etc/gitrelay/`、`/etc/caddy/` 或 `/etc/nginx/` 中的线上配置；如需查看新版参考模板，可附加 `--templates-dir DIR` 将新版 `deploy/*` 暂存到独立目录手工比对。
 - `rollback` 从 `/usr/local/bin/gitrelay.bak` 原子恢复二进制，重启服务并校验 `healthcheck` 与 `systemctl is-active`。
 
 ### 4.1 手工步骤（无 ops.sh 或需 `gh attestation` 校验时）

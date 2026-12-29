@@ -8,7 +8,7 @@ usage:
   ops.sh allow-add [--caddyfile PATH] [--site DOMAIN] [--restart] <IP_OR_CIDR>
   ops.sh allow-remove [--caddyfile PATH] [--site DOMAIN] [--restart] <IP_OR_CIDR>
   ops.sh status [--caddyfile PATH] [--site DOMAIN] [--env-file PATH] [--bin PATH] [--lines N] [--skip-caddy-check]
-  ops.sh upgrade [--bin PATH] [--env-file PATH] [--base-url URL] [--no-rollback] <VERSION>
+  ops.sh upgrade [--bin PATH] [--env-file PATH] [--base-url URL] [--no-rollback] [--with-ops] [--ops-path PATH] [--templates-dir DIR] <VERSION>
   ops.sh rollback [--bin PATH] [--env-file PATH]
   ops.sh feature list [--env-file PATH] [--skip-caddy-check]
   ops.sh feature enable [--env-file PATH] [--bin PATH] [--caddyfile PATH] [--push-max-bytes BYTES] [--with-auth-passthrough] [--skip-caddy-check] <NAME>
@@ -29,6 +29,7 @@ Environment overrides:
   RELAY_SITE            Target site block name if Caddyfile has multiple allowlists
   GITRELAY_ENV_FILE     Path to gitrelay env file (default: /etc/gitrelay/gitrelay.env)
   GITRELAY_BIN          Path to gitrelay binary (default: /usr/local/bin/gitrelay)
+  OPS_SCRIPT_PATH       Path to ops.sh updated by --with-ops (default: current script path)
   CADDY_BIN             Caddy binary (default: caddy or /usr/local/bin/caddy)
   SYSTEMCTL_BIN         systemctl binary (default: systemctl)
   JOURNALCTL_BIN        journalctl binary (default: journalctl)
@@ -37,6 +38,8 @@ Environment overrides:
   SHA256SUM_BIN         sha256sum binary (default: sha256sum)
   UNAME_BIN             uname binary (default: uname)
   INSTALL_BIN           install binary (default: install)
+  TAR_BIN               tar binary (default: tar)
+  BASH_BIN              bash binary (default: bash)
   FLOCK_BIN             flock binary (default: flock)
   HEALTHCHECK_ATTEMPTS  Healthcheck poll attempts after restart (default: 20)
   HEALTHCHECK_INTERVAL  Seconds between healthcheck attempts (default: 0.5)
@@ -66,10 +69,19 @@ parse_bool_value() {
   esac
 }
 
+resolve_default_ops_path() {
+  local src="${BASH_SOURCE[0]}"
+  local dir base
+  dir="$(cd "$(dirname "$src")" && pwd -P)"
+  base="$(basename "$src")"
+  printf '%s/%s' "$dir" "$base"
+}
+
 CADDYFILE_PATH="${CADDYFILE:-/etc/caddy/Caddyfile}"
 SITE_NAME="${RELAY_SITE:-}"
 ENV_FILE="${GITRELAY_ENV_FILE:-/etc/gitrelay/gitrelay.env}"
 BIN_PATH="${GITRELAY_BIN:-/usr/local/bin/gitrelay}"
+OPS_PATH_ENV="${OPS_SCRIPT_PATH:-}"
 CADDY_CMD="$(resolve_caddy_bin)"
 SYSTEMCTL_CMD="${SYSTEMCTL_BIN:-systemctl}"
 JOURNALCTL_CMD="${JOURNALCTL_BIN:-journalctl}"
@@ -78,6 +90,8 @@ CURL_CMD="${CURL_BIN:-curl}"
 SHA256SUM_CMD="${SHA256SUM_BIN:-sha256sum}"
 UNAME_CMD="${UNAME_BIN:-uname}"
 INSTALL_CMD="${INSTALL_BIN:-install}"
+TAR_CMD="${TAR_BIN:-tar}"
+BASH_CMD="${BASH_BIN:-bash}"
 FLOCK_CMD="${FLOCK_BIN:-flock}"
 HC_ATTEMPTS="${HEALTHCHECK_ATTEMPTS:-20}"
 HC_INTERVAL="${HEALTHCHECK_INTERVAL:-0.5}"
@@ -1157,15 +1171,16 @@ restart_gitrelay_and_wait() {
   wait_for_gitrelay_healthy "$listen_addr" "$restart_since"
 }
 
-atomic_install_bin() {
+atomic_install_file() {
   local src="$1"
   local dst="$2"
+  local mode="$3"
   local dst_dir
   dst_dir="$(dirname "$dst")"
   mkdir -p "$dst_dir"
   local tmp_dst
   tmp_dst="$(mktemp "${dst}.tmp.XXXXXX")"
-  if ! "$INSTALL_CMD" -m 0755 "$src" "$tmp_dst"; then
+  if ! "$INSTALL_CMD" -m "$mode" "$src" "$tmp_dst"; then
     rm -f "$tmp_dst"
     return 1
   fi
@@ -1176,14 +1191,237 @@ atomic_install_bin() {
   return 0
 }
 
+atomic_install_bin() {
+  atomic_install_file "$1" "$2" 0755
+}
+
+resolve_canonical_path() {
+  local raw="$1"
+  local resolved=""
+  if command -v realpath >/dev/null 2>&1 && resolved="$(realpath -m -- "$raw" 2>/dev/null)"; then
+    printf '%s' "$resolved"
+    return 0
+  fi
+  local probe="$raw"
+  local suffix=""
+  while [[ ! -e "$probe" && "$probe" != "/" && "$probe" != "." ]]; do
+    local base
+    base="$(basename "$probe")"
+    if [[ -n "$suffix" ]]; then
+      suffix="${base}/${suffix}"
+    else
+      suffix="$base"
+    fi
+    probe="$(dirname "$probe")"
+  done
+  local resolved_base
+  if [[ -d "$probe" ]]; then
+    resolved_base="$(cd "$probe" && pwd -P)"
+  else
+    local parent
+    parent="$(cd "$(dirname "$probe")" && pwd -P)"
+    resolved_base="${parent%/}/$(basename "$probe")"
+  fi
+  if [[ -n "$suffix" ]]; then
+    printf '%s/%s' "${resolved_base%/}" "$suffix"
+  else
+    printf '%s' "$resolved_base"
+  fi
+}
+
+validate_templates_dir() {
+  local dir="$1"
+  if [[ -z "$dir" ]]; then
+    echo "error: --templates-dir requires a non-empty directory path" >&2
+    return 1
+  fi
+  if [[ "$dir" == ".." || "$dir" == "../"* || "$dir" == *"/.." || "$dir" == *"/../"* ]]; then
+    echo "error: --templates-dir must not contain '..' path components: '${dir}'" >&2
+    return 1
+  fi
+  local resolved
+  if ! resolved="$(resolve_canonical_path "$dir")"; then
+    echo "error: unable to resolve --templates-dir '${dir}'" >&2
+    return 1
+  fi
+  local protected
+  for protected in /etc/systemd/system /etc/gitrelay /etc/caddy /etc/nginx; do
+    if [[ "$resolved" == "$protected" || "$resolved" == "${protected}/"* ]]; then
+      echo "error: --templates-dir refuses to write into protected live directory '${protected}'" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+maybe_print_ops_bundle_hint() {
+  local sums_file="$1"
+  if awk '
+    $2 == "gitrelay-ops.tar.gz" || $2 == "*gitrelay-ops.tar.gz" { n++ }
+    END { exit (n == 1 ? 0 : 1) }
+  ' "$sums_file"; then
+    printf 'hint: release includes gitrelay-ops.tar.gz; re-run with --with-ops to also update ops.sh\n'
+  fi
+}
+
+validate_ops_archive_entries() {
+  local archive_path="$1"
+  local entries
+  if ! entries="$("$TAR_CMD" -tzf "$archive_path" 2>&1)"; then
+    echo "error: failed to inspect ops bundle archive: ${entries}" >&2
+    return 1
+  fi
+  if [[ -z "$entries" ]]; then
+    echo "error: ops bundle archive is empty" >&2
+    return 1
+  fi
+  local has_ops=false
+  local entry
+  while IFS= read -r entry; do
+    if [[ -z "$entry" ]]; then
+      continue
+    fi
+    if [[ "$entry" == /* || "$entry" == *\\* || "$entry" == ".." || "$entry" == "../"* || "$entry" == *"/.." || "$entry" == *"/../"* ]]; then
+      echo "error: unsafe path in ops bundle archive: '${entry}'" >&2
+      return 1
+    fi
+    if [[ "$entry" == "scripts/ops.sh" ]]; then
+      has_ops=true
+    fi
+  done <<< "$entries"
+  if [[ "$has_ops" != true ]]; then
+    echo "error: ops bundle archive does not contain scripts/ops.sh" >&2
+    return 1
+  fi
+  return 0
+}
+
+upgrade_ops_bundle() {
+  local tmp_dir="$1"
+  local base_url="$2"
+  local ops_path="$3"
+  local templates_dir="$4"
+  local ops_bundle="gitrelay-ops.tar.gz"
+
+  local ops_checksum_line
+  if ! ops_checksum_line="$(awk -v asset="$ops_bundle" '
+    $2 == asset || $2 == "*" asset { line = $0; n++ }
+    END { if (n == 1) print line; else exit 1 }
+  ' "${tmp_dir}/SHA256SUMS")"; then
+    echo "error: SHA256SUMS does not contain a unique entry for ${ops_bundle}" >&2
+    return 1
+  fi
+
+  if ! "$CURL_CMD" -fsSL -o "${tmp_dir}/${ops_bundle}" "${base_url}/${ops_bundle}"; then
+    echo "error: failed to download ${base_url}/${ops_bundle}" >&2
+    return 1
+  fi
+
+  if ! (cd "$tmp_dir" && printf '%s\n' "$ops_checksum_line" | "$SHA256SUM_CMD" -c - >/dev/null 2>&1); then
+    echo "error: SHA256 checksum verification failed for ${ops_bundle}" >&2
+    return 1
+  fi
+
+  if ! validate_ops_archive_entries "${tmp_dir}/${ops_bundle}"; then
+    return 1
+  fi
+
+  local extract_dir="${tmp_dir}/ops-extract"
+  mkdir -p "$extract_dir"
+  if ! "$TAR_CMD" -xzf "${tmp_dir}/${ops_bundle}" -C "$extract_dir"; then
+    echo "error: failed to extract ${ops_bundle}" >&2
+    return 1
+  fi
+
+  local staged_ops="${extract_dir}/scripts/ops.sh"
+  if [[ ! -f "$staged_ops" || -L "$staged_ops" ]]; then
+    echo "error: extracted scripts/ops.sh is missing or not a regular file" >&2
+    return 1
+  fi
+
+  local syntax_err=""
+  if ! syntax_err="$("$BASH_CMD" -n "$staged_ops" 2>&1)"; then
+    echo "error: syntax check failed for downloaded ops.sh: ${syntax_err}" >&2
+    return 1
+  fi
+
+  if [[ -f "$ops_path" && -x "$ops_path" ]] && cmp -s "$ops_path" "$staged_ops"; then
+    printf 'unchanged ops script: %s\n' "$ops_path"
+  else
+    local ops_backup="${ops_path}.bak"
+    local had_ops_backup=false
+    if [[ -f "$ops_path" ]]; then
+      if ! atomic_install_bin "$ops_path" "$ops_backup"; then
+        echo "error: failed to back up ${ops_path} to ${ops_backup}" >&2
+        return 1
+      fi
+      had_ops_backup=true
+    fi
+
+    if ! atomic_install_bin "$staged_ops" "$ops_path"; then
+      echo "error: failed to install new ops script to ${ops_path}" >&2
+      return 1
+    fi
+
+    if [[ "$had_ops_backup" == true ]]; then
+      printf 'upgraded ops script: %s (backup: %s)\n' "$ops_path" "$ops_backup"
+    else
+      printf 'upgraded ops script: %s\n' "$ops_path"
+    fi
+  fi
+
+  if [[ -n "$templates_dir" ]]; then
+    if ! validate_templates_dir "$templates_dir"; then
+      return 1
+    fi
+    shopt -s nullglob
+    local tpl_files=("${extract_dir}/deploy/"*)
+    shopt -u nullglob
+    local staged_count=0
+    local tpl
+    for tpl in "${tpl_files[@]}"; do
+      if [[ -f "$tpl" && ! -L "$tpl" ]]; then
+        local tpl_name
+        tpl_name="$(basename "$tpl")"
+        if ! atomic_install_file "$tpl" "${templates_dir}/${tpl_name}" 0644; then
+          echo "error: failed to stage template ${tpl_name} into ${templates_dir}" >&2
+          return 1
+        fi
+        staged_count=$((staged_count + 1))
+      fi
+    done
+    if (( staged_count == 0 )); then
+      echo "error: ops bundle archive contains no deploy templates to stage" >&2
+      return 1
+    fi
+    printf 'staged deploy templates: %s (%d files)\n' "$templates_dir" "$staged_count"
+  fi
+
+  return 0
+}
+
 cmd_upgrade() {
   local version="$1"
   local base_url="$2"
   local no_rollback="$3"
+  local with_ops="${4:-false}"
+  local ops_path="${5:-}"
+  local templates_dir="${6:-}"
 
   if [[ -z "$version" ]] || [[ "$version" =~ [[:space:]/\\] ]] || [[ "$version" == *".."* ]]; then
     echo "error: invalid version '${version}'" >&2
     return 1
+  fi
+
+  if [[ "$with_ops" == true ]]; then
+    if [[ -z "$ops_path" ]]; then
+      ops_path="$(resolve_default_ops_path)"
+    fi
+    if [[ -n "$templates_dir" ]]; then
+      if ! validate_templates_dir "$templates_dir"; then
+        return 1
+      fi
+    fi
   fi
 
   local listen_addr
@@ -1263,6 +1501,13 @@ cmd_upgrade() {
     local current_version=""
     if current_version="$(read_binary_version "$BIN_PATH")" && [[ "$current_version" == "$new_version" ]]; then
       printf 'unchanged: %s already at %s\n' "$BIN_PATH" "$new_version"
+      if [[ "$with_ops" == true ]]; then
+        if ! upgrade_ops_bundle "$tmp_dir" "$base_url" "$ops_path" "$templates_dir"; then
+          return 1
+        fi
+        return 0
+      fi
+      maybe_print_ops_bundle_hint "${tmp_dir}/SHA256SUMS"
       return 0
     fi
   fi
@@ -1307,6 +1552,13 @@ cmd_upgrade() {
   fi
 
   printf 'upgraded: %s (%s)\n' "$BIN_PATH" "$new_version"
+  if [[ "$with_ops" == true ]]; then
+    if ! upgrade_ops_bundle "$tmp_dir" "$base_url" "$ops_path" "$templates_dir"; then
+      return 1
+    fi
+    return 0
+  fi
+  maybe_print_ops_bundle_hint "${tmp_dir}/SHA256SUMS"
   return 0
 }
 
@@ -1835,6 +2087,11 @@ do_restart=false
 log_lines=200
 base_url=""
 no_rollback=false
+with_ops=false
+ops_path_cli=""
+ops_path_cli_set=false
+templates_dir=""
+templates_dir_set=false
 push_max_bytes=""
 with_auth_passthrough=false
 skip_caddy_check_cli=false
@@ -1895,6 +2152,28 @@ while (( $# > 0 )); do
       no_rollback=true
       shift
       ;;
+    --with-ops)
+      with_ops=true
+      shift
+      ;;
+    --ops-path)
+      if (( $# < 2 )); then
+        echo "error: --ops-path requires a path" >&2
+        exit 1
+      fi
+      ops_path_cli="$2"
+      ops_path_cli_set=true
+      shift 2
+      ;;
+    --templates-dir)
+      if (( $# < 2 )); then
+        echo "error: --templates-dir requires a directory path" >&2
+        exit 1
+      fi
+      templates_dir="$2"
+      templates_dir_set=true
+      shift 2
+      ;;
     --push-max-bytes)
       if (( $# < 2 )); then
         echo "error: --push-max-bytes requires a byte count" >&2
@@ -1940,6 +2219,10 @@ reject_upgrade_feature_flags() {
   fi
   if [[ "$no_rollback" == true ]]; then
     echo "error: --no-rollback is only valid with upgrade" >&2
+    exit 1
+  fi
+  if [[ "$with_ops" == true || "$ops_path_cli_set" == true || "$templates_dir_set" == true ]]; then
+    echo "error: --with-ops, --ops-path, and --templates-dir are only valid with upgrade" >&2
     exit 1
   fi
   if [[ -n "$push_max_bytes" ]]; then
@@ -2011,7 +2294,23 @@ case "$subcmd" in
       echo "error: upgrade requires exactly one <VERSION> argument" >&2
       exit 1
     fi
-    cmd_upgrade "${positional[0]}" "$base_url" "$no_rollback"
+    if [[ "$with_ops" != true && ( "$ops_path_cli_set" == true || "$templates_dir_set" == true ) ]]; then
+      echo "error: --ops-path and --templates-dir require --with-ops" >&2
+      exit 1
+    fi
+    if [[ "$ops_path_cli_set" == true && -z "$ops_path_cli" ]]; then
+      echo "error: --ops-path requires a non-empty path" >&2
+      exit 1
+    fi
+    if [[ "$templates_dir_set" == true && -z "$templates_dir" ]]; then
+      echo "error: --templates-dir requires a non-empty directory path" >&2
+      exit 1
+    fi
+    effective_ops_path="$OPS_PATH_ENV"
+    if [[ "$ops_path_cli_set" == true ]]; then
+      effective_ops_path="$ops_path_cli"
+    fi
+    cmd_upgrade "${positional[0]}" "$base_url" "$no_rollback" "$with_ops" "$effective_ops_path" "$templates_dir"
     ;;
   rollback)
     reject_upgrade_feature_flags
@@ -2026,8 +2325,8 @@ case "$subcmd" in
     cmd_rollback
     ;;
   feature)
-    if [[ "$do_restart" == true || -n "$base_url" || "$no_rollback" == true ]]; then
-      echo "error: --restart, --base-url, and --no-rollback are not valid with feature" >&2
+    if [[ "$do_restart" == true || -n "$base_url" || "$no_rollback" == true || "$with_ops" == true || "$ops_path_cli_set" == true || "$templates_dir_set" == true ]]; then
+      echo "error: --restart and upgrade flags are not valid with feature" >&2
       exit 1
     fi
     if (( ${#positional[@]} < 1 )); then

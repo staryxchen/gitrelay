@@ -41,7 +41,8 @@ if [[ ! -d "$dist_dir" || ! -s "$sums_file" ]]; then
   exit 1
 fi
 
-expected_binaries=()
+expected_assets=()
+has_ops_bundle=false
 while IFS= read -r line || [[ -n "$line" ]]; do
   if [[ ! "$line" =~ ^[0-9a-fA-F]{64}[[:space:]][[:space:]*]([^/[:space:]]+)$ ]]; then
     echo "error: malformed entry in SHA256SUMS: '${line}'" >&2
@@ -56,11 +57,25 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     echo "error: missing asset listed in SHA256SUMS: '${dist_dir}/${asset_name}'" >&2
     exit 1
   fi
-  expected_binaries+=("$asset_name")
+  for seen in "${expected_assets[@]}"; do
+    if [[ "$seen" == "$asset_name" ]]; then
+      echo "error: duplicate asset in SHA256SUMS: '${asset_name}'" >&2
+      exit 1
+    fi
+  done
+  if [[ "$asset_name" == "gitrelay-ops.tar.gz" ]]; then
+    has_ops_bundle=true
+  fi
+  expected_assets+=("$asset_name")
 done < "$sums_file"
 
-if (( ${#expected_binaries[@]} == 0 )); then
+if (( ${#expected_assets[@]} == 0 )); then
   echo "error: SHA256SUMS contains no assets" >&2
+  exit 1
+fi
+
+if [[ "$has_ops_bundle" != true ]]; then
+  echo "error: SHA256SUMS is missing required ops bundle 'gitrelay-ops.tar.gz'" >&2
   exit 1
 fi
 
@@ -76,7 +91,7 @@ fi
   fi
 )
 
-expected_names=("${expected_binaries[@]}" "SHA256SUMS")
+expected_names=("${expected_assets[@]}" "SHA256SUMS")
 asset_paths=()
 for name in "${expected_names[@]}"; do
   asset_paths+=("${dist_dir}/${name}")
