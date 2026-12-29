@@ -25,6 +25,7 @@ const (
 	copyBufSize         = 32 << 10
 	gitFlushInterval    = 50 * time.Millisecond
 	lfsBatchReadTimeout = 10 * time.Second
+	gitBodyReadTimeout  = 10 * time.Second
 )
 
 var copyBufPool = sync.Pool{
@@ -39,6 +40,7 @@ type handlerOptions struct {
 	Logger              *slog.Logger
 	Now                 func() time.Time
 	LFSBatchReadTimeout time.Duration
+	GitBodyReadTimeout  time.Duration
 }
 
 type counters struct {
@@ -66,6 +68,7 @@ type handler struct {
 	log                 *slog.Logger
 	now                 func() time.Time
 	lfsBatchReadTimeout time.Duration
+	gitBodyReadTimeout  time.Duration
 	started             time.Time
 	slots               chan struct{}
 	stats               counters
@@ -87,6 +90,10 @@ func newHandler(cfg config, opts handlerOptions) *handler {
 	if readTimeout <= 0 {
 		readTimeout = lfsBatchReadTimeout
 	}
+	gitReadTimeout := opts.GitBodyReadTimeout
+	if gitReadTimeout <= 0 {
+		gitReadTimeout = gitBodyReadTimeout
+	}
 	started := nowFn()
 	return &handler{
 		cfg:                 cfg,
@@ -94,6 +101,7 @@ func newHandler(cfg config, opts handlerOptions) *handler {
 		log:                 log,
 		now:                 nowFn,
 		lfsBatchReadTimeout: readTimeout,
+		gitBodyReadTimeout:  gitReadTimeout,
 		started:             started,
 		slots:               make(chan struct{}, cfg.Concurrency),
 		tokens:              float64(cfg.Burst),
@@ -149,6 +157,41 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
 	return n, err
+}
+
+type idleTimeoutReader struct {
+	r           io.Reader
+	rc          *http.ResponseController
+	timeout     time.Duration
+	now         func() time.Time
+	deadlineSet atomic.Bool
+	timedOut    atomic.Bool
+	unsupported atomic.Bool
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	if r.timeout > 0 && !r.unsupported.Load() {
+		if err := r.rc.SetReadDeadline(r.now().Add(r.timeout)); err == nil {
+			r.deadlineSet.Store(true)
+		} else if errors.Is(err, http.ErrNotSupported) {
+			r.unsupported.Store(true)
+		}
+	}
+	n, err := r.r.Read(p)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			r.clear()
+		} else if isReadTimeoutError(err) {
+			r.timedOut.Store(true)
+		}
+	}
+	return n, err
+}
+
+func (r *idleTimeoutReader) clear() {
+	if !r.timedOut.Load() && r.deadlineSet.Swap(false) {
+		_ = r.rc.SetReadDeadline(time.Time{})
+	}
 }
 
 func mustUpstreamRequest(ctx context.Context, method, rawURL string, body io.Reader) *http.Request {
@@ -384,8 +427,9 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var (
-		body      io.Reader
-		bodyBytes int64 = -1
+		body         io.Reader
+		bodyBytes    int64 = -1
+		bodyDeadline *idleTimeoutReader
 	)
 	if target.Action == actionLFSBatch {
 		if !isValidLFSBatchRequestMedia(r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding")) {
@@ -453,7 +497,14 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("git request body too large (limit: %s)", formatByteLimit(limit)), http.StatusRequestEntityTooLarge)
 			return
 		}
-		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, limit)}
+		bodyDeadline = &idleTimeoutReader{
+			r:       http.MaxBytesReader(w, r.Body, limit),
+			rc:      http.NewResponseController(w),
+			timeout: h.gitBodyReadTimeout,
+			now:     h.now,
+		}
+		defer bodyDeadline.clear()
+		reqCounter = &countingReader{r: bodyDeadline}
 		body = reqCounter
 		bodyBytes = r.ContentLength
 	}
@@ -491,6 +542,12 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			errorKind = "body_too_large"
 			limit := target.Action.maxRequestBytes(h.cfg)
 			writeTargetError(w, target.Action, fmt.Sprintf("git request body too large (limit: %s)", formatByteLimit(limit)), http.StatusRequestEntityTooLarge)
+			return
+		}
+		if bodyDeadline != nil && bodyDeadline.timedOut.Load() {
+			errorKind = "request_timeout"
+			w.Header().Set("Connection", "close")
+			writeTargetError(w, target.Action, "git request body read timed out", http.StatusRequestTimeout)
 			return
 		}
 		if r.Context().Err() != nil {
