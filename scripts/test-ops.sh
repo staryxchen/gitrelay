@@ -28,11 +28,40 @@ run_test() {
   TESTS_RUN=$((TESTS_RUN + 1))
   local case_dir="${TMP_ROOT}/case_${TESTS_RUN}"
   mkdir -p "$case_dir"
-  if "$@" "$case_dir"; then
+  local rc=0
+  set +e
+  (
+    set -Eeuo pipefail
+    trap 'printf "  command failed (exit %d) at line %d: %s\n" "$?" "$LINENO" "$BASH_COMMAND" >&2' ERR
+    "$@" "$case_dir"
+  )
+  rc=$?
+  set -e
+  if (( rc == 0 )); then
     pass "$name"
   else
     fail "$name"
   fi
+}
+
+_selftest_nonzero_followed_by_pass() {
+  grep -q '^expected$' <<< "actual"
+  true
+}
+
+test_runner_enforces_errexit_in_subshell() {
+  local dir="$1"
+  local selftest_tmp="${dir}/selftest_tmp"
+  local selftest_out="${dir}/selftest.out"
+  mkdir -p "$selftest_tmp"
+  TMP_ROOT="$selftest_tmp"
+  local TESTS_RUN=0
+  local TESTS_FAILED=0
+  run_test "selftest non-zero followed by pass" _selftest_nonzero_followed_by_pass >"$selftest_out" 2>&1
+  printf 'SELFTEST_SUMMARY:%d:%d\n' "$TESTS_RUN" "$TESTS_FAILED" >>"$selftest_out"
+  grep -q '^FAIL: selftest non-zero followed by pass$' "$selftest_out"
+  grep -q 'command failed (exit 1) at line [0-9]\+: grep -q' "$selftest_out"
+  grep -q '^SELFTEST_SUMMARY:1:1$' "$selftest_out"
 }
 
 make_stub_gitrelay() {
@@ -2773,6 +2802,7 @@ EOF
   grep -q '^upgraded: .* (gitrelay v0\.2\.0 ' <<< "$ok_out"
 }
 
+run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
 run_test "help documents new commands and flags" test_help_output
 run_test "upgrade succeeds on x86_64/amd64 with backup and atomic swap" test_upgrade_success_amd64
 run_test "upgrade succeeds on aarch64/arm64" test_upgrade_success_arm64
