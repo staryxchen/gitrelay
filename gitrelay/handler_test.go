@@ -2587,7 +2587,7 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 			t.Errorf("Cookie leaked to upstream: %q", r.Header.Get("Cookie"))
 		}
 		if r.Header.Get("Authorization") != "" {
-			t.Errorf("Authorization leaked when AuthPassthrough=false: %q", r.Header.Get("Authorization"))
+			t.Errorf("Authorization leaked to upstream: %q", r.Header.Get("Authorization"))
 		}
 		if r.Header.Get("X-Custom-Drop") != "" {
 			t.Errorf("unexpected header forwarded: %q", r.Header.Get("X-Custom-Drop"))
@@ -2868,7 +2868,7 @@ func TestReleaseMetadataResponseSizeCeiling(t *testing.T) {
 					StatusCode:    http.StatusOK,
 					Header:        http.Header{"Content-Type": {"application/json"}},
 					Body:          io.NopCloser(bytes.NewReader(nil)),
-					ContentLength: apiMaxResponseBytes + 1,
+					ContentLength: releaseMetadataMaxResponseBytes + 1,
 					Request:       r,
 				}, nil
 			}),
@@ -2888,7 +2888,7 @@ func TestReleaseMetadataResponseSizeCeiling(t *testing.T) {
 	})
 
 	t.Run("chunked_stream_at_4MiB_succeeds", func(t *testing.T) {
-		payload := bytes.Repeat([]byte("a"), apiMaxResponseBytes)
+		payload := bytes.Repeat([]byte("a"), releaseMetadataMaxResponseBytes)
 		client := &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -2906,13 +2906,13 @@ func TestReleaseMetadataResponseSizeCeiling(t *testing.T) {
 		h := newHandler(cfg, handlerOptions{Client: client})
 
 		rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases", nil, "")
-		if rec.Code != http.StatusOK || rec.Body.Len() != apiMaxResponseBytes {
-			t.Fatalf("status=%d len=%d, want 200 and %d", rec.Code, rec.Body.Len(), apiMaxResponseBytes)
+		if rec.Code != http.StatusOK || rec.Body.Len() != releaseMetadataMaxResponseBytes {
+			t.Fatalf("status=%d len=%d, want 200 and %d", rec.Code, rec.Body.Len(), releaseMetadataMaxResponseBytes)
 		}
 	})
 
 	t.Run("chunked_stream_over_4MiB_aborts_and_records_upstream_error", func(t *testing.T) {
-		payload := bytes.Repeat([]byte("a"), apiMaxResponseBytes+1)
+		payload := bytes.Repeat([]byte("a"), releaseMetadataMaxResponseBytes+1)
 		client := &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {

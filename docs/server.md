@@ -296,10 +296,14 @@ systemctl restart gitrelay
 # 开启只读 Git LFS 代理（独立于凭据透传，公开仓库无需开启 auth-passthrough；自动校验目标站点 Caddy `request>uri` 删除；对象存储下载跳绝不转发 Authorization / Cookie）
 ./scripts/ops.sh feature enable lfs
 
+# 开启公开只读 Release/Tag 元数据 API（独立于凭据透传，永不转发 Authorization / Cookie）
+./scripts/ops.sh feature enable release-metadata
+
 # 关闭指定能力（关闭 auth-passthrough 前需先关闭 push）
 ./scripts/ops.sh feature disable push
 ./scripts/ops.sh feature disable auth-passthrough
 ./scripts/ops.sh feature disable lfs
+./scripts/ops.sh feature disable release-metadata
 ```
 
 - `feature enable` 与 `feature disable` 在 `flock` 锁保护下原位更新 `/etc/gitrelay/gitrelay.env`（目录不存在时自动创建），保留注释与无关配置，原子替换并保持原文件权限，随后重启 `gitrelay`、轮询 `healthcheck` 并核对 `journalctl` 启动日志中的生效开关。
@@ -320,7 +324,7 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 - 目标站点所属的 `apps.http.servers.<server>.logs` 未启用 `"log_credentials": true`（避免上游错误写入 `http.log.error` 时泄漏凭据）。
 - 目标站点通过 `apps.http.servers.<server>.logs.logger_names`（或未显式映射时的 `default_logger_name`）关联的全部日志器均使用 `format: "filter"`（包含 `wrap: json`），且将 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization`、`resp_headers>Set-Cookie`（开启 `auth-passthrough` / `push` 时必需）以及 `request>uri`（开启 `lfs` 时必需，用于避免上游 5xx 错误日志记录 LFS 对象路径或预签名查询参数；JSON 输出中 `>` 转义为 `\u003e`）全部设为 `delete`。
 
-校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true` 或 `ENABLE_LFS=true`），执行 `systemctl restart gitrelay && ./scripts/ops.sh status` 确认 `[OK] features:` 与预期一致（若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`）。
+校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true`、`ENABLE_LFS=true` 或 `ENABLE_RELEASE_METADATA=true`），执行 `systemctl restart gitrelay && ./scripts/ops.sh status` 确认 `[OK] features:` 与预期一致（若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`）。
 
 ## 6. 配置、日志与 `/metrics` 参考
 
@@ -341,6 +345,7 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 | `ENABLE_RELEASE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Release 资产流式下载（`GET`/`HEAD`，最多 2 跳白名单域名重定向，零凭据透传） |
 | `ENABLE_ARCHIVE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Archive 源码包流式下载（`GET`/`HEAD`，`.tar.gz`/`.zip`，最多 2 跳至 `codeload.github.com`，零凭据透传） |
 | `ENABLE_LFS` | `false` | 布尔值，规则同上。开启后放行只读 Git LFS 代理（`POST /info/lfs/objects/batch` 仅放行 `operation: "download"` 并改写 `href` 至中继，无条件对 `upload` 返回 `403`；流式代理白名单对象存储 `GET` 下载，对象存储跳零凭据透传；公开仓库无需开启 `ENABLE_AUTH_PASSTHROUGH`） |
+| `ENABLE_RELEASE_METADATA` | `false` | 布尔值，规则同上。开启后放行公开只读 `api.github.com` 5 个 Release/Tag 元数据端点（`GET`/`HEAD`，`4 MiB` 流式上限，除无 `Location` 的 `304` 外拒绝全部 `3xx`，零凭据透传，不改写上游 `401`） |
 
 ### 6.2 常用排查命令
 
@@ -363,9 +368,9 @@ curl -s http://127.0.0.1:8080/metrics
 
 ### 6.3 日志字段
 
-服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled`、`archive_download_enabled` 和 `lfs_enabled`。
+服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled`、`archive_download_enabled`、`lfs_enabled` 和 `release_metadata_enabled`。
 
-每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download`、`archive_download`、`lfs_batch` 或 `lfs_download`）、`repo`（校验后的 `owner/repo`；`lfs_download` 为对象存储 URL 时不记录 `repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
+每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download`、`archive_download`、`lfs_batch`、`lfs_download` 或 `release_metadata`）、`repo`（校验后的 `owner/repo`；`lfs_download` 为对象存储 URL 时不记录 `repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
 
 发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release/Archive 文件名、LFS 对象路径/改写前后 `href`/预签名查询参数或重定向 `Location`。其中 `feature_disabled` 表示请求命中了结构合法但服务端未开启的可选能力路由（`git push`、公开 Release、公开 Archive 下载、未开启时的 Git LFS，或只读 LFS 下的 `operation: "upload"`，响应 `403`），`invalid_target` 表示 URL 格式错误或不支持的 GitHub 路径（响应 `400`），`upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 与 LFS 路径上的 `3xx` 或 Release/Archive 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release/Archive 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release/Archive 2 跳内跟随不设置 `error_kind`。
 
@@ -383,6 +388,7 @@ curl -s http://127.0.0.1:8080/metrics
 | `gitrelay_archive_downloads_total` | counter | 公开 Archive 源码包流式下载（`GET`/`HEAD`）请求数。未开启 `ENABLE_ARCHIVE_DOWNLOAD` 时保持 `0` |
 | `gitrelay_lfs_batch_total` | counter | `POST /info/lfs/objects/batch` 请求数。未开启 `ENABLE_LFS` 时保持 `0` |
 | `gitrelay_lfs_downloads_total` | counter | Git LFS 白名单对象存储流式下载（`GET`）请求数。未开启 `ENABLE_LFS` 时保持 `0` |
+| `gitrelay_release_metadata_requests_total` | counter | 公开只读 Release/Tag 元数据 API（`GET`/`HEAD`）请求数。未开启 `ENABLE_RELEASE_METADATA` 时保持 `0` |
 | `gitrelay_active_requests` | gauge | 当前正在处理的请求数 |
 | `gitrelay_request_bytes_total` | counter | 上行 `git-upload-pack`、`git-receive-pack` 与 LFS batch 请求体累计字节数 |
 | `gitrelay_response_bytes_total` | counter | 下行响应累计字节数 |

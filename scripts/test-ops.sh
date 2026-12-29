@@ -228,15 +228,17 @@ if [[ -n "${STUB_ENV_FILE:-}" ]]; then
   rel="false"
   arc="false"
   lfs="false"
+  rmeta="false"
   if [[ -f "$STUB_ENV_FILE" ]]; then
     grep -Eq '^[[:space:]]*ENABLE_AUTH_PASSTHROUGH=(true|1)$' "$STUB_ENV_FILE" && auth="true"
     grep -Eq '^[[:space:]]*ENABLE_PUSH=(true|1)$' "$STUB_ENV_FILE" && push="true"
     grep -Eq '^[[:space:]]*ENABLE_RELEASE_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && rel="true"
     grep -Eq '^[[:space:]]*ENABLE_ARCHIVE_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && arc="true"
     grep -Eq '^[[:space:]]*ENABLE_LFS=(true|1)$' "$STUB_ENV_FILE" && lfs="true"
+    grep -Eq '^[[:space:]]*ENABLE_RELEASE_METADATA=(true|1)$' "$STUB_ENV_FILE" && rmeta="true"
   fi
-  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","version":"v0.2.0","auth_passthrough":%s,"push_enabled":%s,"release_download_enabled":%s,"archive_download_enabled":%s,"lfs_enabled":%s}\n' \
-    "$auth" "$push" "$rel" "$arc" "$lfs"
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","version":"v0.2.0","auth_passthrough":%s,"push_enabled":%s,"release_download_enabled":%s,"archive_download_enabled":%s,"lfs_enabled":%s,"release_metadata_enabled":%s}\n' \
+    "$auth" "$push" "$rel" "$arc" "$lfs" "$rmeta"
 fi
 EOF
   chmod 0755 "${stubs}/journalctl"
@@ -376,6 +378,8 @@ test_help_output() {
   grep -q 'SKIP_CADDY_CHECK' <<< "$out"
   grep -q 'SHA256SUM_BIN' <<< "$out"
   grep -q 'ENABLE_LFS' <<< "$out"
+  grep -q 'ENABLE_RELEASE_METADATA' <<< "$out"
+  grep -q 'release-metadata' <<< "$out"
 }
 
 test_upgrade_success_amd64() {
@@ -505,6 +509,7 @@ test_feature_list_defaults_and_values() {
   grep -q '^ENABLE_RELEASE_DOWNLOAD=false (default)$' <<< "$out"
   grep -q '^ENABLE_ARCHIVE_DOWNLOAD=false (default)$' <<< "$out"
   grep -q '^ENABLE_LFS=false (default)$' <<< "$out"
+  grep -q '^ENABLE_RELEASE_METADATA=false (default)$' <<< "$out"
 
   local envf="${dir}/gitrelay.env"
   cat > "$envf" <<'EOF'
@@ -1148,7 +1153,7 @@ test_feature_startup_log_mismatch_detected() {
   local envf="${dir}/gitrelay.env"
   local jfile="${dir}/journal.log"
   local sc_log="${dir}/systemctl.log"
-  echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"lfs_enabled":false}' > "$jfile"
+  echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false}' > "$jfile"
 
   # Case 1: Newly created ENV_FILE is removed and gitrelay is restarted twice (initial + rollback)
   local err_out=""
@@ -1237,7 +1242,7 @@ test_feature_lfs_enable_disable_and_rollback() {
     STUB_ENV_FILE="$envf" \
     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" lfs
   )"
-  grep -q '^\[OK\] startup log verified: .*lfs_enabled=true$' <<< "$out"
+  grep -q '^\[OK\] startup log verified: .*lfs_enabled=true ' <<< "$out"
   grep -q '^enabled: lfs ' <<< "$out"
   grep -q '^ENABLE_LFS=true$' "$envf"
 
@@ -1261,7 +1266,7 @@ test_feature_lfs_enable_disable_and_rollback() {
     STUB_ENV_FILE="$envf" \
     run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" --skip-caddy-check lfs
   )"
-  grep -q '^\[OK\] startup log verified: .*lfs_enabled=false$' <<< "$out"
+  grep -q '^\[OK\] startup log verified: .*lfs_enabled=false ' <<< "$out"
   grep -q '^disabled: lfs ' <<< "$out"
   grep -q '^ENABLE_LFS=false$' "$envf"
 
@@ -1283,7 +1288,7 @@ test_feature_lfs_startup_log_mismatch_detected() {
   cp "${repo_root}/deploy/gitrelay.caddy" "$caddyfile"
   local jfile="${dir}/journal.log"
   local sc_log="${dir}/systemctl.log"
-  echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"lfs_enabled":false}' > "$jfile"
+  echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false}' > "$jfile"
 
   # Case 1: Newly created ENV_FILE is removed and gitrelay is restarted twice (initial + rollback)
   local err_out=""
@@ -1389,7 +1394,7 @@ EOF
     SS_BIN="$ss_stub" \
     run_ops "$dir" status --caddyfile "$caddyfile" --env-file "$envf" --bin "$bin"
   )"
-  grep -q '^\[OK\] features: auth_passthrough=false push=false release_download=false archive_download=false lfs=true$' <<< "$out"
+  grep -q '^\[OK\] features: auth_passthrough=false push=false release_download=false archive_download=false lfs=true release_metadata=false$' <<< "$out"
   grep -q '^\[OK\] metrics (http://127.0.0.1:8080/metrics): requests=42 active=0 upstream_errors=0 uptime_s=300 receive_pack=0 release_downloads=3 archive_downloads=1 lfs_batch=7 lfs_downloads=12$' <<< "$out"
   grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
 
@@ -1404,7 +1409,161 @@ EOF
     SS_BIN="$ss_stub" \
     run_ops "$dir" status --caddyfile "$caddyfile" --env-file "$envf" --bin "$bin"
   )"
-  grep -q '^\[WARN\] features: .*lfs=invalid (invalid boolean for ENABLE_LFS)$' <<< "$out"
+  grep -q '^\[WARN\] features: .*lfs=invalid release_metadata=false (invalid boolean for ENABLE_LFS)$' <<< "$out"
+}
+
+test_feature_release_metadata_enable_disable_and_rollback() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+
+  # Enabling release-metadata must work independently of auth-passthrough and without a Caddyfile
+  local out
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" release-metadata
+  )"
+  grep -q '^\[OK\] startup log verified: .*release_metadata_enabled=true$' <<< "$out"
+  grep -q '^enabled: release-metadata ' <<< "$out"
+  grep -q '^ENABLE_RELEASE_METADATA=true$' "$envf"
+
+  out="$("$OPS_SH" feature list --env-file "$envf")"
+  grep -q '^ENABLE_AUTH_PASSTHROUGH=false (default)$' <<< "$out"
+  grep -q '^ENABLE_RELEASE_METADATA=true$' <<< "$out"
+
+  # Flags restricted to push must be rejected for release-metadata
+  if STUB_ENV_FILE="$envf" \
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --with-auth-passthrough release-metadata >/dev/null 2>&1; then
+    return 1
+  fi
+  if STUB_ENV_FILE="$envf" \
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --push-max-bytes 1024 release-metadata >/dev/null 2>&1; then
+    return 1
+  fi
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --skip-caddy-check release-metadata
+  )"
+  grep -q '^unchanged: release-metadata already enabled ' <<< "$out"
+
+  # Disabling release-metadata updates ENABLE_RELEASE_METADATA=false and verifies startup log
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" --skip-caddy-check release-metadata
+  )"
+  grep -q '^\[OK\] startup log verified: .*release_metadata_enabled=false$' <<< "$out"
+  grep -q '^disabled: release-metadata ' <<< "$out"
+  grep -q '^ENABLE_RELEASE_METADATA=false$' "$envf"
+
+  # Rollback restores previous ENABLE_RELEASE_METADATA=false when restart/healthcheck fails
+  make_stub_gitrelay "$bin" "v0.2.0" "fail"
+  if STUB_ENV_FILE="$envf" \
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-metadata >/dev/null 2>&1; then
+    return 1
+  fi
+  grep -q '^ENABLE_RELEASE_METADATA=false$' "$envf"
+}
+
+test_feature_release_metadata_startup_log_mismatch_detected() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local jfile="${dir}/journal.log"
+  local sc_log="${dir}/systemctl.log"
+  echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false}' > "$jfile"
+
+  # Case 1: Newly created ENV_FILE is removed and gitrelay is restarted twice (initial + rollback)
+  local err_out=""
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-metadata 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'release_metadata_enabled(expected=true)' <<< "$err_out"
+  grep -q "warn: rolled back ${envf} and gitrelay is healthy" <<< "$err_out"
+  [[ ! -e "$envf" ]]
+  [[ "$(grep -c '^restart gitrelay$' "$sc_log")" == "2" ]]
+
+  # Case 2: Pre-existing ENV_FILE is restored with original content and permissions
+  cat > "$envf" <<'EOF'
+# Original release metadata config
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_RELEASE_METADATA=false
+EOF
+  chmod 0640 "$envf"
+  : > "$sc_log"
+
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-metadata 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'release_metadata_enabled(expected=true)' <<< "$err_out"
+  grep -q "warn: rolled back ${envf} and gitrelay is healthy" <<< "$err_out"
+  grep -q '^# Original release metadata config$' "$envf"
+  grep -q '^ENABLE_RELEASE_METADATA=false$' "$envf"
+  local mode
+  mode="$(stat -c '%a' "$envf")"
+  [[ "$mode" == "640" ]]
+  [[ "$(grep -c '^restart gitrelay$' "$sc_log")" == "2" ]]
+}
+
+test_status_reports_release_metadata_feature_and_metrics() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local caddyfile="${dir}/Caddyfile"
+  sed 's/<ALLOWED_CLIENT_IP>/203.0.113.10/' "${repo_root}/deploy/gitrelay.caddy" > "$caddyfile"
+
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_RELEASE_METADATA=true
+EOF
+
+  mkdir -p "${dir}/metrics_dir"
+  cat > "${dir}/metrics_dir/metrics" <<'EOF'
+# TYPE gitrelay_requests_total counter
+gitrelay_requests_total 50
+# TYPE gitrelay_receive_pack_total counter
+gitrelay_receive_pack_total 0
+# TYPE gitrelay_release_downloads_total counter
+gitrelay_release_downloads_total 3
+# TYPE gitrelay_archive_downloads_total counter
+gitrelay_archive_downloads_total 1
+# TYPE gitrelay_lfs_batch_total counter
+gitrelay_lfs_batch_total 0
+# TYPE gitrelay_lfs_downloads_total counter
+gitrelay_lfs_downloads_total 0
+# TYPE gitrelay_release_metadata_requests_total counter
+gitrelay_release_metadata_requests_total 9
+# TYPE gitrelay_active_requests gauge
+gitrelay_active_requests 0
+# TYPE gitrelay_upstream_errors_total counter
+gitrelay_upstream_errors_total 0
+# TYPE gitrelay_uptime_seconds gauge
+gitrelay_uptime_seconds 300
+EOF
+
+  local ss_stub="${dir}/stubs/ss"
+  make_stub_ss_listen "$ss_stub" 'LISTEN 0 4096 *:443 *:* users:(("caddy",pid=1234,fd=7))'
+
+  local out
+  out="$(
+    STUB_RELEASE_DIR="${dir}/metrics_dir" \
+    STUB_ENV_FILE="$envf" \
+    SS_BIN="$ss_stub" \
+    run_ops "$dir" status --caddyfile "$caddyfile" --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] features: auth_passthrough=false push=false release_download=false archive_download=false lfs=false release_metadata=true$' <<< "$out"
+  grep -q '^\[OK\] metrics (http://127.0.0.1:8080/metrics): requests=50 active=0 upstream_errors=0 uptime_s=300 receive_pack=0 release_downloads=3 archive_downloads=1 lfs_batch=0 lfs_downloads=0 release_metadata=9$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
 }
 
 test_existing_allow_list_regression() {
@@ -2521,6 +2680,9 @@ run_test "feature enable detects startup log flag mismatch" test_feature_startup
 run_test "feature lfs enables/disables independently and rolls back on failure" test_feature_lfs_enable_disable_and_rollback
 run_test "feature enable lfs detects lfs_enabled startup log mismatch" test_feature_lfs_startup_log_mismatch_detected
 run_test "status reports lfs feature state and lfs metrics counters" test_status_reports_lfs_feature_and_metrics
+run_test "feature release-metadata enables/disables independently and rolls back on failure" test_feature_release_metadata_enable_disable_and_rollback
+run_test "feature enable release-metadata detects release_metadata_enabled startup log mismatch" test_feature_release_metadata_startup_log_mismatch_detected
+run_test "status reports release-metadata feature state and metrics counter" test_status_reports_release_metadata_feature_and_metrics
 run_test "existing allow-list command continues to work" test_existing_allow_list_regression
 run_test "allow-add/remove honors FLOCK_BIN and handles lock timeout" test_allow_modify_honors_flock_bin
 run_test "feature env update handles export prefix and CRLF lines via AWK_ENV_HELPERS" test_feature_env_update_handles_export_and_crlf

@@ -11,18 +11,18 @@ import (
 )
 
 const (
-	allowedUpstreamHost       = "github.com"
-	releaseAssetsUpstreamHost = "release-assets.githubusercontent.com"
-	objectsUpstreamHost       = "objects.githubusercontent.com"
-	lfsCloudUpstreamHost      = "github-cloud.githubusercontent.com"
-	lfsS3UpstreamHost         = "github-cloud.s3.amazonaws.com"
-	lfsMediaUpstreamHost      = "media.githubusercontent.com"
-	codeloadUpstreamHost      = "codeload.github.com"
-	apiUpstreamHost           = "api.github.com"
-	apiMaxResponseBytes       = 4 << 20
-	maxDownloadRedirects      = 2
-	maxArchivePathSegments    = 16
-	maxArchivePathBytes       = 512
+	allowedUpstreamHost             = "github.com"
+	releaseAssetsUpstreamHost       = "release-assets.githubusercontent.com"
+	objectsUpstreamHost             = "objects.githubusercontent.com"
+	lfsCloudUpstreamHost            = "github-cloud.githubusercontent.com"
+	lfsS3UpstreamHost               = "github-cloud.s3.amazonaws.com"
+	lfsMediaUpstreamHost            = "media.githubusercontent.com"
+	codeloadUpstreamHost            = "codeload.github.com"
+	apiUpstreamHost                 = "api.github.com"
+	releaseMetadataMaxResponseBytes = 4 << 20
+	maxDownloadRedirects            = 2
+	maxArchivePathSegments          = 16
+	maxArchivePathBytes             = 512
 )
 
 type featureDisabledError string

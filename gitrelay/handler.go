@@ -591,7 +591,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(rewritten)
 		return
 	}
-	if target.Action == actionReleaseMetadata && resp.ContentLength > apiMaxResponseBytes {
+	if target.Action == actionReleaseMetadata && resp.ContentLength > releaseMetadataMaxResponseBytes {
 		h.stats.upstreamErrors.Add(1)
 		errorKind = "release_metadata_too_large"
 		http.Error(w, "upstream release metadata response too large", http.StatusBadGateway)
@@ -617,29 +617,29 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	var src io.Reader = resp.Body
 	if target.Action == actionReleaseMetadata {
-		src = io.LimitReader(resp.Body, apiMaxResponseBytes)
+		src = io.LimitReader(resp.Body, releaseMetadataMaxResponseBytes)
 	}
 	n, copyErr := io.CopyBuffer(writer, src, *bufp)
-	apiOverflow := false
-	if copyErr == nil && target.Action == actionReleaseMetadata && n == apiMaxResponseBytes {
+	releaseMetadataOverflow := false
+	if copyErr == nil && target.Action == actionReleaseMetadata && n == releaseMetadataMaxResponseBytes {
 		var extra [1]byte
 		extraN, extraErr := resp.Body.Read(extra[:])
 		if extraN > 0 {
-			apiOverflow = true
+			releaseMetadataOverflow = true
 		} else if extraErr != nil && !errors.Is(extraErr, io.EOF) {
 			copyErr = extraErr
 		}
 	}
-	if copyErr == nil && !apiOverflow {
+	if copyErr == nil && !releaseMetadataOverflow {
 		copyErr = writer.Flush()
 	}
-	complete := copyErr == nil && !apiOverflow && r.Context().Err() == nil &&
+	complete := copyErr == nil && !releaseMetadataOverflow && r.Context().Err() == nil &&
 		(resp.ContentLength < 0 || n == resp.ContentLength)
 	if !complete {
 		if r.Context().Err() != nil {
 			h.stats.clientAborts.Add(1)
 			errorKind = "client_abort"
-		} else if apiOverflow {
+		} else if releaseMetadataOverflow {
 			h.stats.upstreamErrors.Add(1)
 			errorKind = "release_metadata_too_large"
 			h.log.Error("release metadata response exceeded limit", "action", action, "repo", repo, "bytes", n)
