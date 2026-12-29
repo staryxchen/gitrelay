@@ -337,9 +337,14 @@ test_help_output() {
   grep -q 'ops.sh feature disable .*--skip-caddy-check' <<< "$out"
   grep -q -- '--base-url' <<< "$out"
   grep -q -- '--no-rollback' <<< "$out"
+  grep -q -- '--with-ops' <<< "$out"
+  grep -q -- '--ops-path' <<< "$out"
+  grep -q -- '--templates-dir' <<< "$out"
   grep -q -- '--push-max-bytes' <<< "$out"
   grep -q -- '--with-auth-passthrough' <<< "$out"
   grep -q -- '--skip-caddy-check' <<< "$out"
+  grep -q 'OPS_SCRIPT_PATH' <<< "$out"
+  grep -q 'TAR_BIN' <<< "$out"
   grep -q 'SKIP_CADDY_CHECK' <<< "$out"
   grep -q 'SHA256SUM_BIN' <<< "$out"
   grep -q 'ENABLE_LFS' <<< "$out"
@@ -1513,6 +1518,294 @@ EOF
   fi
 }
 
+prepare_ops_bundle_in_release() {
+  local rel_dir="$1"
+  local ops_body="$2"
+  local corrupt_sum="${3:-0}"
+  local bundle_stage="${rel_dir}/.ops-bundle-stage"
+  rm -rf "$bundle_stage"
+  mkdir -p "${bundle_stage}/scripts" "${bundle_stage}/deploy"
+  printf '%s\n' "$ops_body" > "${bundle_stage}/scripts/ops.sh"
+  chmod 0755 "${bundle_stage}/scripts/ops.sh"
+  cp "${repo_root}/deploy/gitrelay.service" "${bundle_stage}/deploy/"
+  cp "${repo_root}/deploy/gitrelay.env.example" "${bundle_stage}/deploy/"
+  cp "${repo_root}/deploy/gitrelay.caddy" "${bundle_stage}/deploy/"
+  cp "${repo_root}/deploy/gitrelay.nginx.conf" "${bundle_stage}/deploy/"
+  tar -czf "${rel_dir}/gitrelay-ops.tar.gz" -C "$bundle_stage" \
+    deploy/gitrelay.caddy \
+    deploy/gitrelay.env.example \
+    deploy/gitrelay.nginx.conf \
+    deploy/gitrelay.service \
+    scripts/ops.sh
+  rm -rf "$bundle_stage"
+
+  local ops_sum
+  ops_sum="$(sha256sum "${rel_dir}/gitrelay-ops.tar.gz" | awk '{print $1}')"
+  if [[ "$corrupt_sum" == "1" ]]; then
+    ops_sum="1111111111111111111111111111111111111111111111111111111111111111"
+  fi
+  printf '%s  gitrelay-ops.tar.gz\n' "$ops_sum" >> "${rel_dir}/SHA256SUMS"
+}
+
+test_upgrade_with_ops_success_and_env_override() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local ops_target="${dir}/installed/ops.sh"
+  mkdir -p "$(dirname "$ops_target")"
+  printf '#!/usr/bin/env bash\necho "old-ops-v1"\n' > "$ops_target"
+  chmod 0755 "$ops_target"
+  echo "LISTEN_ADDR=127.0.0.1:18080" > "$envf"
+
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
+  prepare_ops_bundle_in_release "${dir}/release" $'#!/usr/bin/env bash\necho "new-ops-v2"' 0
+
+  # 1. Explicit --with-ops --ops-path upgrades binary and ops.sh with .bak backup
+  local out
+  out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" --with-ops --ops-path "$ops_target" v0.2.0
+  )"
+  grep -q '^upgraded: ' <<< "$out"
+  grep -q '^upgraded ops script: ' <<< "$out"
+  "$bin" --version | grep -q 'v0.2.0'
+  [[ -x "$ops_target" ]]
+  grep -q 'new-ops-v2' "$ops_target"
+  [[ -x "${ops_target}.bak" ]]
+  grep -q 'old-ops-v1' "${ops_target}.bak"
+
+  # 2. Re-running at same version is idempotent and preserves .bak
+  out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" --with-ops --ops-path "$ops_target" v0.2.0
+  )"
+  grep -q '^unchanged: ' <<< "$out"
+  grep -q '^unchanged ops script: ' <<< "$out"
+  grep -q 'old-ops-v1' "${ops_target}.bak"
+
+  # 3. OPS_SCRIPT_PATH env override works with --with-ops
+  local ops_env_target="${dir}/env-installed/ops.sh"
+  mkdir -p "$(dirname "$ops_env_target")"
+  printf '#!/usr/bin/env bash\necho "env-old"\n' > "$ops_env_target"
+  chmod 0755 "$ops_env_target"
+  out="$(
+    OPS_SCRIPT_PATH="$ops_env_target" \
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" --with-ops v0.2.0
+  )"
+  grep -q '^upgraded ops script: ' <<< "$out"
+  grep -q 'new-ops-v2' "$ops_env_target"
+  grep -q 'env-old' "${ops_env_target}.bak"
+}
+
+test_upgrade_with_ops_templates_dir_and_etc_guard() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local ops_target="${dir}/ops.sh"
+  local tpl_dir="${dir}/staged-templates"
+  printf '#!/usr/bin/env bash\necho "old"\n' > "$ops_target"
+  chmod 0755 "$ops_target"
+
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
+  prepare_ops_bundle_in_release "${dir}/release" $'#!/usr/bin/env bash\necho "new"' 0
+
+  # 1. Protected /etc/* live paths must be rejected before any changes
+  local bad_dir
+  for bad_dir in /etc/systemd/system /etc/gitrelay /etc/caddy /etc/nginx /etc/caddy/sub; do
+    if STUB_ARCH=x86_64 \
+       STUB_RELEASE_DIR="${dir}/release" \
+       run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --with-ops --ops-path "$ops_target" --templates-dir "$bad_dir" v0.2.0 >/dev/null 2>&1; then
+      return 1
+    fi
+  done
+  "$bin" --version | grep -q 'v0.1.0'
+  grep -q 'old' "$ops_target"
+
+  # 2. Safe --templates-dir stages all four deploy templates with mode 0644
+  local out
+  out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --with-ops --ops-path "$ops_target" --templates-dir "$tpl_dir" v0.2.0
+  )"
+  grep -q '^staged deploy templates: ' <<< "$out"
+  local f mode
+  for f in gitrelay.service gitrelay.env.example gitrelay.caddy gitrelay.nginx.conf; do
+    [[ -f "${tpl_dir}/${f}" ]]
+    mode="$(stat -c '%a' "${tpl_dir}/${f}")"
+    [[ "$mode" == "644" ]]
+    cmp -s "${repo_root}/deploy/${f}" "${tpl_dir}/${f}"
+  done
+}
+
+test_upgrade_with_ops_checksum_mismatch_rejected() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local ops_target="${dir}/ops.sh"
+  printf '#!/usr/bin/env bash\necho "keep-me"\n' > "$ops_target"
+  chmod 0755 "$ops_target"
+
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
+  prepare_ops_bundle_in_release "${dir}/release" $'#!/usr/bin/env bash\necho "corrupt"' 1
+
+  local err_out=""
+  if err_out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --with-ops --ops-path "$ops_target" v0.2.0 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'SHA256 checksum verification failed for gitrelay-ops.tar.gz' <<< "$err_out"
+  grep -q 'keep-me' "$ops_target"
+  [[ ! -e "${ops_target}.bak" ]]
+}
+
+test_upgrade_with_ops_bash_syntax_failure_preserves_script() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local ops_target="${dir}/ops.sh"
+  printf '#!/usr/bin/env bash\necho "good-script"\n' > "$ops_target"
+  chmod 0755 "$ops_target"
+
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
+  prepare_ops_bundle_in_release "${dir}/release" $'#!/usr/bin/env bash\nif true; then\n  echo "missing fi"' 0
+
+  local err_out=""
+  if err_out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --with-ops --ops-path "$ops_target" v0.2.0 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'syntax check failed' <<< "$err_out"
+  grep -q 'good-script' "$ops_target"
+  [[ ! -e "${ops_target}.bak" ]]
+}
+
+test_upgrade_with_ops_rejects_path_traversal() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local ops_target="${dir}/ops.sh"
+  printf '#!/usr/bin/env bash\necho "safe-script"\n' > "$ops_target"
+  chmod 0755 "$ops_target"
+
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
+  prepare_ops_bundle_in_release "${dir}/release" $'#!/usr/bin/env bash\necho "valid"' 0
+
+  # Stub tar -tzf to return path traversal entries before extraction
+  local tar_stub="${dir}/stubs/tar_bad"
+  cat > "$tar_stub" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-tzf" ]]; then
+  printf '%s\n' "${STUB_TAR_BAD_ENTRY}"
+  exit 0
+fi
+echo "tar extraction should not have been called" >&2
+exit 99
+EOF
+  chmod 0755 "$tar_stub"
+
+  local bad_entry err_out
+  for bad_entry in "../escape.sh" "scripts/../../escape.sh" "/etc/passwd"; do
+    if err_out="$(
+      TAR_BIN="$tar_stub" \
+      STUB_TAR_BAD_ENTRY="$bad_entry" \
+      STUB_ARCH=x86_64 \
+      STUB_RELEASE_DIR="${dir}/release" \
+      run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --with-ops --ops-path "$ops_target" v0.2.0 2>&1
+    )"; then
+      return 1
+    fi
+    grep -q 'unsafe path in ops bundle archive' <<< "$err_out"
+    grep -q 'safe-script' "$ops_target"
+    [[ ! -e "${ops_target}.bak" ]]
+  done
+}
+
+test_upgrade_with_ops_skips_ops_on_binary_failure() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local ops_target="${dir}/ops.sh"
+  printf '#!/usr/bin/env bash\necho "untouched-ops"\n' > "$ops_target"
+  chmod 0755 "$ops_target"
+
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "fail"
+  prepare_ops_bundle_in_release "${dir}/release" $'#!/usr/bin/env bash\necho "should-not-install"' 0
+
+  if STUB_ARCH=x86_64 \
+     STUB_RELEASE_DIR="${dir}/release" \
+     run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --with-ops --ops-path "$ops_target" v0.2.0 >/dev/null 2>&1; then
+    return 1
+  fi
+  "$bin" --version | grep -q 'v0.1.0'
+  grep -q 'untouched-ops' "$ops_target"
+  [[ ! -e "${ops_target}.bak" ]]
+}
+
+test_upgrade_default_binary_only_and_hint() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local ops_target="${dir}/ops.sh"
+  printf '#!/usr/bin/env bash\necho "stay-old"\n' > "$ops_target"
+  chmod 0755 "$ops_target"
+
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
+  # List gitrelay-ops.tar.gz in SHA256SUMS without creating the file to prove default upgrade does not download it
+  printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  gitrelay-ops.tar.gz\n' >> "${dir}/release/SHA256SUMS"
+
+  local out
+  out="$(
+    OPS_SCRIPT_PATH="$ops_target" \
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" v0.2.0
+  )"
+  grep -q '^upgraded: ' <<< "$out"
+  grep -q '^hint: .*--with-ops' <<< "$out"
+  "$bin" --version | grep -q 'v0.2.0'
+  grep -q 'stay-old' "$ops_target"
+  [[ ! -e "${ops_target}.bak" ]]
+}
+
+test_upgrade_with_ops_flag_validation() {
+  local dir="$1"
+  local caddyfile="${dir}/Caddyfile"
+  sed 's/<ALLOWED_CLIENT_IP>/203.0.113.10/' "${repo_root}/deploy/gitrelay.caddy" > "$caddyfile"
+
+  # --ops-path and --templates-dir require --with-ops
+  if "$OPS_SH" upgrade --ops-path "${dir}/ops.sh" v0.2.0 >/dev/null 2>&1; then
+    return 1
+  fi
+  if "$OPS_SH" upgrade --templates-dir "${dir}/tpl" v0.2.0 >/dev/null 2>&1; then
+    return 1
+  fi
+  # --with-ops rejected on non-upgrade subcommands
+  if "$OPS_SH" allow-list --caddyfile "$caddyfile" --with-ops >/dev/null 2>&1; then
+    return 1
+  fi
+  if "$OPS_SH" status --with-ops >/dev/null 2>&1; then
+    return 1
+  fi
+  if "$OPS_SH" rollback --with-ops >/dev/null 2>&1; then
+    return 1
+  fi
+  if "$OPS_SH" feature list --with-ops >/dev/null 2>&1; then
+    return 1
+  fi
+}
+
 run_test "help documents new commands and flags" test_help_output
 run_test "upgrade succeeds on x86_64/amd64 with backup and atomic swap" test_upgrade_success_amd64
 run_test "upgrade succeeds on aarch64/arm64" test_upgrade_success_arm64
@@ -1543,6 +1836,14 @@ run_test "status --skip-caddy-check succeeds without Caddy while default status 
 run_test "--skip-caddy-check is rejected on unsupported subcommands and accepted on feature subcommands" test_skip_caddy_check_rejected_on_unsupported_subcommands
 run_test "SKIP_CADDY_CHECK env override works on status/feature, validates input, and keeps upgrade/allow-list compatible" test_skip_caddy_check_env_override_and_validation
 run_test "status emits hint on :443 warning and omits hint when Caddy checks pass" test_status_hint_on_443_warning_only_and_silent_when_caddy_ok
+run_test "upgrade --with-ops updates binary and ops.sh with backup and OPS_SCRIPT_PATH override" test_upgrade_with_ops_success_and_env_override
+run_test "upgrade --with-ops --templates-dir stages deploy templates and blocks protected /etc paths" test_upgrade_with_ops_templates_dir_and_etc_guard
+run_test "upgrade --with-ops rejects gitrelay-ops.tar.gz checksum mismatch without mutating ops.sh" test_upgrade_with_ops_checksum_mismatch_rejected
+run_test "upgrade --with-ops rejects bash -n syntax failure without mutating ops.sh" test_upgrade_with_ops_bash_syntax_failure_preserves_script
+run_test "upgrade --with-ops rejects archive path traversal entries before extraction" test_upgrade_with_ops_rejects_path_traversal
+run_test "upgrade --with-ops skips ops.sh update when binary upgrade fails" test_upgrade_with_ops_skips_ops_on_binary_failure
+run_test "default binary-only upgrade skips ops bundle download and prints --with-ops hint" test_upgrade_default_binary_only_and_hint
+run_test "upgrade --with-ops flags are validated on upgrade and rejected on other subcommands" test_upgrade_with_ops_flag_validation
 
 printf '\nResults: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 if (( TESTS_FAILED > 0 )); then

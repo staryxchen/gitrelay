@@ -146,6 +146,45 @@ for target in "${TARGETS[@]}"; do
   built_names+=("$bin_name")
 done
 
+ops_bundle_name="gitrelay-ops.tar.gz"
+ops_stage="${stage_dir}/ops-bundle"
+mkdir -p "${ops_stage}/scripts" "${ops_stage}/deploy"
+
+if [[ ! -f scripts/ops.sh ]]; then
+  echo "error: missing scripts/ops.sh" >&2
+  exit 1
+fi
+install -m 0755 scripts/ops.sh "${ops_stage}/scripts/ops.sh"
+
+shopt -s nullglob
+raw_deploy_files=(deploy/*)
+shopt -u nullglob
+
+deploy_entries=()
+for deploy_file in "${raw_deploy_files[@]}"; do
+  if [[ -f "$deploy_file" && ! -L "$deploy_file" ]]; then
+    base_name="$(basename "$deploy_file")"
+    install -m 0644 "$deploy_file" "${ops_stage}/deploy/${base_name}"
+    deploy_entries+=("deploy/${base_name}")
+  fi
+done
+
+if (( ${#deploy_entries[@]} == 0 )); then
+  echo "error: deploy/ contains no template files to bundle" >&2
+  exit 1
+fi
+
+mapfile -t bundle_entries < <(printf '%s\n' "${deploy_entries[@]}" "scripts/ops.sh" | LC_ALL=C sort)
+
+if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+  tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime='@0' \
+    -cf - -C "$ops_stage" "${bundle_entries[@]}" | gzip -n > "${stage_dir}/${ops_bundle_name}"
+else
+  tar --format=ustar -cf - -C "$ops_stage" "${bundle_entries[@]}" | gzip -n > "${stage_dir}/${ops_bundle_name}"
+fi
+chmod 0644 "${stage_dir}/${ops_bundle_name}"
+
+built_names+=("$ops_bundle_name")
 mapfile -t sorted_names < <(printf '%s\n' "${built_names[@]}" | LC_ALL=C sort)
 
 (
@@ -153,6 +192,41 @@ mapfile -t sorted_names < <(printf '%s\n' "${built_names[@]}" | LC_ALL=C sort)
   sha256_compute "${sorted_names[@]}" > SHA256SUMS
   sha256_check SHA256SUMS >/dev/null
 )
+
+if [[ "$smoke" == true ]]; then
+  mapfile -t archive_entries < <(tar -tzf "${stage_dir}/${ops_bundle_name}")
+  expected_listing="$(printf '%s\n' "${bundle_entries[@]}")"
+  actual_listing="$(printf '%s\n' "${archive_entries[@]}")"
+  if [[ "$actual_listing" != "$expected_listing" ]]; then
+    echo "error: smoke ${ops_bundle_name} contents did not match expected entries" >&2
+    exit 1
+  fi
+
+  smoke_ops_dir="${stage_dir}/smoke-ops"
+  mkdir -p "$smoke_ops_dir"
+  tar -xzf "${stage_dir}/${ops_bundle_name}" -C "$smoke_ops_dir"
+
+  if [[ ! -x "${smoke_ops_dir}/scripts/ops.sh" || -L "${smoke_ops_dir}/scripts/ops.sh" ]]; then
+    echo "error: smoke ${ops_bundle_name} scripts/ops.sh is missing or not executable" >&2
+    exit 1
+  fi
+  bash -n "${smoke_ops_dir}/scripts/ops.sh"
+  if ! cmp -s scripts/ops.sh "${smoke_ops_dir}/scripts/ops.sh"; then
+    echo "error: smoke ${ops_bundle_name} scripts/ops.sh does not match source" >&2
+    exit 1
+  fi
+
+  for required_tpl in deploy/gitrelay.service deploy/gitrelay.env.example deploy/gitrelay.caddy deploy/gitrelay.nginx.conf; do
+    if [[ ! -f "${smoke_ops_dir}/${required_tpl}" || -L "${smoke_ops_dir}/${required_tpl}" ]]; then
+      echo "error: smoke ${ops_bundle_name} missing required template ${required_tpl}" >&2
+      exit 1
+    fi
+    if ! cmp -s "$required_tpl" "${smoke_ops_dir}/${required_tpl}"; then
+      echo "error: smoke ${ops_bundle_name} ${required_tpl} does not match source" >&2
+      exit 1
+    fi
+  done
+fi
 
 if [[ "$smoke" == true && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
   port="$(pick_free_port)"
@@ -213,7 +287,11 @@ out_dir_abs="$(cd "$out_dir_target" && pwd -P)"
 
 for name in "${sorted_names[@]}"; do
   tmp_dest="${out_dir_abs}/.${name}.tmp.$$"
-  install -m 0755 "${stage_dir}/${name}" "$tmp_dest"
+  if [[ "$name" == *.tar.gz ]]; then
+    install -m 0644 "${stage_dir}/${name}" "$tmp_dest"
+  else
+    install -m 0755 "${stage_dir}/${name}" "$tmp_dest"
+  fi
   mv -f "$tmp_dest" "${out_dir_abs}/${name}"
 done
 
