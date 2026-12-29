@@ -54,25 +54,28 @@ git config --global --unset-all url."https://github.com/".pushInsteadOf
 
 按使用场景选择以下任一种配置方式：
 
-- **桌面端或交互式凭据辅助器**：为 `https://relay.example.com` 绑定系统钥匙串或内存缓存辅助器（如 macOS 的 `osxkeychain`、Windows 的 `manager`、Linux 的 `libsecret` 或 `cache`）。首次 `git clone` 弹出提示时，用户名填 `x-access-token`，密码填 PAT：
+- **桌面端或交互式凭据辅助器**：为 `https://relay.example.com` 绑定系统钥匙串或内存缓存辅助器（如 macOS 的 `osxkeychain`、Windows 的 `manager`、Linux 的 `libsecret` 或 `cache`）。由于 Git 按列表依次执行 `credential.helper`，先用 `--replace-all` 写入空值 `''` 可清空继承的全局与主机级辅助器，再通过 `--add` 追加中继辅助器。首次 `git clone` 弹出提示时，用户名填 `x-access-token`，密码填 PAT：
 
 ```sh
-git config --global credential.https://relay.example.com.helper cache
+git config --global --replace-all credential.https://relay.example.com.helper ''
+git config --global --add credential.https://relay.example.com.helper cache
 git clone https://relay.example.com/https://github.com/OWNER/PRIVATE_REPO
 ```
 
-- **复用本地 `gh` CLI 登录态**：因为 `gh auth login` 默认将令牌保存在 `github.com` 名下，可通过内联函数指定查询 `host=github.com`，并只保留 `username=` 与 `password=` 行（避免输出中的 `host=github.com` 覆盖外层中继域名）：
+- **复用本地 `gh` CLI 登录态**：因为 `gh auth login` 默认将令牌保存在 `github.com` 名下，可通过内联函数指定查询 `host=github.com`，并只保留 `username=` 与 `password=` 行（避免输出中的 `host=github.com` 覆盖外层中继域名）。先执行 `--replace-all ''` 再 `--add`，可清空继承辅助器并避免重复执行或在 `cache` 与 `gh` 之间切换时触发多值配置报错：
 
 ```sh
-git config --global credential.https://relay.example.com.helper \
+git config --global --replace-all credential.https://relay.example.com.helper ''
+git config --global --add credential.https://relay.example.com.helper \
   '!f() { [ "$1" = get ] && printf "%s\n" protocol=https host=github.com "" | gh auth git-credential get | grep -E "^(username|password)="; }; f'
 ```
 
-- **CI 或脚本无交互内存辅助器**：通过 `GIT_TERMINAL_PROMPT=0` 禁用终端提示，并用单引号包裹 `-c` 从环境变量读取 PAT，避免密钥展开到命令行历史或写入 `.git/config`：
+- **CI 或脚本无交互内存辅助器**：通过 `GIT_TERMINAL_PROMPT=0` 禁用终端提示，先传空值 `-c credential.https://relay.example.com.helper=` 清空继承的辅助器（避免 `credential fill` 被旧凭据遮蔽，也避免 `credential approve` 将临时令牌写入磁盘），再用单引号包裹 `-c` 从环境变量读取 PAT，防止密钥展开到命令行历史或写入 `.git/config`：
 
 ```sh
 export GITHUB_PAT="<MINIMAL_SCOPE_PAT>"
 GIT_TERMINAL_PROMPT=0 git \
+  -c credential.https://relay.example.com.helper= \
   -c 'credential.https://relay.example.com.helper=!f() { [ "$1" = get ] && printf "%s\n" "username=x-access-token" "password=${GITHUB_PAT}"; }; f' \
   clone https://relay.example.com/https://github.com/OWNER/PRIVATE_REPO
 ```
@@ -139,7 +142,7 @@ E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUM
 | 现象或状态码 | 原因 | 处理方式 |
 |---|---|---|
 | `Empty reply from server` 或 HTTP/2 `INTERNAL_ERROR` / reset | 当前机器公网出口 IP 未在反代白名单 | 用 `curl -s https://ifconfig.me` 核对出口 IP，联系服务端加入白名单 |
-| `401` 且报 `terminal prompts disabled` | 服务端已开启认证透传，但本地未给 `relay.example.com` 配置 `credential.helper` 或凭据无效 | 按第 3 节配置辅助器，用 `printf "protocol=https\nhost=relay.example.com\n\n" \| git credential fill` 自检 |
+| `401` 且报 `terminal prompts disabled` | 服务端已开启认证透传，但本地未给 `relay.example.com` 配置 `credential.helper` 或凭据无效 | 按第 3 节配置辅助器，用 `git config --show-origin --get-all credential.https://relay.example.com.helper` 核对首条为空值重置，再用 `printf "protocol=https\nhost=relay.example.com\n\n" \| git credential fill` 自检 |
 | 访问私有仓库或 LFS batch 返回 `403`（`authentication passthrough is disabled on this relay`） | 服务端未开启 `ENABLE_AUTH_PASSTHROUGH=true`，上游返回 `401` 后由中继直接以 `403` 拒绝 | 联系服务端开启 `ENABLE_AUTH_PASSTHROUGH=true`，或改用直连访问私有仓库 |
 | `git push` 返回 `403`（`git push is disabled on this relay`） | 服务端处于默认只读模式（未开启 `ENABLE_PUSH`） | 如需直推，按第 2 节配置 `pushInsteadOf` 或请服务端开启 `ENABLE_PUSH` |
 | 下载公开 Release / Archive 返回 `403`（`release downloads are disabled on this relay` / `archive downloads are disabled on this relay`） | 路径格式合法，但服务端未开启对应可选下载开关 | 联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true` 或 `ENABLE_ARCHIVE_DOWNLOAD=true` |

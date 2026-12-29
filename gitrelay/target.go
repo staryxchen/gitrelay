@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -17,6 +18,8 @@ const (
 	lfsS3UpstreamHost         = "github-cloud.s3.amazonaws.com"
 	lfsMediaUpstreamHost      = "media.githubusercontent.com"
 	codeloadUpstreamHost      = "codeload.github.com"
+	apiUpstreamHost           = "api.github.com"
+	apiMaxResponseBytes       = 4 << 20
 	maxDownloadRedirects      = 2
 	maxArchivePathSegments    = 16
 	maxArchivePathBytes       = 512
@@ -38,6 +41,7 @@ var (
 	errReleaseDisabled         = featureDisabledError("release downloads are disabled on this relay")
 	errArchiveDisabled         = featureDisabledError("archive downloads are disabled on this relay")
 	errLFSDisabled             = featureDisabledError("git lfs is disabled on this relay")
+	errAPIDisabled             = featureDisabledError("api metadata proxy is disabled on this relay")
 )
 
 func isASCIIAlphaNum(b byte) bool {
@@ -80,6 +84,7 @@ const (
 	actionArchiveDownload
 	actionLFSBatch
 	actionLFSObjectDownload
+	actionAPIMetadata
 )
 
 func (a gitAction) hasRequestBody() bool {
@@ -129,6 +134,8 @@ func (a gitAction) logName() string {
 		return "lfs_batch"
 	case actionLFSObjectDownload:
 		return "lfs_download"
+	case actionAPIMetadata:
+		return "api_metadata"
 	default:
 		return "info_refs"
 	}
@@ -160,10 +167,13 @@ func normalizeUpstreamPrefix(escapedPath string) string {
 	if _, ok := cutPrefixFold(raw, allowedUpstreamHost+"/"); ok {
 		return "https://" + raw
 	}
+	if _, ok := cutPrefixFold(raw, apiUpstreamHost+"/"); ok {
+		return "https://" + raw
+	}
 	return raw
 }
 
-func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive, allowLFS bool) (target, error) {
+func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive, allowLFS, allowAPI bool) (target, error) {
 	raw := normalizeUpstreamPrefix(escapedPath)
 	if rawQuery != "" {
 		raw += "?" + rawQuery
@@ -172,7 +182,7 @@ func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, 
 	if err != nil {
 		return target{}, errors.New("invalid upstream URL: expected an https://github.com URL")
 	}
-	return parseUpstreamURL(method, u, allowPush, allowRelease, allowArchive, allowLFS)
+	return parseUpstreamURL(method, u, allowPush, allowRelease, allowArchive, allowLFS, allowAPI)
 }
 
 func decodePathSegment(escaped string) (string, bool) {
@@ -241,7 +251,126 @@ func parseArchivePath(owner, repo, rawRepo string, escapedParts []string) (strin
 	return path, true
 }
 
-func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive, allowLFS bool) (target, error) {
+func isPositiveASCIIInt(s string) bool {
+	if len(s) == 0 || len(s) > 20 || s[0] == '0' {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	_, err := strconv.ParseUint(s, 10, 64)
+	return err == nil
+}
+
+func parseAPIMetadataQuery(rawQuery string) (string, bool) {
+	if rawQuery == "" {
+		return "", true
+	}
+	for i := range len(rawQuery) {
+		b := rawQuery[i]
+		if b < 0x20 || b == 0x7f || b == ';' {
+			return "", false
+		}
+	}
+	var perPage, page string
+	for pair := range strings.SplitSeq(rawQuery, "&") {
+		key, val, ok := strings.Cut(pair, "=")
+		if !ok || !isPositiveASCIIInt(val) {
+			return "", false
+		}
+		switch key {
+		case "per_page":
+			if perPage != "" {
+				return "", false
+			}
+			perPage = val
+		case "page":
+			if page != "" {
+				return "", false
+			}
+			page = val
+		default:
+			return "", false
+		}
+	}
+	var out []string
+	if perPage != "" {
+		out = append(out, "per_page="+perPage)
+	}
+	if page != "" {
+		out = append(out, "page="+page)
+	}
+	return strings.Join(out, "&"), true
+}
+
+func parseAPIMetadataTarget(method string, u *url.URL, allowAPI bool) (target, error) {
+	if method != http.MethodGet && method != http.MethodHead {
+		return target{}, errors.New("unsupported HTTP method for GitHub API metadata")
+	}
+	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(escapedParts) != len(parts) || len(escapedParts) < 4 || escapedParts[0] != "repos" || slices.Contains(escapedParts, "") {
+		return target{}, errors.New("unsupported GitHub API path")
+	}
+	owner, okOwner := decodePathSegment(escapedParts[1])
+	repo, okRepo := decodePathSegment(escapedParts[2])
+	if !okOwner || !okRepo || !isValidOwner(owner) || !isValidRepo(repo) ||
+		repo == "." || repo == ".." || strings.HasSuffix(repo, ".git") {
+		return target{}, errors.New("invalid owner or repository")
+	}
+	var (
+		apiPath     string
+		allowPaging bool
+	)
+	switch {
+	case len(escapedParts) == 4 && escapedParts[3] == "releases":
+		apiPath = "/repos/" + owner + "/" + repo + "/releases"
+		allowPaging = true
+	case len(escapedParts) == 5 && escapedParts[3] == "releases" && escapedParts[4] == "latest":
+		apiPath = "/repos/" + owner + "/" + repo + "/releases/latest"
+	case len(escapedParts) == 6 && escapedParts[3] == "releases" && escapedParts[4] == "tags":
+		tag, ok := decodePathSegment(escapedParts[5])
+		if !ok {
+			return target{}, errors.New("invalid GitHub API release tag")
+		}
+		apiPath = "/repos/" + owner + "/" + repo + "/releases/tags/" + tag
+	case len(escapedParts) == 5 && escapedParts[3] == "releases" && isPositiveASCIIInt(escapedParts[4]):
+		apiPath = "/repos/" + owner + "/" + repo + "/releases/" + escapedParts[4]
+	case len(escapedParts) == 4 && escapedParts[3] == "tags":
+		apiPath = "/repos/" + owner + "/" + repo + "/tags"
+		allowPaging = true
+	default:
+		return target{}, errors.New("unsupported GitHub API path")
+	}
+	var canonicalQuery string
+	if allowPaging {
+		var ok bool
+		canonicalQuery, ok = parseAPIMetadataQuery(u.RawQuery)
+		if !ok {
+			return target{}, errors.New("unsupported GitHub API query parameters")
+		}
+	} else if u.RawQuery != "" {
+		return target{}, errors.New("query parameters are not supported for this GitHub API path")
+	}
+	if !allowAPI {
+		return target{}, errAPIDisabled
+	}
+	return target{
+		Owner:  owner,
+		Repo:   repo,
+		Action: actionAPIMetadata,
+		UpstreamURL: &url.URL{
+			Scheme:   "https",
+			Host:     apiUpstreamHost,
+			Path:     apiPath,
+			RawQuery: canonicalQuery,
+		},
+	}, nil
+}
+
+func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive, allowLFS, allowAPI bool) (target, error) {
 	if u == nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" {
 		return target{}, errors.New("invalid upstream URL scheme: only https://github.com URLs are supported")
 	}
@@ -256,6 +385,9 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 	}
 	if !strings.EqualFold(u.Host, allowedUpstreamHost) {
 		host := strings.ToLower(u.Host)
+		if host == apiUpstreamHost {
+			return parseAPIMetadataTarget(method, u, allowAPI)
+		}
 		if allowLFS && isLFSStorageHost(host) {
 			if method != http.MethodGet {
 				return target{}, errors.New("unsupported HTTP method for Git LFS object download")
@@ -389,7 +521,7 @@ func parseRedirectTarget(current target, statusCode int, locations []string) (ta
 	if err != nil {
 		return target{}, err
 	}
-	next, err := parseUpstreamURL(http.MethodGet, u, false, false, false, false)
+	next, err := parseUpstreamURL(http.MethodGet, u, false, false, false, false, false)
 	if err != nil {
 		return target{}, errUnsupportedRedirect
 	}
@@ -453,7 +585,7 @@ func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode 
 	var nextURL *url.URL
 	switch {
 	case u.Host == allowedUpstreamHost:
-		next, err := parseUpstreamURL(http.MethodGet, u, false, action == actionReleaseDownload, action == actionArchiveDownload, false)
+		next, err := parseUpstreamURL(http.MethodGet, u, false, action == actionReleaseDownload, action == actionArchiveDownload, false, false)
 		if err != nil || next.Action != action {
 			return nil, errUnsupportedRedirect
 		}

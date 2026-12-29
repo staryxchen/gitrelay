@@ -1147,12 +1147,74 @@ test_feature_startup_log_mismatch_detected() {
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
   local jfile="${dir}/journal.log"
+  local sc_log="${dir}/systemctl.log"
   echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"lfs_enabled":false}' > "$jfile"
 
-  if STUB_JOURNAL_FILE="$jfile" \
-     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download >/dev/null 2>&1; then
+  # Case 1: Newly created ENV_FILE is removed and gitrelay is restarted twice (initial + rollback)
+  local err_out=""
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download 2>&1
+  )"; then
     return 1
   fi
+  grep -q 'release_download_enabled(expected=true)' <<< "$err_out"
+  grep -q "warn: rolled back ${envf} and gitrelay is healthy" <<< "$err_out"
+  [[ ! -e "$envf" ]]
+  [[ "$(grep -c '^restart gitrelay$' "$sc_log")" == "2" ]]
+
+  # Retrying after rollback must not falsely exit 0 as unchanged
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download 2>&1
+  )"; then
+    return 1
+  fi
+  if grep -q '^unchanged:' <<< "$err_out"; then
+    return 1
+  fi
+  [[ ! -e "$envf" ]]
+
+  # Case 2: Pre-existing ENV_FILE is restored with original content and permissions
+  cat > "$envf" <<'EOF'
+# Original config
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_RELEASE_DOWNLOAD=false
+EOF
+  chmod 0640 "$envf"
+  : > "$sc_log"
+
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'release_download_enabled(expected=true)' <<< "$err_out"
+  grep -q "warn: rolled back ${envf} and gitrelay is healthy" <<< "$err_out"
+  grep -q '^# Original config$' "$envf"
+  grep -q '^ENABLE_RELEASE_DOWNLOAD=false$' "$envf"
+  if grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' "$envf"; then
+    return 1
+  fi
+  local mode
+  mode="$(stat -c '%a' "$envf")"
+  [[ "$mode" == "640" ]]
+  [[ "$(grep -c '^restart gitrelay$' "$sc_log")" == "2" ]]
+
+  # Retrying with a matching startup log succeeds cleanly (not unchanged)
+  local retry_out=""
+  retry_out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download
+  )"
+  grep -q '^enabled: release-download ' <<< "$retry_out"
+  if grep -q '^unchanged:' <<< "$retry_out"; then
+    return 1
+  fi
+  grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' "$envf"
 }
 
 test_feature_lfs_enable_disable_and_rollback() {
@@ -1220,16 +1282,66 @@ test_feature_lfs_startup_log_mismatch_detected() {
   local caddyfile="${dir}/Caddyfile"
   cp "${repo_root}/deploy/gitrelay.caddy" "$caddyfile"
   local jfile="${dir}/journal.log"
+  local sc_log="${dir}/systemctl.log"
   echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"lfs_enabled":false}' > "$jfile"
 
+  # Case 1: Newly created ENV_FILE is removed and gitrelay is restarted twice (initial + rollback)
   local err_out=""
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" lfs 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'lfs_enabled(expected=true)' <<< "$err_out"
+  grep -q "warn: rolled back ${envf} and gitrelay is healthy" <<< "$err_out"
+  [[ ! -e "$envf" ]]
+  [[ "$(grep -c '^restart gitrelay$' "$sc_log")" == "2" ]]
+
+  # Case 2: Pre-existing ENV_FILE is restored with original content and permissions, and retry is not unchanged
+  cat > "$envf" <<'EOF'
+# Original LFS config
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_LFS=false
+EOF
+  chmod 0640 "$envf"
+  : > "$sc_log"
+
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" lfs 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'lfs_enabled(expected=true)' <<< "$err_out"
+  grep -q "warn: rolled back ${envf} and gitrelay is healthy" <<< "$err_out"
+  grep -q '^# Original LFS config$' "$envf"
+  grep -q '^ENABLE_LFS=false$' "$envf"
+  if grep -q '^ENABLE_LFS=true$' "$envf"; then
+    return 1
+  fi
+  local mode
+  mode="$(stat -c '%a' "$envf")"
+  [[ "$mode" == "640" ]]
+  [[ "$(grep -c '^restart gitrelay$' "$sc_log")" == "2" ]]
+
+  local list_out=""
+  list_out="$("$OPS_SH" feature list --env-file "$envf")"
+  grep -q '^ENABLE_LFS=false$' <<< "$list_out"
+
+  # Retrying on mismatch must fail again rather than returning 0 as unchanged
   if err_out="$(
     STUB_JOURNAL_FILE="$jfile" \
     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" lfs 2>&1
   )"; then
     return 1
   fi
-  grep -q 'lfs_enabled(expected=true)' <<< "$err_out"
+  if grep -q '^unchanged:' <<< "$err_out"; then
+    return 1
+  fi
+  grep -q '^ENABLE_LFS=false$' "$envf"
 }
 
 test_status_reports_lfs_feature_and_metrics() {
