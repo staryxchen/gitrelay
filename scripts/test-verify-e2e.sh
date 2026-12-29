@@ -52,18 +52,16 @@ _selftest_nonzero_followed_by_pass() {
 test_runner_enforces_errexit_in_subshell() {
   local dir="$1"
   local selftest_tmp="${dir}/selftest_tmp"
+  local selftest_out="${dir}/selftest.out"
   mkdir -p "$selftest_tmp"
-  local out
-  out="$(
-    TMP_ROOT="$selftest_tmp"
-    TESTS_RUN=0
-    TESTS_FAILED=0
-    run_test "selftest non-zero followed by pass" _selftest_nonzero_followed_by_pass 2>&1
-    printf 'SELFTEST_SUMMARY:%d:%d\n' "$TESTS_RUN" "$TESTS_FAILED"
-  )"
-  grep -q '^FAIL: selftest non-zero followed by pass$' <<< "$out"
-  grep -q 'command failed (exit 1) at line [0-9]\+: grep -q' <<< "$out"
-  grep -q '^SELFTEST_SUMMARY:1:1$' <<< "$out"
+  TMP_ROOT="$selftest_tmp"
+  local TESTS_RUN=0
+  local TESTS_FAILED=0
+  run_test "selftest non-zero followed by pass" _selftest_nonzero_followed_by_pass >"$selftest_out" 2>&1
+  printf 'SELFTEST_SUMMARY:%d:%d\n' "$TESTS_RUN" "$TESTS_FAILED" >>"$selftest_out"
+  grep -q '^FAIL: selftest non-zero followed by pass$' "$selftest_out"
+  grep -q 'command failed (exit 1) at line [0-9]\+: grep -q' "$selftest_out"
+  grep -q '^SELFTEST_SUMMARY:1:1$' "$selftest_out"
 }
 
 make_stubs() {
