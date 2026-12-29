@@ -94,7 +94,7 @@ systemctl status gitrelay --no-pager
 - 将 `relay.example.com` 换成独立子域名，避免与其他代理混在同一个站点块。
 - 将 `<ALLOWED_CLIENT_IP>` 替换为允许访问的固定出口 IP，多个 IP 用空格分隔；站点通过 `handle @allowed { ... } handle { abort }` 实现默认拒绝。
 - `/healthz` 和 `/metrics` 对公网返回 `404`，只在本机回环调试查看。
-- `log` 块保留 `level ERROR`，并通过 `format filter`（显式 `wrap json` 以同时兼容 Caddy 2.6.x 与 2.7+）删除 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`。
+- `log` 块保留 `level ERROR`，并通过 `format filter`（显式 `wrap json` 以同时兼容 Caddy 2.6.x 与 2.7+）删除 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization`、`resp_headers>Set-Cookie` 与 `request>uri`。删除 `request>uri` 可确保开启只读 Git LFS 后，上游 5xx 错误日志也不会落盘 LFS 对象路径或预签名查询参数（与 [2.2 接入宿主机 Nginx](#22-接入宿主机-nginx) 的错误日志约束一致）。
 - `flush_interval -1` 必须保留，防止反代缓冲 packfile 或拖慢进度输出。若使用 Nginx，参见 [2.2 接入宿主机 Nginx](#22-接入宿主机-nginx)。
 
 修改后先备份并校验，不要直接重启线上 Caddy：
@@ -278,8 +278,11 @@ systemctl restart gitrelay
 # 查看当前生效的开关与默认值
 ./scripts/ops.sh feature list
 
-# 开启私密仓库凭据透传（自动校验 Caddy 日志脱敏配置）
+# 开启私密仓库凭据透传（自动按目标站点校验 Caddy 日志脱敏配置）
 ./scripts/ops.sh feature enable auth-passthrough
+
+# 多站点 Caddyfile 可通过 --site（或环境变量 RELAY_SITE）指定目标站点
+./scripts/ops.sh feature enable --site relay.example.com auth-passthrough
 
 # 开启 git push（若尚未开启凭据透传，可附带 --with-auth-passthrough；可选调整推送上限）
 ./scripts/ops.sh feature enable push --with-auth-passthrough --push-max-bytes 134217728
@@ -290,7 +293,7 @@ systemctl restart gitrelay
 # 开启公开 Archive 源码包流式下载（.tar.gz / .zip，独立于凭据透传）
 ./scripts/ops.sh feature enable archive-download
 
-# 开启只读 Git LFS 代理（独立于凭据透传，公开仓库无需开启 auth-passthrough；对象存储下载跳绝不转发 Authorization / Cookie）
+# 开启只读 Git LFS 代理（独立于凭据透传，公开仓库无需开启 auth-passthrough；自动校验目标站点 Caddy `request>uri` 删除；对象存储下载跳绝不转发 Authorization / Cookie）
 ./scripts/ops.sh feature enable lfs
 
 # 关闭指定能力（关闭 auth-passthrough 前需先关闭 push）
@@ -300,7 +303,7 @@ systemctl restart gitrelay
 ```
 
 - `feature enable` 与 `feature disable` 在 `flock` 锁保护下原位更新 `/etc/gitrelay/gitrelay.env`（目录不存在时自动创建），保留注释与无关配置，原子替换并保持原文件权限，随后重启 `gitrelay`、轮询 `healthcheck` 并核对 `journalctl` 启动日志中的生效开关。
-- 开启 `auth-passthrough` 或 `push` 前，脚本会自动执行 `caddy validate` 与 `caddy adapt`，确认未开启 `"log_credentials": true` 且 `format filter` 已删除 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`。若使用 Nginx 等非 Caddy 反代，确认反代日志已脱敏后可显式传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`。
+- 开启 `auth-passthrough`、`push` 或 `lfs` 前，脚本会自动按 `--site`（或环境变量 `RELAY_SITE`）解析目标站点（`Caddyfile` 仅含一个 `@allowed remote_ip` 站点时自动选中；存在多个站点且未指定 `--site` 时直接拒绝），执行 `caddy validate` 与 `caddy adapt`，校验目标站点所属服务器未开启 `"log_credentials": true`，且目标站点映射的全部日志器（`apps.http.servers.*.logs.logger_names`，未显式映射时回退至 `default_logger_name`）均使用 `format filter` 并删除所需字段：`auth-passthrough` 与 `push` 要求删除 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`；`lfs` 要求删除 `request>uri`（防止上游 5xx 错误日志落盘 LFS 对象路径或预签名查询参数）。若使用 Nginx 等非 Caddy 反代，按 [2.2 接入宿主机 Nginx](#22-接入宿主机-nginx) 确认反代错误日志脱敏后可显式传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`。
 - 依赖与边界校验：`feature enable push` 要求 `ENABLE_AUTH_PASSTHROUGH=true`（已开启或同时传入 `--with-auth-passthrough`）；`feature disable auth-passthrough` 在 `ENABLE_PUSH=true` 时拒绝执行；`--push-max-bytes` 校验范围为 `1` 到 `1073741824`（1 GiB）。
 
 ### 5.2 手工核查 Caddy 脱敏与编辑环境变量（回退方案）
@@ -314,8 +317,8 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 
 核对两项关键条件：
 
-- 全局 `apps.http.servers` 未启用 `"log_credentials": true`（避免上游错误写入 `http.log.error` 时泄漏凭据）。
-- 站点日志编码器使用 `filter` 并包含 `wrap: json`，且将 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization` 与 `resp_headers>Set-Cookie`（JSON 输出中 `>` 转义为 `\u003e`）全部设为 `delete`。
+- 目标站点所属的 `apps.http.servers.<server>.logs` 未启用 `"log_credentials": true`（避免上游错误写入 `http.log.error` 时泄漏凭据）。
+- 目标站点通过 `apps.http.servers.<server>.logs.logger_names`（或未显式映射时的 `default_logger_name`）关联的全部日志器均使用 `format: "filter"`（包含 `wrap: json`），且将 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization`、`resp_headers>Set-Cookie`（开启 `auth-passthrough` / `push` 时必需）以及 `request>uri`（开启 `lfs` 时必需，用于避免上游 5xx 错误日志记录 LFS 对象路径或预签名查询参数；JSON 输出中 `>` 转义为 `\u003e`）全部设为 `delete`。
 
 校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true` 或 `ENABLE_LFS=true`），执行 `systemctl restart gitrelay && ./scripts/ops.sh status` 确认 `[OK] features:` 与预期一致（若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`）。
 
