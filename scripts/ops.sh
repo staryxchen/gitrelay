@@ -2026,6 +2026,8 @@ cmd_feature_modify() {
   local feature_ok=true
   if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
     feature_ok=false
+  elif ! verify_startup_log_flags "$exp_auth" "$exp_push" "$exp_rel" "$exp_arc" "$exp_lfs" "$restart_since"; then
+    feature_ok=false
   fi
 
   if [[ "$feature_ok" == false ]]; then
@@ -2047,10 +2049,6 @@ cmd_feature_modify() {
     else
       echo "error: failed to roll back ${ENV_FILE} and recover gitrelay; manual intervention required" >&2
     fi
-    return 1
-  fi
-
-  if ! verify_startup_log_flags "$exp_auth" "$exp_push" "$exp_rel" "$exp_arc" "$exp_lfs" "$restart_since"; then
     return 1
   fi
 
