@@ -11,18 +11,18 @@ import (
 )
 
 const (
-	allowedUpstreamHost       = "github.com"
-	releaseAssetsUpstreamHost = "release-assets.githubusercontent.com"
-	objectsUpstreamHost       = "objects.githubusercontent.com"
-	lfsCloudUpstreamHost      = "github-cloud.githubusercontent.com"
-	lfsS3UpstreamHost         = "github-cloud.s3.amazonaws.com"
-	lfsMediaUpstreamHost      = "media.githubusercontent.com"
-	codeloadUpstreamHost      = "codeload.github.com"
-	apiUpstreamHost           = "api.github.com"
-	apiMaxResponseBytes       = 4 << 20
-	maxDownloadRedirects      = 2
-	maxArchivePathSegments    = 16
-	maxArchivePathBytes       = 512
+	allowedUpstreamHost             = "github.com"
+	releaseAssetsUpstreamHost       = "release-assets.githubusercontent.com"
+	objectsUpstreamHost             = "objects.githubusercontent.com"
+	lfsCloudUpstreamHost            = "github-cloud.githubusercontent.com"
+	lfsS3UpstreamHost               = "github-cloud.s3.amazonaws.com"
+	lfsMediaUpstreamHost            = "media.githubusercontent.com"
+	codeloadUpstreamHost            = "codeload.github.com"
+	apiUpstreamHost                 = "api.github.com"
+	releaseMetadataMaxResponseBytes = 4 << 20
+	maxDownloadRedirects            = 2
+	maxArchivePathSegments          = 16
+	maxArchivePathBytes             = 512
 )
 
 type featureDisabledError string
@@ -41,7 +41,7 @@ var (
 	errReleaseDisabled         = featureDisabledError("release downloads are disabled on this relay")
 	errArchiveDisabled         = featureDisabledError("archive downloads are disabled on this relay")
 	errLFSDisabled             = featureDisabledError("git lfs is disabled on this relay")
-	errAPIDisabled             = featureDisabledError("api metadata proxy is disabled on this relay")
+	errReleaseMetadataDisabled = featureDisabledError("release metadata proxy is disabled on this relay")
 )
 
 func isASCIIAlphaNum(b byte) bool {
@@ -84,7 +84,7 @@ const (
 	actionArchiveDownload
 	actionLFSBatch
 	actionLFSObjectDownload
-	actionAPIMetadata
+	actionReleaseMetadata
 )
 
 func (a gitAction) hasRequestBody() bool {
@@ -134,8 +134,8 @@ func (a gitAction) logName() string {
 		return "lfs_batch"
 	case actionLFSObjectDownload:
 		return "lfs_download"
-	case actionAPIMetadata:
-		return "api_metadata"
+	case actionReleaseMetadata:
+		return "release_metadata"
 	default:
 		return "info_refs"
 	}
@@ -173,7 +173,7 @@ func normalizeUpstreamPrefix(escapedPath string) string {
 	return raw
 }
 
-func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive, allowLFS, allowAPI bool) (target, error) {
+func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive, allowLFS, allowReleaseMetadata bool) (target, error) {
 	raw := normalizeUpstreamPrefix(escapedPath)
 	if rawQuery != "" {
 		raw += "?" + rawQuery
@@ -182,7 +182,7 @@ func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, 
 	if err != nil {
 		return target{}, errors.New("invalid upstream URL: expected an https://github.com URL")
 	}
-	return parseUpstreamURL(method, u, allowPush, allowRelease, allowArchive, allowLFS, allowAPI)
+	return parseUpstreamURL(method, u, allowPush, allowRelease, allowArchive, allowLFS, allowReleaseMetadata)
 }
 
 func decodePathSegment(escaped string) (string, bool) {
@@ -264,7 +264,7 @@ func isPositiveASCIIInt(s string) bool {
 	return err == nil
 }
 
-func parseAPIMetadataQuery(rawQuery string) (string, bool) {
+func parseReleaseMetadataQuery(rawQuery string) (string, bool) {
 	if rawQuery == "" {
 		return "", true
 	}
@@ -305,7 +305,7 @@ func parseAPIMetadataQuery(rawQuery string) (string, bool) {
 	return strings.Join(out, "&"), true
 }
 
-func parseAPIMetadataTarget(method string, u *url.URL, allowAPI bool) (target, error) {
+func parseReleaseMetadataTarget(method string, u *url.URL, allowReleaseMetadata bool) (target, error) {
 	if method != http.MethodGet && method != http.MethodHead {
 		return target{}, errors.New("unsupported HTTP method for GitHub API metadata")
 	}
@@ -347,20 +347,20 @@ func parseAPIMetadataTarget(method string, u *url.URL, allowAPI bool) (target, e
 	var canonicalQuery string
 	if allowPaging {
 		var ok bool
-		canonicalQuery, ok = parseAPIMetadataQuery(u.RawQuery)
+		canonicalQuery, ok = parseReleaseMetadataQuery(u.RawQuery)
 		if !ok {
 			return target{}, errors.New("unsupported GitHub API query parameters")
 		}
 	} else if u.RawQuery != "" {
 		return target{}, errors.New("query parameters are not supported for this GitHub API path")
 	}
-	if !allowAPI {
-		return target{}, errAPIDisabled
+	if !allowReleaseMetadata {
+		return target{}, errReleaseMetadataDisabled
 	}
 	return target{
 		Owner:  owner,
 		Repo:   repo,
-		Action: actionAPIMetadata,
+		Action: actionReleaseMetadata,
 		UpstreamURL: &url.URL{
 			Scheme:   "https",
 			Host:     apiUpstreamHost,
@@ -370,7 +370,7 @@ func parseAPIMetadataTarget(method string, u *url.URL, allowAPI bool) (target, e
 	}, nil
 }
 
-func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive, allowLFS, allowAPI bool) (target, error) {
+func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive, allowLFS, allowReleaseMetadata bool) (target, error) {
 	if u == nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" {
 		return target{}, errors.New("invalid upstream URL scheme: only https://github.com URLs are supported")
 	}
@@ -386,7 +386,7 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 	if !strings.EqualFold(u.Host, allowedUpstreamHost) {
 		host := strings.ToLower(u.Host)
 		if host == apiUpstreamHost {
-			return parseAPIMetadataTarget(method, u, allowAPI)
+			return parseReleaseMetadataTarget(method, u, allowReleaseMetadata)
 		}
 		if allowLFS && isLFSStorageHost(host) {
 			if method != http.MethodGet {

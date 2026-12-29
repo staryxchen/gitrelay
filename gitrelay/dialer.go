@@ -50,7 +50,7 @@ func publicIP(ip netip.Addr) bool {
 type lookupFunc func(context.Context, string, string) ([]netip.Addr, error)
 type dialFunc func(context.Context, string, string) (net.Conn, error)
 
-func isAllowedDialHost(host string, allowRelease, allowArchive, allowLFS, allowAPI bool) bool {
+func isAllowedDialHost(host string, allowRelease, allowArchive, allowLFS, allowReleaseMetadata bool) bool {
 	if host == allowedUpstreamHost {
 		return true
 	}
@@ -63,7 +63,7 @@ func isAllowedDialHost(host string, allowRelease, allowArchive, allowLFS, allowA
 	if allowLFS && isLFSStorageHost(host) {
 		return true
 	}
-	return allowAPI && host == apiUpstreamHost
+	return allowReleaseMetadata && host == apiUpstreamHost
 }
 
 const (
@@ -111,12 +111,12 @@ func dialAttemptDeadline(now, deadline time.Time, remaining int) time.Time {
 	return now.Add(share)
 }
 
-func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease, allowArchive, allowLFS, allowAPI bool) dialFunc {
+func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease, allowArchive, allowLFS, allowReleaseMetadata bool) dialFunc {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		ctx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
 		defer cancel()
 		host, port, err := net.SplitHostPort(address)
-		if err != nil || port != "443" || !isAllowedDialHost(host, allowRelease, allowArchive, allowLFS, allowAPI) {
+		if err != nil || port != "443" || !isAllowedDialHost(host, allowRelease, allowArchive, allowLFS, allowReleaseMetadata) {
 			return nil, errInvalidDialAddr
 		}
 		ips, err := lookup(ctx, "ip", host)
@@ -154,11 +154,11 @@ func guardedDial(lookup lookupFunc, dial dialFunc, allowRelease, allowArchive, a
 	}
 }
 
-func newUpstreamClient(concurrency int, allowRelease, allowArchive, allowLFS, allowAPI bool) *http.Client {
+func newUpstreamClient(concurrency int, allowRelease, allowArchive, allowLFS, allowReleaseMetadata bool) *http.Client {
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		Proxy:             nil,
-		DialContext:       guardedDial(net.DefaultResolver.LookupNetIP, dialer.DialContext, allowRelease, allowArchive, allowLFS, allowAPI),
+		DialContext:       guardedDial(net.DefaultResolver.LookupNetIP, dialer.DialContext, allowRelease, allowArchive, allowLFS, allowReleaseMetadata),
 		ForceAttemptHTTP2: true, DisableCompression: true,
 		TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 60 * time.Second,
 		ExpectContinueTimeout: time.Second, IdleConnTimeout: 90 * time.Second,

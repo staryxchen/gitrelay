@@ -105,7 +105,14 @@ curl -f -o commit.zip \
 ```
 
 - **Git LFS 只读拉取（需服务端开启 `ENABLE_LFS=true`）**：当服务端开启 `ENABLE_LFS=true` 后，客户端按常规方式通过中继克隆或拉取包含 Git LFS 资产的公开仓库即可；服务端会自动代理 `POST /info/lfs/objects/batch`、将响应中的 `actions.download.href` 改写为中继地址，并流式转发白名单对象存储（`objects.githubusercontent.com`、`github-cloud.githubusercontent.com`、`github-cloud.s3.amazonaws.com`、`media.githubusercontent.com`）的下载流量（支持 `Range` 断点续传）。克隆私密 LFS 仓库需服务端同时开启 `ENABLE_AUTH_PASSTHROUGH=true`，客户端沿用第 3 节的本地 `credential.helper`，凭据仅在 batch 请求阶段发往 `github.com`，对象存储下载跳会自动剥离 `Authorization` 与 `Cookie`。本功能为只读模式，不支持 LFS 上传推送。
-- **边界提醒**：`gitrelay` 默认仅代理 Git Smart HTTP，不代理 `raw.githubusercontent.com`；公开 Release 资产下载、公开 Archive 源码包下载与只读 Git LFS 代理需服务端分别显式开启 `ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true` 与 `ENABLE_LFS=true`。默认未开启 `ENABLE_LFS` 时，克隆含 LFS 资产的仓库会返回 `403`。
+- **公开 Release/Tag 元数据 API 查询（需服务端开启 `ENABLE_RELEASE_METADATA=true`）**：仅限公开仓库，支持无请求体的 `GET`/`HEAD` 访问 `api.github.com/repos/OWNER/REPO` 下的 `/releases`、`/releases/latest`、`/releases/tags/TAG`、`/releases/ID` 与 `/tags`（仅 `/releases` 与 `/tags` 支持正整数 `per_page` 与 `page`）。无论是否开启 `ENABLE_AUTH_PASSTHROUGH`，该路径均绝不转发 `Authorization` 或 `Cookie`；响应体上限 `4 MiB` 且不改写 JSON 中的 `browser_download_url`。建议配合 `If-None-Match` / `ETag`（支持 `304 Not Modified`）节省未认证 API 配额（共享 VPS 出口 IP 每小时 60 次）：
+
+```sh
+curl -fsS https://relay.example.com/https://api.github.com/repos/OWNER/REPO/releases/latest
+curl -fsS "https://relay.example.com/api.github.com/repos/OWNER/REPO/tags?per_page=10&page=1"
+```
+
+- **边界提醒**：`gitrelay` 默认仅代理 Git Smart HTTP，不代理 `raw.githubusercontent.com`；公开 Release 资产下载、公开 Archive 源码包下载、只读 Git LFS 代理与公开 Release/Tag 元数据 API 需服务端分别显式开启 `ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true`、`ENABLE_LFS=true` 与 `ENABLE_RELEASE_METADATA=true`。默认未开启 `ENABLE_LFS` 时，克隆含 LFS 资产的仓库会返回 `403`。
 
 ## 5. 端到端自检与常见报错排查
 
@@ -122,6 +129,7 @@ curl -f -o commit.zip \
 - `E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/...`：验证开启 `ENABLE_RELEASE_DOWNLOAD=true` 后的公开 Release 资产流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`Range: bytes=0-63` 的 `206` 断点续传与携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
 - `E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/...`：验证开启 `ENABLE_ARCHIVE_DOWNLOAD=true` 后的公开 Archive 源码包流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`GET 200` 非空流与携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
 - `E2E_LFS_REPO=OWNER/REPO`：验证开启 `ENABLE_LFS=true` 后的只读 Git LFS 行为（校验 `upload` batch 返回 `403`、携带查询参数返回 `400`、`download` batch 返回 `200` 且将 `href` 改写为中继地址，以及白名单对象存储流式下载）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
+- `E2E_RELEASE_METADATA_REPO=OWNER/REPO`：验证开启 `ENABLE_RELEASE_METADATA=true` 后的公开只读 Release/Tag 元数据 API（依次校验 `/releases/latest` 的 `HEAD 200` 与 `GET 200` 非空响应、`/tags?per_page=1&page=1` 的 `GET 200` 非空响应、`/issues` 与带查询参数的 `/releases/latest?extra=1` 返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
 
 ```sh
 # 服务端同时开启多项可选能力时，一并传入全部已开启能力对应的 E2E_* 变量
@@ -147,6 +155,7 @@ E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUM
 | `git push` 返回 `403`（`git push is disabled on this relay`） | 服务端处于默认只读模式（未开启 `ENABLE_PUSH`） | 如需直推，按第 2 节配置 `pushInsteadOf` 或请服务端开启 `ENABLE_PUSH` |
 | 下载公开 Release / Archive 返回 `403`（`release downloads are disabled on this relay` / `archive downloads are disabled on this relay`） | 路径格式合法，但服务端未开启对应可选下载开关 | 联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true` 或 `ENABLE_ARCHIVE_DOWNLOAD=true` |
 | Git LFS 拉取或推送返回 `403`（`git lfs is disabled on this relay` / `git lfs upload is disabled on this relay`） | 服务端未开启 `ENABLE_LFS=true`，或触发了 LFS 上传（只读 LFS 代理无条件拒绝 `operation: "upload"`，与 `ENABLE_PUSH` 无关） | 联系服务端开启 `ENABLE_LFS=true`；只读中继不支持 LFS 上传，推送请直连上游 |
+| 查询 Release/Tag 元数据 API 返回 `403`（`release metadata proxy is disabled on this relay`） | 路径格式合法，但服务端未开启 `ENABLE_RELEASE_METADATA=true` | 联系服务端开启 `ENABLE_RELEASE_METADATA=true` |
 | 请求返回 `400`（如 `missing GitHub path suffix`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（缺少 Git Smart HTTP 或下载后缀）、使用了非 `https://github.com` 协议/主机、携带非法查询参数，或属于不支持的 GitHub 路径（如 Raw） | 核对目标地址格式并使用 `git clone` / `curl` 请求受支持端点；Raw 不在中继支持范围内 |
 | 请求返回 `413`（响应体包含当前生效的 MiB 与字节上限） | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB、LFS batch 固定 1 MiB） | 拆分提交历史后再推送，或按需由服务端调整 `GIT_REQUEST_MAX_BYTES` / `GIT_PUSH_MAX_BYTES` |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |

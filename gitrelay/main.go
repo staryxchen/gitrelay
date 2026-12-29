@@ -53,7 +53,7 @@ Environment:
   ENABLE_RELEASE_DOWNLOAD  Allow public GitHub Release asset downloads (default false; true or false)
   ENABLE_ARCHIVE_DOWNLOAD  Allow public GitHub Archive downloads (default false; true or false)
   ENABLE_LFS               Allow read-only Git LFS batch and object downloads (default false; true or false)
-  ENABLE_API_PROXY         Allow read-only api.github.com release and tag metadata proxy (default false; true or false)`
+  ENABLE_RELEASE_METADATA  Allow public read-only GitHub release and tag metadata API (default false; true or false)`
 
 type buildInfo struct {
 	Version   string
@@ -242,7 +242,7 @@ func run(log *slog.Logger, info buildInfo) error {
 	if err != nil {
 		return err
 	}
-	client := newUpstreamClient(c.Concurrency, c.EnableReleaseDownload, c.EnableArchiveDownload, c.EnableLFS, c.EnableAPIProxy)
+	client := newUpstreamClient(c.Concurrency, c.EnableReleaseDownload, c.EnableArchiveDownload, c.EnableLFS, c.EnableReleaseMetadata)
 	defer client.CloseIdleConnections()
 	server := &http.Server{
 		Addr:              c.Listen,
@@ -259,7 +259,7 @@ func run(log *slog.Logger, info buildInfo) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	log.Info("service started", "listen", c.Listen, "version", info.Version, "commit", info.Commit, "built", info.BuildTime, "auth_passthrough", c.AuthPassthrough, "push_enabled", c.EnablePush, "release_download_enabled", c.EnableReleaseDownload, "archive_download_enabled", c.EnableArchiveDownload, "lfs_enabled", c.EnableLFS, "api_proxy_enabled", c.EnableAPIProxy)
+	log.Info("service started", "listen", c.Listen, "version", info.Version, "commit", info.Commit, "built", info.BuildTime, "auth_passthrough", c.AuthPassthrough, "push_enabled", c.EnablePush, "release_download_enabled", c.EnableReleaseDownload, "archive_download_enabled", c.EnableArchiveDownload, "lfs_enabled", c.EnableLFS, "release_metadata_enabled", c.EnableReleaseMetadata)
 	select {
 	case err := <-done:
 		return err

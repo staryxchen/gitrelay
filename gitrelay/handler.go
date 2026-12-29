@@ -50,7 +50,7 @@ type counters struct {
 	archiveDownloads    atomic.Int64
 	lfsBatch            atomic.Int64
 	lfsDownloads        atomic.Int64
-	apiRequests         atomic.Int64
+	releaseMetadata     atomic.Int64
 	reqBytes            atomic.Int64
 	respBytes           atomic.Int64
 	upstreamErrors      atomic.Int64
@@ -341,7 +341,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		writeRateLimitError(w, r, "request rate exceeded")
 		return
 	}
-	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableLFS, h.cfg.EnableAPIProxy)
+	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableLFS, h.cfg.EnableReleaseMetadata)
 	if err != nil {
 		if errors.Is(err, errFeatureDisabled) {
 			errorKind = "feature_disabled"
@@ -375,8 +375,8 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.stats.lfsBatch.Add(1)
 	case actionLFSObjectDownload:
 		h.stats.lfsDownloads.Add(1)
-	case actionAPIMetadata:
-		h.stats.apiRequests.Add(1)
+	case actionReleaseMetadata:
+		h.stats.releaseMetadata.Add(1)
 	}
 	if !target.Action.hasRequestBody() && (r.ContentLength > 0 || len(r.TransferEncoding) > 0) {
 		errorKind = "unexpected_body"
@@ -519,7 +519,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.log.Warn("upstream error response", "action", action, "repo", repo, "status", resp.StatusCode)
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 &&
-		!(target.Action == actionAPIMetadata && resp.StatusCode == http.StatusNotModified && len(resp.Header.Values("Location")) == 0) {
+		!(target.Action == actionReleaseMetadata && resp.StatusCode == http.StatusNotModified && len(resp.Header.Values("Location")) == 0) {
 		next, redirErr := parseRedirectTarget(target, resp.StatusCode, resp.Header.Values("Location"))
 		if redirErr != nil {
 			h.stats.upstreamErrors.Add(1)
@@ -533,7 +533,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
-	if !h.cfg.AuthPassthrough && !target.Action.isObjectDownload() && resp.StatusCode == http.StatusUnauthorized {
+	if !h.cfg.AuthPassthrough && !target.Action.isObjectDownload() && target.Action != actionReleaseMetadata && resp.StatusCode == http.StatusUnauthorized {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		errorKind = "feature_disabled"
 		writeTargetError(w, target.Action, errAuthPassthroughDisabled.Error(), http.StatusForbidden)
@@ -591,21 +591,21 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(rewritten)
 		return
 	}
-	if target.Action == actionAPIMetadata && resp.ContentLength > apiMaxResponseBytes {
+	if target.Action == actionReleaseMetadata && resp.ContentLength > releaseMetadataMaxResponseBytes {
 		h.stats.upstreamErrors.Add(1)
-		errorKind = "api_response_too_large"
-		http.Error(w, "upstream api response too large", http.StatusBadGateway)
+		errorKind = "release_metadata_too_large"
+		http.Error(w, "upstream release metadata response too large", http.StatusBadGateway)
 		return
 	}
 	copyResponseHeaders(w.Header(), resp.Header, resp.StatusCode, target.Action, h.cfg.AuthPassthrough)
 	w.WriteHeader(resp.StatusCode)
-	if r.Method == http.MethodHead || (target.Action == actionAPIMetadata && resp.StatusCode == http.StatusNotModified) {
+	if r.Method == http.MethodHead || (target.Action == actionReleaseMetadata && resp.StatusCode == http.StatusNotModified) {
 		return
 	}
 	bufp := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufp)
 	flushInterval := gitFlushInterval
-	if target.Action.isObjectDownload() || target.Action == actionAPIMetadata {
+	if target.Action.isObjectDownload() || target.Action == actionReleaseMetadata {
 		flushInterval = 0
 	}
 	writer := &flushWriter{
@@ -616,33 +616,33 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		now:       h.now,
 	}
 	var src io.Reader = resp.Body
-	if target.Action == actionAPIMetadata {
-		src = io.LimitReader(resp.Body, apiMaxResponseBytes)
+	if target.Action == actionReleaseMetadata {
+		src = io.LimitReader(resp.Body, releaseMetadataMaxResponseBytes)
 	}
 	n, copyErr := io.CopyBuffer(writer, src, *bufp)
-	apiOverflow := false
-	if copyErr == nil && target.Action == actionAPIMetadata && n == apiMaxResponseBytes {
+	releaseMetadataOverflow := false
+	if copyErr == nil && target.Action == actionReleaseMetadata && n == releaseMetadataMaxResponseBytes {
 		var extra [1]byte
 		extraN, extraErr := resp.Body.Read(extra[:])
 		if extraN > 0 {
-			apiOverflow = true
+			releaseMetadataOverflow = true
 		} else if extraErr != nil && !errors.Is(extraErr, io.EOF) {
 			copyErr = extraErr
 		}
 	}
-	if copyErr == nil && !apiOverflow {
+	if copyErr == nil && !releaseMetadataOverflow {
 		copyErr = writer.Flush()
 	}
-	complete := copyErr == nil && !apiOverflow && r.Context().Err() == nil &&
+	complete := copyErr == nil && !releaseMetadataOverflow && r.Context().Err() == nil &&
 		(resp.ContentLength < 0 || n == resp.ContentLength)
 	if !complete {
 		if r.Context().Err() != nil {
 			h.stats.clientAborts.Add(1)
 			errorKind = "client_abort"
-		} else if apiOverflow {
+		} else if releaseMetadataOverflow {
 			h.stats.upstreamErrors.Add(1)
-			errorKind = "api_response_too_large"
-			h.log.Error("api response exceeded limit", "action", action, "repo", repo, "bytes", n)
+			errorKind = "release_metadata_too_large"
+			h.log.Error("release metadata response exceeded limit", "action", action, "repo", repo, "bytes", n)
 		} else {
 			h.stats.upstreamErrors.Add(1)
 			errorKind = "stream_interrupted"
@@ -755,7 +755,7 @@ func isLFSBatchRoute(r *http.Request) bool {
 		parts[5] == "batch"
 }
 
-func isAPIMetadataRoute(escapedPath string) bool {
+func isReleaseMetadataRoute(escapedPath string) bool {
 	raw := normalizeUpstreamPrefix(escapedPath)
 	rest, ok := cutPrefixFold(raw, "https://"+apiUpstreamHost+"/")
 	if !ok {
@@ -769,7 +769,7 @@ func (h *handler) checkMethod(r *http.Request) (string, bool) {
 	if r.Method == http.MethodGet || r.Method == http.MethodPost {
 		return "", false
 	}
-	if !h.cfg.EnableReleaseDownload && !h.cfg.EnableArchiveDownload && !h.cfg.EnableAPIProxy {
+	if !h.cfg.EnableReleaseDownload && !h.cfg.EnableArchiveDownload && !h.cfg.EnableReleaseMetadata {
 		return "GET, POST", true
 	}
 	if r.Method != http.MethodHead {
@@ -777,7 +777,7 @@ func (h *handler) checkMethod(r *http.Request) (string, bool) {
 	}
 	if (h.cfg.EnableReleaseDownload && isPublicDownloadRoute(r.URL.EscapedPath(), "releases")) ||
 		(h.cfg.EnableArchiveDownload && isPublicDownloadRoute(r.URL.EscapedPath(), "archive")) ||
-		(h.cfg.EnableAPIProxy && isAPIMetadataRoute(r.URL.EscapedPath())) {
+		(h.cfg.EnableReleaseMetadata && isReleaseMetadataRoute(r.URL.EscapedPath())) {
 		return "", false
 	}
 	if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
@@ -825,12 +825,9 @@ func forwardHeaders(src http.Header, action gitAction, upstream *url.URL, allowA
 		for _, name := range [...]string{"Accept", "Accept-Encoding", "Cache-Control", "Pragma", "Range", "If-Range"} {
 			copyHeader(name)
 		}
-	case action == actionAPIMetadata:
+	case action == actionReleaseMetadata:
 		for _, name := range [...]string{"Accept", "Accept-Encoding", "If-None-Match", "If-Modified-Since", "X-GitHub-Api-Version"} {
 			copyHeader(name)
-		}
-		if allowAuth && upstream != nil && upstream.Scheme == "https" && upstream.Host == apiUpstreamHost {
-			copyHeader("Authorization")
 		}
 	default:
 		for _, name := range [...]string{"Content-Type", "Git-Protocol", "Accept", "Accept-Encoding", "Cache-Control", "Pragma"} {
@@ -865,12 +862,9 @@ func copyResponseHeaders(dst, src http.Header, statusCode int, action gitAction,
 		for _, name := range [...]string{"Accept-Ranges", "Content-Range", "Content-Disposition", "ETag", "Last-Modified"} {
 			copyHeader(name)
 		}
-	case action == actionAPIMetadata:
+	case action == actionReleaseMetadata:
 		for _, name := range [...]string{"ETag", "Last-Modified", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After"} {
 			copyHeader(name)
-		}
-		if allowAuth && statusCode == http.StatusUnauthorized {
-			copyHeader("WWW-Authenticate")
 		}
 	default:
 		if allowAuth && statusCode == http.StatusUnauthorized {
@@ -910,7 +904,7 @@ func (h *handler) metrics(w http.ResponseWriter) {
 		{"archive_downloads_total", "counter", h.stats.archiveDownloads.Load()},
 		{"lfs_batch_total", "counter", h.stats.lfsBatch.Load()},
 		{"lfs_downloads_total", "counter", h.stats.lfsDownloads.Load()},
-		{"api_requests_total", "counter", h.stats.apiRequests.Load()},
+		{"release_metadata_requests_total", "counter", h.stats.releaseMetadata.Load()},
 		{"active_requests", "gauge", int64(len(h.slots))},
 		{"request_bytes_total", "counter", h.stats.reqBytes.Load()},
 		{"response_bytes_total", "counter", h.stats.respBytes.Load()},

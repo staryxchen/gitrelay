@@ -107,15 +107,15 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name            string
-		allowRelease    bool
-		allowArchive    bool
-		allowLFS        bool
-		allowAPI        bool
-		ip              netip.Addr
-		allowedHosts    []string
-		disallowedHosts []string
-		privateHost     string
+		name                 string
+		allowRelease         bool
+		allowArchive         bool
+		allowLFS             bool
+		allowReleaseMetadata bool
+		ip                   netip.Addr
+		allowedHosts         []string
+		disallowedHosts      []string
+		privateHost          string
 	}{
 		{
 			name:         "release",
@@ -171,9 +171,9 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 			privateHost: "github-cloud.s3.amazonaws.com:443",
 		},
 		{
-			name:     "api",
-			allowAPI: true,
-			ip:       netip.MustParseAddr("140.82.114.6"),
+			name:                 "release_metadata",
+			allowReleaseMetadata: true,
+			ip:                   netip.MustParseAddr("140.82.114.6"),
 			allowedHosts: []string{
 				"github.com:443",
 				"api.github.com:443",
@@ -195,7 +195,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 					t.Fatalf("dialed unexpected addr: %s", addr)
 				}
 				return first, nil
-			}, tc.allowRelease, tc.allowArchive, tc.allowLFS, tc.allowAPI)
+			}, tc.allowRelease, tc.allowArchive, tc.allowLFS, tc.allowReleaseMetadata)
 			for _, host := range tc.allowedHosts {
 				conn, err := featureDial(t.Context(), "tcp", host)
 				if err != nil || conn != first {
@@ -211,7 +211,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 				privateDial := guardedDial(staticLookup(netip.MustParseAddr("10.0.0.1")), func(context.Context, string, string) (net.Conn, error) {
 					t.Fatalf("unsafe private %s dial", tc.name)
 					return nil, nil
-				}, tc.allowRelease, tc.allowArchive, tc.allowLFS, tc.allowAPI)
+				}, tc.allowRelease, tc.allowArchive, tc.allowLFS, tc.allowReleaseMetadata)
 				if _, err := privateDial(t.Context(), "tcp", tc.privateHost); err == nil {
 					t.Fatalf("private IP for %s accepted", tc.privateHost)
 				}

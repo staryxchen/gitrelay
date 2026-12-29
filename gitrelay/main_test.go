@@ -189,7 +189,7 @@ func TestCLIHelpContent(t *testing.T) {
 		{"ENABLE_RELEASE_DOWNLOAD", []string{"default false"}},
 		{"ENABLE_ARCHIVE_DOWNLOAD", []string{"default false"}},
 		{"ENABLE_LFS", []string{"default false"}},
-		{"ENABLE_API_PROXY", []string{"default false"}},
+		{"ENABLE_RELEASE_METADATA", []string{"default false"}},
 	}
 	lines := strings.Split(envSection, "\n")
 	if len(lines) != len(wantVars) {
@@ -488,7 +488,7 @@ func TestChildProcess(t *testing.T) {
 			t.Fatal(sigErr)
 		}
 	})
-	if code != 0 || !strings.Contains(stdout, "service started") || !strings.Contains(stdout, `"api_proxy_enabled":false`) || stderr != "" {
+	if code != 0 || !strings.Contains(stdout, "service started") || !strings.Contains(stdout, `"release_metadata_enabled":false`) || stderr != "" {
 		t.Fatalf("serve = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
 }

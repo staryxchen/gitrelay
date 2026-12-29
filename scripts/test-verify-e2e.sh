@@ -209,6 +209,34 @@ case "$url" in
     emit_code "${STUB_LFS_BATCH_CODE:-403}"
     exit 0
     ;;
+  */api.github.com/repos/*/issues)
+    emit_code "400"
+    exit 0
+    ;;
+  */api.github.com/repos/*/releases/latest\?*)
+    emit_code "400"
+    exit 0
+    ;;
+  */api.github.com/repos/*/releases/latest)
+    if [[ "$method" == "HEAD" ]]; then
+      emit_code "${STUB_RMETA_HEAD_CODE:-405}"
+      exit 0
+    fi
+    code="${STUB_RMETA_GET_CODE:-403}"
+    if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      printf '{"tag_name":"v1.0.0"}' > "$out_file"
+    fi
+    emit_code "$code"
+    exit 0
+    ;;
+  */api.github.com/repos/*/tags*)
+    code="${STUB_RMETA_TAGS_CODE:-200}"
+    if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      printf '[{"name":"v1.0.0"}]' > "$out_file"
+    fi
+    emit_code "$code"
+    exit 0
+    ;;
   */info/refs\?service=git-upload-pack)
     if [[ -n "$dump_hdr" ]]; then
       printf 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="GitHub"\r\n\r\n' > "$dump_hdr"
@@ -238,6 +266,7 @@ test_help_documents_skip_disabled_checks() {
   grep -q -- '--skip-large' <<< "$out"
   grep -q -- '--public' <<< "$out"
   grep -q -- '--loopback' <<< "$out"
+  grep -q 'E2E_RELEASE_METADATA_REPO' <<< "$out"
 }
 
 test_default_readonly_relay_head_405_then_get_403() {
@@ -260,8 +289,9 @@ test_default_readonly_relay_head_405_then_get_403() {
   grep -q '^\[PASS\] archive download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] release download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] git lfs disabled by default (HTTP 403)$' <<< "$out"
+  grep -q '^\[PASS\] release metadata disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] read-only boundary enforced (git push rejected)$' <<< "$out"
-  grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 9/9 passed, 0 failed$' <<< "$out"
 
   grep -q '^HEAD https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/archive/refs/heads/main\.tar\.gz$' "$curl_log"
   grep -q '^GET https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/archive/refs/heads/main\.tar\.gz$' "$curl_log"
@@ -286,7 +316,7 @@ test_direct_head_403_skips_extra_get() {
 
   grep -q '^\[PASS\] archive download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] release download disabled by default (HTTP 403)$' <<< "$out"
-  grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 9/9 passed, 0 failed$' <<< "$out"
 
   grep -q '^HEAD .*/archive/refs/heads/main\.tar\.gz$' "$curl_log"
   grep -q '^HEAD .*/releases/latest/download/SHA256SUMS$' "$curl_log"
@@ -384,12 +414,39 @@ test_skip_disabled_checks_skips_private_repo_push_rejection() {
   fi
 }
 
+test_release_metadata_enabled_checks() {
+  local dir="$1"
+  make_stubs "$dir"
+  local curl_log="${dir}/curl.log"
+
+  local out
+  out="$(
+    STUB_CURL_LOG="$curl_log" \
+    STUB_RMETA_HEAD_CODE=200 \
+    STUB_RMETA_GET_CODE=200 \
+    STUB_RMETA_TAGS_CODE=200 \
+    E2E_RELEASE_METADATA_REPO="staryxchen/gitrelay" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+
+  grep -q '^\[PASS\] release metadata HEAD (staryxchen/gitrelay): HTTP 200 ' <<< "$out"
+  grep -q '^\[PASS\] release metadata GET latest (staryxchen/gitrelay): HTTP 200, ' <<< "$out"
+  grep -q '^\[PASS\] release metadata GET tags (staryxchen/gitrelay): HTTP 200, ' <<< "$out"
+  grep -q '^\[PASS\] release metadata disallowed API path rejected (HTTP 400)$' <<< "$out"
+  grep -q '^\[PASS\] release metadata disallowed query parameter rejected (HTTP 400)$' <<< "$out"
+  grep -q '^Summary: 9/9 passed, 0 failed$' <<< "$out"
+
+  grep -q '^HEAD https://relay\.example\.com/https://api\.github\.com/repos/staryxchen/gitrelay/releases/latest$' "$curl_log"
+  grep -q '^GET https://relay\.example\.com/https://api\.github\.com/repos/staryxchen/gitrelay/tags?per_page=1&page=1$' "$curl_log"
+}
+
 run_test "help documents --skip-disabled-checks and existing flags" test_help_documents_skip_disabled_checks
 run_test "default read-only relay checks HEAD 405 then GET 403 and passes" test_default_readonly_relay_head_405_then_get_403
 run_test "direct HEAD 403 passes without issuing an extra GET" test_direct_head_403_skips_extra_get
 run_test "multi-feature failures emit actionable hints without archive or release GET downloads" test_multi_feature_hints_and_no_archive_get_download
 run_test "--skip-disabled-checks runs targeted release check without default-disabled failures" test_skip_disabled_checks_single_feature_release_run
 run_test "--skip-disabled-checks skips private-repo push rejection check when E2E_PUSH_REPO is unset" test_skip_disabled_checks_skips_private_repo_push_rejection
+run_test "--skip-disabled-checks runs targeted release metadata checks via E2E_RELEASE_METADATA_REPO" test_release_metadata_enabled_checks
 
 printf '\nResults: %d run, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
 if (( TESTS_FAILED > 0 )); then

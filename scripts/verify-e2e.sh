@@ -25,8 +25,9 @@ Environment overrides:
   E2E_PUSH_REPO     Optional writable GitHub OWNER/REPO (must differ from E2E_REPO) for ephemeral branch push/fetch/delete
   E2E_RELEASE_URL   Optional public GitHub Release asset URL (https://github.com/OWNER/REPO/releases/...) for HEAD and Range checks
   E2E_ARCHIVE_URL   Optional public GitHub Archive URL (https://github.com/OWNER/REPO/archive/...[.tar.gz|.zip]) for HEAD and GET checks
-  E2E_LFS_REPO      Optional public GitHub OWNER/REPO with Git LFS objects for upload 403 rejection and read-only download checks
-  E2E_TIMEOUT       Per-request curl timeout in seconds (default: 15)
+  E2E_LFS_REPO               Optional public GitHub OWNER/REPO with Git LFS objects for upload 403 rejection and read-only download checks
+  E2E_RELEASE_METADATA_REPO  Optional public GitHub OWNER/REPO for read-only api.github.com release/tag metadata checks
+  E2E_TIMEOUT                Per-request curl timeout in seconds (default: 15)
 EOF
 }
 
@@ -217,6 +218,7 @@ push_repo="${E2E_PUSH_REPO:-}"
 release_url="${E2E_RELEASE_URL:-}"
 archive_url="${E2E_ARCHIVE_URL:-}"
 lfs_repo="${E2E_LFS_REPO:-}"
+release_metadata_repo="${E2E_RELEASE_METADATA_REPO:-}"
 
 validate_repo "E2E_REPO" "$repo"
 validate_repo "E2E_LARGE_REPO" "$large_repo"
@@ -238,6 +240,9 @@ if [[ -n "$archive_url" ]]; then
 fi
 if [[ -n "$lfs_repo" ]]; then
   validate_repo "E2E_LFS_REPO" "$lfs_repo"
+fi
+if [[ -n "$release_metadata_repo" ]]; then
+  validate_repo "E2E_RELEASE_METADATA_REPO" "$release_metadata_repo"
 fi
 
 export GIT_TERMINAL_PROMPT=0
@@ -471,6 +476,12 @@ if [[ "$skip_disabled_checks" == "false" ]]; then
       lfs_def_err_msg="$(read_err "$lfs_def_err")"
       fail "expected HTTP 403 for lfs batch path when E2E_LFS_REPO is unset, got ${probe_code}${lfs_def_err_msg:+ ${lfs_def_err_msg}} (if enabled on this relay, set E2E_LFS_REPO or pass --skip-disabled-checks)"
     fi
+  fi
+  if [[ -z "$release_metadata_repo" ]]; then
+    check_download_disabled \
+      "release metadata" \
+      "E2E_RELEASE_METADATA_REPO" \
+      "${relay_url}/https://api.github.com/repos/${repo}/releases/latest"
   fi
 fi
 
@@ -768,6 +779,62 @@ if [[ -n "$lfs_repo" ]]; then
         fi
       fi
     fi
+  fi
+fi
+
+# 13. Optional public read-only Release/Tag metadata API check (HEAD/GET 200, tags pagination 200, disallowed path/query 400)
+if [[ -n "$release_metadata_repo" ]]; then
+  rmeta_latest_url="${relay_url}/https://api.github.com/repos/${release_metadata_repo}/releases/latest"
+  rmeta_tags_url="${relay_url}/https://api.github.com/repos/${release_metadata_repo}/tags?per_page=1&page=1"
+  rmeta_bad_path_url="${relay_url}/https://api.github.com/repos/${release_metadata_repo}/issues"
+  rmeta_bad_query_url="${rmeta_latest_url}?extra=1"
+
+  rmeta_head_err="${tmp_dir}/rmeta-head.err"
+  t0="$(now_ms)"
+  http_probe /dev/null "$rmeta_head_err" "$rmeta_latest_url" -I
+  if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )); then
+    dt=$(( $(now_ms) - t0 ))
+    pass "release metadata HEAD (${release_metadata_repo}): HTTP 200 (${dt}ms)"
+  else
+    fail "release metadata HEAD (${release_metadata_repo}) failed: expected HTTP 200, got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$rmeta_head_err")"
+  fi
+
+  rmeta_latest_body="${tmp_dir}/rmeta-latest.json"
+  rmeta_latest_err="${tmp_dir}/rmeta-latest.err"
+  t0="$(now_ms)"
+  http_probe "$rmeta_latest_body" "$rmeta_latest_err" "$rmeta_latest_url"
+  rmeta_latest_bytes="$(wc -c <"$rmeta_latest_body" 2>/dev/null | tr -d ' ' || echo 0)"
+  if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )) && (( rmeta_latest_bytes > 0 )); then
+    dt=$(( $(now_ms) - t0 ))
+    pass "release metadata GET latest (${release_metadata_repo}): HTTP 200, ${rmeta_latest_bytes} bytes (${dt}ms)"
+  else
+    fail "release metadata GET latest (${release_metadata_repo}) failed: expected HTTP 200 with non-empty body, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${rmeta_latest_bytes}) $(read_err "$rmeta_latest_err")"
+  fi
+
+  rmeta_tags_body="${tmp_dir}/rmeta-tags.json"
+  rmeta_tags_err="${tmp_dir}/rmeta-tags.err"
+  t0="$(now_ms)"
+  http_probe "$rmeta_tags_body" "$rmeta_tags_err" "$rmeta_tags_url"
+  rmeta_tags_bytes="$(wc -c <"$rmeta_tags_body" 2>/dev/null | tr -d ' ' || echo 0)"
+  if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )) && (( rmeta_tags_bytes > 0 )); then
+    dt=$(( $(now_ms) - t0 ))
+    pass "release metadata GET tags (${release_metadata_repo}): HTTP 200, ${rmeta_tags_bytes} bytes (${dt}ms)"
+  else
+    fail "release metadata GET tags (${release_metadata_repo}) failed: expected HTTP 200 with non-empty body, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${rmeta_tags_bytes}) $(read_err "$rmeta_tags_err")"
+  fi
+
+  rmeta_bad_path_code="$(http_status "$rmeta_bad_path_url")"
+  if [[ "$rmeta_bad_path_code" == "400" ]]; then
+    pass "release metadata disallowed API path rejected (HTTP 400)"
+  else
+    fail "expected HTTP 400 for disallowed API path, got ${rmeta_bad_path_code}"
+  fi
+
+  rmeta_bad_query_code="$(http_status "$rmeta_bad_query_url")"
+  if [[ "$rmeta_bad_query_code" == "400" ]]; then
+    pass "release metadata disallowed query parameter rejected (HTTP 400)"
+  else
+    fail "expected HTTP 400 for release metadata URL with query, got ${rmeta_bad_query_code}"
   fi
 fi
 
