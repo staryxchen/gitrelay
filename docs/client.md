@@ -18,6 +18,12 @@ git -C REPO fetch --prune
 git -C REPO remote set-url origin https://relay.example.com/https://github.com/OWNER/REPO
 ```
 
+白名单客户端可通过 `GET /` 直接查看当前中继实例已开启的能力清单（`clone_fetch`、`auth_passthrough`、`push`、`release_download`、`archive_download`、`lfs`、`release_metadata`）与常用命令模板，也可用于快速验证出口 IP 白名单是否已生效（浏览器打开根地址同样可读；若服务端显式设置了 `ENABLE_LANDING_PAGE=false`，则根路径返回 `400`）：
+
+```sh
+curl -fsS https://relay.example.com/
+```
+
 ## 2. 全局透明加速（insteadOf 与 pushInsteadOf）
 
 如果希望继续使用原始 `https://github.com/...` 地址，而让底层 `git` 自动改写为走中继：
@@ -145,7 +151,7 @@ E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUM
   ./scripts/verify-e2e.sh --skip-disabled-checks https://relay.example.com
 ```
 
-常见报错排查：
+常见报错排查（排查某项可选能力返回 `403` 或验证白名单连通性时，也可先执行 `curl -fsS https://relay.example.com/` 核对服务端当前实际开启的能力开关）：
 
 | 现象或状态码 | 原因 | 处理方式 |
 |---|---|---|
