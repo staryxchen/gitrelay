@@ -149,7 +149,43 @@ func TestParseTargetBoundaries(t *testing.T) {
 		{"GET", "/https://github.com/o/r/releases/download/v1%7f/a.zip", false, 0, "", "", "", false, true},
 		{"GET", "/https://github.com/o/r/releases/latest/download/%2e%2e", false, 0, "", "", "", false, true},
 		{"GET", "/https://github.com/o/r/releases/tag/v1", false, 0, "", "", "", false, true},
-		{"GET", "/https://github.com/o/r/releases/download/v1/sub/a.zip", false, 0, "", "", "", false, true},
+		{
+			"GET", "/https://github.com/o/r/releases/download/v1/sub/a.zip",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/download/v1/sub/a.zip", false, true,
+		},
+		{
+			"GET", "/https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/v5.8.3/checksums.txt",
+			true, actionReleaseDownload, "kubernetes-sigs", "kustomize",
+			"https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/v5.8.3/checksums.txt", false, true,
+		},
+		{
+			"HEAD", "/https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.8.3/checksums.txt",
+			true, actionReleaseDownload, "kubernetes-sigs", "kustomize",
+			"https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/v5.8.3/checksums.txt", false, true,
+		},
+		{
+			"GET", "/github.com/o/r/releases/download/pkg%2fsub/v1.0.0/app.tar.gz",
+			true, actionReleaseDownload, "o", "r",
+			"https://github.com/o/r/releases/download/pkg/sub/v1.0.0/app.tar.gz", false, true,
+		},
+		{"GET", "/https://github.com/o/r/releases/download/v1%2f%2e%2e/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/..%2Fv1/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1/../a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1/./a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1%252fv2/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/%2Fv1/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1%2F/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1%2F%2Fv2/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/v1/sub%2Fa.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/latest/download/sub/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/latest/download/a%2Fb.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download" + strings.Repeat("/t", maxReleasePathSegments-5) + "/a.zip", true, actionReleaseDownload, "o", "r", "https://github.com/o/r/releases/download" + strings.Repeat("/t", maxReleasePathSegments-5) + "/a.zip", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/" + strings.TrimPrefix(strings.Repeat("%2Ft", maxReleasePathSegments-5), "%2F") + "/a.zip", true, actionReleaseDownload, "o", "r", "https://github.com/o/r/releases/download" + strings.Repeat("/t", maxReleasePathSegments-5) + "/a.zip", false, true},
+		{"GET", "/https://github.com/o/r/releases/download" + strings.Repeat("/t", maxReleasePathSegments-4) + "/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/" + strings.TrimPrefix(strings.Repeat("%2Ft", maxReleasePathSegments-4), "%2F") + "/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/" + strings.TrimPrefix(strings.Repeat("%2Ft", maxReleasePathSegments-3), "%2F") + "/a.zip", false, 0, "", "", "", false, true},
+		{"GET", "/https://github.com/o/r/releases/download/" + strings.Repeat("a", 200) + "/" + strings.Repeat("b", 200) + "/" + strings.Repeat("c", 150) + "/a.zip", false, 0, "", "", "", false, true},
 		{"GET", "/https://github.com/o/r/archive/refs/tags/v1.tar.gz", false, 0, "", "", "", false, true},
 		{"HEAD", "/https://github.com/o/r.git/info/refs?service=git-upload-pack", false, 0, "", "", "", false, true},
 		{
@@ -453,6 +489,8 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodPost, "/https://github.com/o/r.git/git-receive-pack", "git push is disabled on this relay"},
 		{http.MethodPost, "/https:/github.com/o/r/git-receive-pack", "git push is disabled on this relay"},
 		{http.MethodGet, "/https://github.com/o/r/releases/download/v1/a.zip", "release downloads are disabled on this relay"},
+		{http.MethodGet, "/https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/v5.8.3/checksums.txt", "release downloads are disabled on this relay"},
+		{http.MethodGet, "/https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.8.3/checksums.txt", "release downloads are disabled on this relay"},
 		{http.MethodGet, "/https://github.com/o/r/releases/latest/download/a.zip", "release downloads are disabled on this relay"},
 		{http.MethodGet, "/https://github.com/o/r/archive/refs/heads/main.tar.gz", "archive downloads are disabled on this relay"},
 		{http.MethodGet, "/https://github.com/o/r/archive/a52073a.zip", "archive downloads are disabled on this relay"},
@@ -485,6 +523,9 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodGet, "/https://github.com/o/r/releases/latest/download/a.zip?token=1"},
 		{http.MethodGet, "/https://github.com/o/r.git/releases/download/v1/a.zip"},
 		{http.MethodGet, "/https://github.com/o/r/releases/download/../a.zip"},
+		{http.MethodGet, "/https://github.com/o/r/releases/download/v1%2f../a.zip"},
+		{http.MethodGet, "/https://github.com/o/r/releases/download/v1%252fv2/a.zip"},
+		{http.MethodGet, "/https://github.com/o/r/releases/download/v1/sub%2Fa.zip"},
 		{http.MethodGet, "/https://github.com/o/r/releases/tag/v1"},
 		{http.MethodPost, "/https://github.com/o/r/releases/download/v1/a.zip"},
 		{http.MethodGet, "/https://github.com/o/r/archive/refs/heads/main.tar.gz?token=1"},
@@ -686,6 +727,7 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 	assetURL := "https://release-assets.githubusercontent.com/github-production-release-asset/1/uuid?sig=abc&se=123"
 	objectsURL := "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/uuid?sig=xyz"
 	tagURL := "https://github.com/o/r/releases/download/v1.0.0/a.tar.xz"
+	slashedTagURL := "https://github.com/o/r/releases/download/pkg/v1.0.0/a.tar.xz"
 
 	for _, tt := range []struct {
 		name string
@@ -697,6 +739,9 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		{"302_objects", 302, objectsURL, objectsURL},
 		{"301_github_tag", 301, tagURL, tagURL},
 		{"307_relative_github", 307, "/o/r/releases/download/v1.0.0/a.tar.xz", tagURL},
+		{"302_github_slashed_tag", 302, slashedTagURL, slashedTagURL},
+		{"302_relative_github_slashed_tag", 302, "/o/r/releases/download/pkg/v1.0.0/a.tar.xz", slashedTagURL},
+		{"302_github_encoded_slashed_tag", 302, "https://github.com/o/r/releases/download/pkg%2Fv1.0.0/a.tar.xz", slashedTagURL},
 		{"308_release_assets", 308, assetURL, assetURL},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -729,6 +774,9 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		{"codeload_rejected_for_release", 302, []string{"https://codeload.github.com/o/r/tar.gz/refs/heads/main"}, false},
 		{"github_non_release", 302, []string{"https://github.com/o/r/archive/refs/tags/v1.tar.gz"}, false},
 		{"github_info_refs", 302, []string{"https://github.com/o/r.git/info/refs?service=git-upload-pack"}, false},
+		{"github_slashed_tag_traversal", 302, []string{"https://github.com/o/r/releases/download/pkg%2f../a.tar.xz"}, false},
+		{"github_slashed_tag_double_encoded", 302, []string{"https://github.com/o/r/releases/download/pkg%252fv1/a.tar.xz"}, false},
+		{"github_slashed_tag_too_many_segments", 302, []string{"https://github.com/o/r/releases/download" + strings.Repeat("/t", maxReleasePathSegments-4) + "/a.tar.xz"}, false},
 		{"asset_empty_path", 302, []string{"https://release-assets.githubusercontent.com"}, false},
 		{"asset_root_path", 302, []string{"https://release-assets.githubusercontent.com/"}, false},
 		{"asset_dotdot", 302, []string{"https://release-assets.githubusercontent.com/a/../b"}, false},
