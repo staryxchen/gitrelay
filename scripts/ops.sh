@@ -1271,7 +1271,7 @@ maybe_print_ops_bundle_hint() {
 validate_ops_archive_entries() {
   local archive_path="$1"
   local entries
-  if ! entries="$("$TAR_CMD" -tzf "$archive_path" 2>&1)"; then
+  if ! entries="$(LC_ALL=C "$TAR_CMD" -tzf "$archive_path" 2>&1)"; then
     echo "error: failed to inspect ops bundle archive: ${entries}" >&2
     return 1
   fi
@@ -1279,8 +1279,11 @@ validate_ops_archive_entries() {
     echo "error: ops bundle archive is empty" >&2
     return 1
   fi
+
+  local raw_entries=()
+  local expected_types=()
   local has_ops=false
-  local entry
+  local entry norm_entry deploy_base
   while IFS= read -r entry; do
     if [[ -z "$entry" ]]; then
       continue
@@ -1289,14 +1292,81 @@ validate_ops_archive_entries() {
       echo "error: unsafe path in ops bundle archive: '${entry}'" >&2
       return 1
     fi
-    if [[ "$entry" == "scripts/ops.sh" ]]; then
-      has_ops=true
+    norm_entry="$entry"
+    if [[ "$norm_entry" == "./"* ]]; then
+      norm_entry="${norm_entry#./}"
     fi
+    case "$norm_entry" in
+      scripts/ops.sh)
+        raw_entries+=("$entry")
+        expected_types+=("-")
+        has_ops=true
+        ;;
+      scripts|scripts/|deploy|deploy/)
+        raw_entries+=("$entry")
+        expected_types+=("d")
+        ;;
+      deploy/*)
+        deploy_base="${norm_entry#deploy/}"
+        if [[ -z "$deploy_base" || "$deploy_base" == *"/"* || "$deploy_base" == "." || "$deploy_base" == ".." ]]; then
+          echo "error: unexpected path in ops bundle archive: '${entry}'" >&2
+          return 1
+        fi
+        raw_entries+=("$entry")
+        expected_types+=("-")
+        ;;
+      *)
+        echo "error: unexpected path in ops bundle archive: '${entry}'" >&2
+        return 1
+        ;;
+    esac
   done <<< "$entries"
+
+  if (( ${#raw_entries[@]} == 0 )); then
+    echo "error: ops bundle archive is empty" >&2
+    return 1
+  fi
+
+  local verbose_entries_out
+  if ! verbose_entries_out="$(LC_ALL=C "$TAR_CMD" -tzvf "$archive_path" 2>&1)"; then
+    echo "error: failed to inspect ops bundle archive entry types: ${verbose_entries_out}" >&2
+    return 1
+  fi
+
+  local verbose_lines=()
+  local vline
+  while IFS= read -r vline; do
+    if [[ -z "$vline" ]]; then
+      continue
+    fi
+    verbose_lines+=("$vline")
+  done <<< "$verbose_entries_out"
+
+  if (( ${#verbose_lines[@]} != ${#raw_entries[@]} )); then
+    echo "error: ops bundle archive entry listing mismatch" >&2
+    return 1
+  fi
+
+  local i entry_type expected_type
+  for (( i = 0; i < ${#raw_entries[@]}; i++ )); do
+    entry="${raw_entries[$i]}"
+    expected_type="${expected_types[$i]}"
+    entry_type="${verbose_lines[$i]:0:1}"
+    if [[ "$entry_type" != "-" && "$entry_type" != "d" ]]; then
+      echo "error: disallowed entry type '${entry_type}' in ops bundle archive: '${entry}'" >&2
+      return 1
+    fi
+    if [[ "$entry_type" != "$expected_type" ]]; then
+      echo "error: unexpected entry type '${entry_type}' for '${entry}' in ops bundle archive" >&2
+      return 1
+    fi
+  done
+
   if [[ "$has_ops" != true ]]; then
     echo "error: ops bundle archive does not contain scripts/ops.sh" >&2
     return 1
   fi
+
   return 0
 }
 
@@ -1332,15 +1402,52 @@ upgrade_ops_bundle() {
 
   local extract_dir="${tmp_dir}/ops-extract"
   mkdir -p "$extract_dir"
-  if ! "$TAR_CMD" -xzf "${tmp_dir}/${ops_bundle}" -C "$extract_dir"; then
+  local tar_extract_cmd=("$TAR_CMD")
+  if "$TAR_CMD" --version 2>/dev/null | grep -qi 'gnu tar'; then
+    tar_extract_cmd+=(--no-same-owner --no-same-permissions)
+  fi
+  if ! "${tar_extract_cmd[@]}" -xzf "${tmp_dir}/${ops_bundle}" -C "$extract_dir"; then
     echo "error: failed to extract ${ops_bundle}" >&2
     return 1
   fi
 
-  local staged_ops="${extract_dir}/scripts/ops.sh"
+  local canonical_extract_dir
+  if ! canonical_extract_dir="$(resolve_canonical_path "$extract_dir")"; then
+    echo "error: unable to resolve extraction directory '${extract_dir}'" >&2
+    return 1
+  fi
+  local extract_prefix="${canonical_extract_dir%/}/"
+
+  local staged_scripts_dir="${extract_dir}/scripts"
+  local canonical_scripts_dir
+  if [[ ! -d "$staged_scripts_dir" || -L "$staged_scripts_dir" ]] \
+    || ! canonical_scripts_dir="$(resolve_canonical_path "$staged_scripts_dir")" \
+    || [[ "$canonical_scripts_dir" != "${extract_prefix}"* ]]; then
+    echo "error: extracted scripts directory is missing or not a safe directory" >&2
+    return 1
+  fi
+
+  local staged_ops="${staged_scripts_dir}/ops.sh"
+  local canonical_staged_ops
   if [[ ! -f "$staged_ops" || -L "$staged_ops" ]]; then
     echo "error: extracted scripts/ops.sh is missing or not a regular file" >&2
     return 1
+  fi
+  if ! canonical_staged_ops="$(resolve_canonical_path "$staged_ops")" \
+    || [[ "$canonical_staged_ops" != "${extract_prefix}"* ]]; then
+    echo "error: extracted scripts/ops.sh resolves outside extraction directory" >&2
+    return 1
+  fi
+
+  local staged_deploy_dir="${extract_dir}/deploy"
+  if [[ -e "$staged_deploy_dir" || -L "$staged_deploy_dir" ]]; then
+    local canonical_deploy_dir
+    if [[ ! -d "$staged_deploy_dir" || -L "$staged_deploy_dir" ]] \
+      || ! canonical_deploy_dir="$(resolve_canonical_path "$staged_deploy_dir")" \
+      || [[ "$canonical_deploy_dir" != "${extract_prefix}"* ]]; then
+      echo "error: extracted deploy directory is not a safe directory" >&2
+      return 1
+    fi
   fi
 
   local syntax_err=""
@@ -1378,21 +1485,32 @@ upgrade_ops_bundle() {
     if ! validate_templates_dir "$templates_dir"; then
       return 1
     fi
+    if [[ ! -d "$staged_deploy_dir" || -L "$staged_deploy_dir" ]]; then
+      echo "error: extracted deploy directory is missing or not a real directory" >&2
+      return 1
+    fi
     shopt -s nullglob
-    local tpl_files=("${extract_dir}/deploy/"*)
+    local tpl_files=("${staged_deploy_dir}/"*)
     shopt -u nullglob
     local staged_count=0
-    local tpl
+    local tpl canonical_tpl
     for tpl in "${tpl_files[@]}"; do
-      if [[ -f "$tpl" && ! -L "$tpl" ]]; then
-        local tpl_name
-        tpl_name="$(basename "$tpl")"
-        if ! atomic_install_file "$tpl" "${templates_dir}/${tpl_name}" 0644; then
-          echo "error: failed to stage template ${tpl_name} into ${templates_dir}" >&2
-          return 1
-        fi
-        staged_count=$((staged_count + 1))
+      if [[ ! -f "$tpl" || -L "$tpl" ]]; then
+        echo "error: extracted deploy template is not a regular file: '$(basename "$tpl")'" >&2
+        return 1
       fi
+      if ! canonical_tpl="$(resolve_canonical_path "$tpl")" \
+        || [[ "$canonical_tpl" != "${extract_prefix}"* ]]; then
+        echo "error: extracted deploy template resolves outside extraction directory: '$(basename "$tpl")'" >&2
+        return 1
+      fi
+      local tpl_name
+      tpl_name="$(basename "$tpl")"
+      if ! atomic_install_file "$tpl" "${templates_dir}/${tpl_name}" 0644; then
+        echo "error: failed to stage template ${tpl_name} into ${templates_dir}" >&2
+        return 1
+      fi
+      staged_count=$((staged_count + 1))
     done
     if (( staged_count == 0 )); then
       echo "error: ops bundle archive contains no deploy templates to stage" >&2
