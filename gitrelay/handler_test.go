@@ -3085,3 +3085,288 @@ func TestReleaseMetadataResponseSizeCeiling(t *testing.T) {
 		}
 	})
 }
+
+func TestGitStalledBodyReadTimeoutReleasesSlots(t *testing.T) {
+	cases := []struct {
+		name        string
+		path        string
+		contentType string
+		enablePush  bool
+		metricName  string
+	}{
+		{
+			name:        "upload_pack",
+			path:        "/https://github.com/o/r.git/git-upload-pack",
+			contentType: "application/x-git-upload-pack-request",
+			metricName:  "gitrelay_upload_pack_total",
+		},
+		{
+			name:        "receive_pack",
+			path:        "/https://github.com/o/r.git/git-receive-pack",
+			contentType: "application/x-git-receive-pack-request",
+			enablePush:  true,
+			metricName:  "gitrelay_receive_pack_total",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+				_, _ = io.WriteString(w, "0000")
+			})
+
+			logger, logs := newTestLogger()
+			cfg := testConfig()
+			cfg.Concurrency = 8
+			cfg.Burst = 20
+			if tc.enablePush {
+				cfg.EnablePush = true
+				cfg.AuthPassthrough = true
+			}
+			h := newHandler(cfg, handlerOptions{
+				Client:             client,
+				Logger:             logger,
+				GitBodyReadTimeout: 150 * time.Millisecond,
+			})
+
+			srv := httptest.NewServer(h)
+			t.Cleanup(srv.Close)
+
+			rawReq := fmt.Sprintf(
+				"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: 64\r\n\r\n0",
+				tc.path,
+				srv.Listener.Addr().String(),
+				tc.contentType,
+			)
+
+			conns := make([]net.Conn, cfg.Concurrency)
+			for i := range conns {
+				conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+				if err != nil {
+					t.Fatalf("dial stalled conn %d: %v", i, err)
+				}
+				conns[i] = conn
+				t.Cleanup(func() { _ = conn.Close() })
+				if _, err := io.WriteString(conn, rawReq); err != nil {
+					t.Fatalf("write stalled request on conn %d: %v", i, err)
+				}
+			}
+
+			for i, conn := range conns {
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatalf("read timeout response on conn %d: %v", i, err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusRequestTimeout {
+					t.Fatalf("conn %d status=%d body=%q, want 408", i, resp.StatusCode, string(body))
+				}
+				if !resp.Close {
+					t.Fatalf("conn %d resp.Close=false, want true (Connection: close)", i)
+				}
+				if !strings.Contains(string(body), "git request body read timed out") {
+					t.Fatalf("conn %d unexpected body: %q", i, string(body))
+				}
+			}
+
+			// After all stalled connections time out, slots must be released so a legitimate info/refs succeeds.
+			validResp, err := srv.Client().Get(srv.URL + infoRefsPath)
+			if err != nil {
+				t.Fatalf("GET info/refs after timeout: %v", err)
+			}
+			validBody, _ := io.ReadAll(validResp.Body)
+			_ = validResp.Body.Close()
+			if validResp.StatusCode != http.StatusOK || string(validBody) != "0000" {
+				t.Fatalf("GET info/refs after timeout: status=%d body=%q, want 200 \"0000\"", validResp.StatusCode, string(validBody))
+			}
+
+			metricsResp, err := srv.Client().Get(srv.URL + "/metrics")
+			if err != nil {
+				t.Fatalf("GET /metrics: %v", err)
+			}
+			metricsBody, _ := io.ReadAll(metricsResp.Body)
+			_ = metricsResp.Body.Close()
+			for _, want := range []string{
+				"gitrelay_active_requests 0\n",
+				"gitrelay_upstream_errors_total 0\n",
+				fmt.Sprintf("%s %d\n", tc.metricName, cfg.Concurrency),
+			} {
+				if !strings.Contains(string(metricsBody), want) {
+					t.Fatalf("metrics missing %q:\n%s", want, string(metricsBody))
+				}
+			}
+
+			srv.Close()
+			if !strings.Contains(logs.String(), `"error_kind":"request_timeout"`) {
+				t.Fatalf("logs missing error_kind=request_timeout:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+func TestGitStreamingBodyWithinIdleDeadlineSucceeds(t *testing.T) {
+	cases := []struct {
+		name        string
+		path        string
+		contentType string
+		respType    string
+		enablePush  bool
+	}{
+		{
+			name:        "upload_pack",
+			path:        "/https://github.com/o/r.git/git-upload-pack",
+			contentType: "application/x-git-upload-pack-request",
+			respType:    "application/x-git-upload-pack-result",
+		},
+		{
+			name:        "receive_pack",
+			path:        "/https://github.com/o/r.git/git-receive-pack",
+			contentType: "application/x-git-receive-pack-request",
+			respType:    "application/x-git-receive-pack-result",
+			enablePush:  true,
+		},
+	}
+
+	chunks := []string{"0009want ", "0009have ", "0009done\n", "0000"}
+	wantBody := strings.Join(chunks, "")
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotBody atomic.Value
+			client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("upstream read body: %v", err)
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				gotBody.Store(string(b))
+				w.Header().Set("Content-Type", tc.respType)
+				_, _ = io.WriteString(w, "ok")
+			})
+
+			cfg := testConfig()
+			if tc.enablePush {
+				cfg.EnablePush = true
+				cfg.AuthPassthrough = true
+			}
+			h := newHandler(cfg, handlerOptions{
+				Client:             client,
+				GitBodyReadTimeout: 150 * time.Millisecond,
+			})
+
+			srv := httptest.NewServer(h)
+			t.Cleanup(srv.Close)
+
+			conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+			headers := fmt.Sprintf(
+				"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n",
+				tc.path,
+				srv.Listener.Addr().String(),
+				tc.contentType,
+				len(wantBody),
+			)
+			if _, err := io.WriteString(conn, headers); err != nil {
+				t.Fatalf("write headers: %v", err)
+			}
+
+			// Send 4 chunks spaced 60ms apart (~180ms total > 150ms per-read idle timeout).
+			for i, chunk := range chunks {
+				if i > 0 {
+					time.Sleep(60 * time.Millisecond)
+				}
+				if _, err := io.WriteString(conn, chunk); err != nil {
+					t.Fatalf("write chunk %d: %v", i, err)
+				}
+			}
+
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("read response: %v", err)
+			}
+			respBody, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(respBody) != "ok" {
+				t.Fatalf("status=%d body=%q, want 200 \"ok\"", resp.StatusCode, string(respBody))
+			}
+			if got, _ := gotBody.Load().(string); got != wantBody {
+				t.Fatalf("upstream body=%q, want %q", got, wantBody)
+			}
+		})
+	}
+}
+
+func TestGitBodyClearsReadDeadlineForKeepAliveReuse(t *testing.T) {
+	const (
+		uploadPath = "/https://github.com/o/r.git/git-upload-pack"
+		reqBody    = "0000"
+	)
+
+	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+		_, _ = io.WriteString(w, "0000")
+	})
+
+	h := newHandler(testConfig(), handlerOptions{
+		Client:             client,
+		GitBodyReadTimeout: 100 * time.Millisecond,
+	})
+
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.IdleTimeout = 5 * time.Second
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	br := bufio.NewReader(conn)
+
+	rawReq := fmt.Sprintf(
+		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: %d\r\n\r\n%s",
+		uploadPath,
+		srv.Listener.Addr().String(),
+		len(reqBody),
+		reqBody,
+	)
+
+	sendAndCheck := func(attempt int) {
+		t.Helper()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.WriteString(conn, rawReq); err != nil {
+			t.Fatalf("attempt %d write: %v", attempt, err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("attempt %d read response: %v", attempt, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("attempt %d status=%d body=%q, want 200", attempt, resp.StatusCode, string(body))
+		}
+	}
+
+	sendAndCheck(1)
+	// Wait longer than GitBodyReadTimeout (100ms) but well below IdleTimeout (5s).
+	// If the read deadline was not cleared, the keep-alive connection would time out.
+	time.Sleep(200 * time.Millisecond)
+	sendAndCheck(2)
+}
