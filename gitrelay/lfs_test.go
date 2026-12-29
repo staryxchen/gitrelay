@@ -141,7 +141,7 @@ func TestParseLFSTargetBoundaries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, tt.allowLFS)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, tt.allowLFS, false)
 			if (err == nil) != tt.ok {
 				t.Fatalf("allowLFS=%v got=%+v err=%v", tt.allowLFS, got, err)
 			}
