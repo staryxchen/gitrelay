@@ -458,12 +458,12 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodGet, "/https://github.com/o/r/archive/a52073a.zip", "archive downloads are disabled on this relay"},
 		{http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch", "git lfs is disabled on this relay"},
 		{http.MethodPost, "/https://github.com/o/r/info/lfs/objects/batch", "git lfs is disabled on this relay"},
-		{http.MethodGet, "/https://api.github.com/repos/o/r/releases", "api metadata proxy is disabled on this relay"},
-		{http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", "api metadata proxy is disabled on this relay"},
-		{http.MethodGet, "/https://api.github.com/repos/o/r/releases/tags/v1.0.0", "api metadata proxy is disabled on this relay"},
-		{http.MethodGet, "/https://api.github.com/repos/o/r/releases/12345", "api metadata proxy is disabled on this relay"},
-		{http.MethodGet, "/https://api.github.com/repos/o/r/tags?per_page=10&page=2", "api metadata proxy is disabled on this relay"},
-		{http.MethodGet, "/api.github.com/repos/o/r/releases/latest", "api metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/releases", "release metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", "release metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/releases/tags/v1.0.0", "release metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/releases/12345", "release metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/https://api.github.com/repos/o/r/tags?per_page=10&page=2", "release metadata proxy is disabled on this relay"},
+		{http.MethodGet, "/api.github.com/repos/o/r/releases/latest", "release metadata proxy is disabled on this relay"},
 	}
 	for _, tt := range disabledCases {
 		t.Run("disabled_"+tt.method+"_"+tt.path, func(t *testing.T) {
@@ -1002,14 +1002,14 @@ func TestIsSafeHTTPSURL(t *testing.T) {
 	}
 }
 
-func TestParseAPIMetadataTargetBoundaries(t *testing.T) {
+func TestParseReleaseMetadataTargetBoundaries(t *testing.T) {
 	tests := []struct {
-		method, path string
-		allowAPI     bool
-		ok           bool
-		wantDisabled bool
-		owner, repo  string
-		wantURL      string
+		method, path         string
+		allowReleaseMetadata bool
+		ok                   bool
+		wantDisabled         bool
+		owner, repo          string
+		wantURL              string
 	}{
 		{"GET", "/https://api.github.com/repos/o/r/releases", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases"},
 		{"HEAD", "/https://api.github.com/repos/o/r/releases", true, true, false, "o", "r", "https://api.github.com/repos/o/r/releases"},
@@ -1068,17 +1068,17 @@ func TestParseAPIMetadataTargetBoundaries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, tt.allowAPI)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, tt.allowReleaseMetadata)
 			if (err == nil) != tt.ok {
-				t.Fatalf("allowAPI=%v got=%+v err=%v", tt.allowAPI, got, err)
+				t.Fatalf("allowReleaseMetadata=%v got=%+v err=%v", tt.allowReleaseMetadata, got, err)
 			}
-			if tt.wantDisabled && !errors.Is(err, errAPIDisabled) {
-				t.Fatalf("err=%v, want errAPIDisabled", err)
+			if tt.wantDisabled && !errors.Is(err, errReleaseMetadataDisabled) {
+				t.Fatalf("err=%v, want errReleaseMetadataDisabled", err)
 			}
 			if !tt.ok && !tt.wantDisabled && errors.Is(err, errFeatureDisabled) {
 				t.Fatalf("invalid API path returned errFeatureDisabled: %v", err)
 			}
-			if tt.ok && (got.Action != actionAPIMetadata || got.Owner != tt.owner || got.Repo != tt.repo || got.UpstreamURL.String() != tt.wantURL) {
+			if tt.ok && (got.Action != actionReleaseMetadata || got.Owner != tt.owner || got.Repo != tt.repo || got.UpstreamURL.String() != tt.wantURL) {
 				t.Fatalf("got=%+v url=%q want owner=%q repo=%q url=%q", got, got.UpstreamURL.String(), tt.owner, tt.repo, tt.wantURL)
 			}
 		})

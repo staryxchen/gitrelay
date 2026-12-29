@@ -6,7 +6,7 @@
 
 ## ADR-1 仅做 Git Smart HTTP 中继，不做通用代理与文件镜像
 
-- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、Git LFS、`api.github.com`、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开；公开 GitHub Archive 源码包流式下载由 ADR-11 单独打开；只读 Git LFS 代理（batch 元数据与白名单对象存储流式下载）由 ADR-12 单独打开；只读 GitHub Release/Tag 元数据 API 代理（`api.github.com` 严格白名单路径）由 ADR-13 单独打开。
+- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、Git LFS、`api.github.com`、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开；公开 GitHub Archive 源码包流式下载由 ADR-11 单独打开；只读 Git LFS 代理（batch 元数据与白名单对象存储流式下载）由 ADR-12 单独打开；公开只读 GitHub Release/Tag 元数据 API 代理（`ENABLE_RELEASE_METADATA`，`api.github.com` 严格白名单路径）由 ADR-13 单独打开。
 - **原因与取舍**：支持任意下载或 `CONNECT` 会立刻把个人小服务变成开放代理或高带宽大文件镜像，既放大 SSRF、滥用和滥发流量风险，也容易把低配 VPS 带宽和内存打满。把协议面收窄到 Git Smart HTTP，使目标解析、请求体校验和内容类型约束都可以精确白名单化。
 - **接受的代价**：无法直接用同一服务加速 `curl` 下载 GitHub Release 二进制或 Raw 脚本。
 - **重估条件**：已通过 ADR-12 完成只读 Git LFS 代理的域名白名单、大小上限与凭据隔离设计；若未来需要支持 Git LFS 上传（`PUT` 对象存储）或第三方自建 LFS 服务器，仍需单独评估上传限流、超时与主机边界。
@@ -37,7 +37,7 @@
 
 ## ADR-5 零服务端凭据原则与标准 HTTP 认证透传
 
-- **决策**：服务端绝不保存或配置常驻 GitHub PAT。私密仓库读取、可选 `git push` 与可选只读 API 元数据代理（ADR-13）共用默认关闭的环境变量 `ENABLE_AUTH_PASSTHROUGH`（默认 `false`）。默认关闭时，进程剥离客户端 `Authorization` 请求头与上游 `WWW-Authenticate` 响应头，并在 Git Smart HTTP、Git LFS batch 或 `api.github.com` 元数据请求收到上游 `401 Unauthorized` 时丢弃至多 4 KiB 响应体、直接返回 `403 Forbidden`（`authentication passthrough is disabled on this relay`，LFS batch 为 `application/vnd.git-lfs+json`）且在结构化日志中记录 `error_kind="feature_disabled"`（Release/Archive/LFS 对象存储下载本就始终剥离凭据，不改写其上游 `401`）。开启后，进程仅在目标通过校验且指向 `https://github.com`（Git Smart HTTP / LFS batch）或 `https://api.github.com`（`ENABLE_API_PROXY=true` 时的只读 Release/Tag 元数据路径）时按主机隔离透传客户端 `Authorization` 请求头，且仅在上游返回 `401 Unauthorized` 时原样透传 `WWW-Authenticate` 响应头以触发本地凭据协商，同时配合宿主机 Caddy `format filter` 删除日志中的 `Authorization`、`Cookie`、`Proxy-Authorization` 与 `Set-Cookie` 字段。`ENABLE_PUSH=true` 在启动时要求 `ENABLE_AUTH_PASSTHROUGH=true`。推送不另建凭据通道，见 ADR-9。明确拒绝以下四种替代凭据注入方案：
+- **决策**：服务端绝不保存或配置常驻 GitHub PAT。私密仓库读取和可选 `git push` 共用默认关闭的环境变量 `ENABLE_AUTH_PASSTHROUGH`（默认 `false`）。默认关闭时，进程剥离客户端 `Authorization` 请求头与上游 `WWW-Authenticate` 响应头，并在 Git Smart HTTP 或 Git LFS batch 收到上游 `401 Unauthorized` 时丢弃至多 4 KiB 响应体、直接返回 `403 Forbidden`（`authentication passthrough is disabled on this relay`，LFS batch 为 `application/vnd.git-lfs+json`）且在结构化日志中记录 `error_kind="feature_disabled"`（公开 Release/Archive 下载、LFS 对象存储下载与公开 Release/Tag 元数据 `ENABLE_RELEASE_METADATA` 本就始终剥离凭据，不改写其上游 `401`）。开启后，进程仅在目标通过校验且指向 `https://github.com`（Git Smart HTTP / LFS batch）时透传客户端 `Authorization` 请求头，且仅在上游返回 `401 Unauthorized` 时原样透传 `WWW-Authenticate` 响应头以触发本地凭据协商，同时配合宿主机 Caddy `format filter` 删除日志中的 `Authorization`、`Cookie`、`Proxy-Authorization` 与 `Set-Cookie` 字段。`ENABLE_PUSH=true` 在启动时要求 `ENABLE_AUTH_PASSTHROUGH=true`。推送不另建凭据通道，见 ADR-9。明确拒绝以下四种替代凭据注入方案：
   - **服务端常驻 PAT（环境变量或密钥文件）**：一旦 VPS 或白名单内任意客户端失陷，攻击者即可获取该 PAT 覆盖的全部仓库权限，违背按客户端最小权限隔离原则。
   - **自定义非标准 HTTP 请求头（如 `X-GitHub-Token`、`X-Relay-Token`）**：破坏标准 Git Smart HTTP `401` 协商流程，绕过反向代理和日志组件的默认敏感头脱敏规则，并迫使服务端解析和改写凭据。
   - **目标 GitHub URL 内嵌凭据（`/https://user:PAT@github.com/...`）**：`target.go` 在 `u.User != nil` 时直接以 `400` 拒绝，防止密钥进入请求路径后残留在反向代理日志、报错输出和终端历史中。
@@ -101,16 +101,16 @@
 - **接受的代价**：只读阶段不支持 LFS 对象上传（`PUT` 存储域名仍被 `405` 拒绝）与非 GitHub 第三方 LFS 服务器；超大单次 batch 响应超过 `4 MiB` 时直接返回 `502`；LFS 大对象下载与 Git Smart HTTP 共享全局并发槽位。
 - **重估条件**：若后续需要完整的 `git lfs push` 代理，需单独设计对象上传流式校验、`PUT` 方法按路径隔离、超时与单对象大小上限。
 
-## ADR-13 可选开启只读 GitHub Release 与 Tag 元数据 API 代理
+## ADR-13 可选开启公开只读 GitHub Release 与 Tag 元数据 API 代理
 
-- **决策**：默认关闭 `ENABLE_API_PROXY=false`。关闭时，对结构合法的 `GET` `api.github.com` Release/Tag 元数据路径返回 `403 Forbidden`（`api metadata proxy is disabled on this relay`）并记录 `error_kind="feature_disabled"`，对不支持的 `api.github.com` 路径或查询参数返回 `400 Bad Request`（`error_kind="invalid_target"`），且 `isAllowedDialHost` 与默认部署完全一致、继续阻断 `api.github.com:443`。仅当显式开启 `ENABLE_API_PROXY=true` 时：
+- **决策**：默认关闭 `ENABLE_RELEASE_METADATA=false`。关闭时，对结构合法的 `GET` `api.github.com` Release/Tag 元数据路径返回 `403 Forbidden`（`release metadata proxy is disabled on this relay`）并记录 `error_kind="feature_disabled"`，对不支持的 `api.github.com` 路径或查询参数返回 `400 Bad Request`（`error_kind="invalid_target"`），且 `isAllowedDialHost` 与默认部署完全一致、继续阻断 `api.github.com:443`。仅当显式开启 `ENABLE_RELEASE_METADATA=true` 时：
   - **路径与方法白名单**：支持 `/https://api.github.com/...`、`/https:/api.github.com/...` 与 `/api.github.com/...` 前缀；仅允许无请求体的 `GET` 与 `HEAD` 请求访问 `https://api.github.com/repos/<owner>/<repo>` 下的五个只读端点：`/releases`、`/releases/latest`、`/releases/tags/<tag>`、`/releases/<id>`（严格正整数 ID）与 `/tags`。拒绝 `.git` 仓库后缀、`.`/`..`/空段、编码分隔符、双重编码穿越、控制字符及写方法（`POST`/`PUT`/`PATCH`/`DELETE`）；仅在 `/releases` 与 `/tags` 上允许正整数 `per_page` 与 `page` 查询参数，拒绝重复或未知查询键。开启后顶层方法白名单扩展为 `GET, HEAD, POST`，但仅对已开启路由放行 `HEAD`，`/healthz`、`/metrics` 与 Git Smart HTTP 路径仍拒绝 `HEAD`。
-  - **拨号与主机隔离**：`isAllowedDialHost` 与 `guardedDial` 仅在 `ENABLE_API_PROXY=true` 时额外放行 `api.github.com:443`，仍经公网 IP 固定拨号防 SSRF 与 DNS rebinding。
-  - **凭据隔离边界（遵守 ADR-5）**：请求头仅白名单透传 `Accept`、`Accept-Encoding`、`If-None-Match`、`If-Modified-Since` 与 `X-GitHub-Api-Version`，绝不转发 `Cookie`；仅当 `ENABLE_AUTH_PASSTHROUGH=true` 且目标为 `https://api.github.com` 时透传客户端 `Authorization` 请求头，并在上游返回 `401 Unauthorized` 时原样透传 `WWW-Authenticate`（关闭 `ENABLE_AUTH_PASSTHROUGH` 时剥离 `Authorization`，上游 `401` 统一改写为 `403 Forbidden`、`error_kind="feature_disabled"`）。响应头仅白名单转发 `Content-Type`、`Content-Length`、`Content-Encoding`、`ETag`、`Last-Modified`、`X-RateLimit-Limit`、`X-RateLimit-Remaining`、`X-RateLimit-Reset` 与 `Retry-After`（绝不转发 `Set-Cookie`）。
-  - **零重定向跟随与 4 MiB 流式上限**：任何来自 `api.github.com` 的 `3xx` 重定向（除无 `Location` 头的 `304 Not Modified` 条件响应外）均直接返回 `502 Bad Gateway`（`error_kind="upstream_redirect"`），确保凭据与 API 流量绝不跳转至其他主机。响应体复用现有 32 KiB `copyBufPool` 零落盘流式转发，不对 JSON 正文做改写，并施加 `4 MiB` 硬响应体上限（已知 `Content-Length` 超限在写响应头前返回 `502`，流式分块超限时截断并中止响应且计入 `upstream_errors`）。
-  - **O(1) 轻量观测（遵守 ADR-7）**：`/metrics` 新增固定标量 `gitrelay_api_requests_total`；结构化日志仅记录 `action="api_metadata"` 与 `repo`，严禁输出原始路径、`<tag>`、查询参数或请求头。
-- **原因与取舍**：受限网络环境下的自动安装脚本与 CLI 更新器常需查询 `/repos/<owner>/<repo>/releases/latest` 或 `/tags` 以发现最新版本号与资产文件名，再结合 `ENABLE_RELEASE_DOWNLOAD` 或 `ENABLE_ARCHIVE_DOWNLOAD` 拉取实际文件。将 `api.github.com` 限定为默认关闭的 5 个只读元数据路径，配合独立凭据边界、禁止跟随重定向与 `4 MiB` 流式上限，可在不扩大默认攻击面、不引入服务端 PAT 且保持 `GOMEMLIMIT=128MiB` / `MemoryMax=192M` 内存预算的前提下补齐 Release 发现能力。
-- **接受的代价**：不代理 GraphQL、`/users/*`、`/issues` 等任意 GitHub API 路径或写操作；不改写 JSON 响应中的 `browser_download_url`（由客户端自行拼接中继前缀）；超过 `4 MiB` 的超大 API 响应会被直接拒绝。
-- **重估条件**：若后续需要代理私有 Release 资产下载（`api.github.com` `Accept: application/octet-stream` 重定向至签名对象存储），需单独设计单跳去凭据重定向与对象存储白名单策略。
+  - **拨号与主机隔离**：`isAllowedDialHost` 与 `guardedDial` 仅在 `ENABLE_RELEASE_METADATA=true` 时额外放行 `api.github.com:443`，仍经公网 IP 固定拨号防 SSRF 与 DNS rebinding。
+  - **零凭据隔离边界（遵守 ADR-5）**：请求头仅白名单透传 `Accept`、`Accept-Encoding`、`If-None-Match`、`If-Modified-Since` 与 `X-GitHub-Api-Version`；与公开 Release/Archive 下载及 LFS 对象存储一致，无论 `ENABLE_AUTH_PASSTHROUGH` 是否开启，均严格剥离 `Authorization`、`Cookie`、`WWW-Authenticate` 与 `Set-Cookie`（且不改写上游 `401`），使客户端 PAT 严格收敛在 `https://github.com`。响应头仅白名单转发 `Content-Type`、`Content-Length`、`Content-Encoding`、`ETag`、`Last-Modified`、`X-RateLimit-Limit`、`X-RateLimit-Remaining`、`X-RateLimit-Reset` 与 `Retry-After`。
+  - **零重定向跟随与 4 MiB 流式上限**：任何来自 `api.github.com` 的 `3xx` 重定向（除无 `Location` 头的 `304 Not Modified` 条件响应外）均直接返回 `502 Bad Gateway`（`error_kind="upstream_redirect"`），确保流量绝不跳转至其他主机。响应体复用现有 32 KiB `copyBufPool` 零落盘流式转发，不对 JSON 正文做改写，并施加 `4 MiB` 硬响应体上限（已知 `Content-Length` 超限在写响应头前返回 `502`，流式分块超限时记为 `error_kind="release_metadata_too_large"` 并中止响应且计入 `upstream_errors`）。
+  - **O(1) 轻量观测（遵守 ADR-7）**：`/metrics` 新增固定标量 `gitrelay_release_metadata_requests_total`；结构化日志仅记录 `action="release_metadata"` 与 `repo`，严禁输出原始路径、`<tag>`、查询参数或请求头。
+- **原因与取舍**：受限网络环境下的自动安装脚本与 CLI 更新器常需查询 `/repos/<owner>/<repo>/releases/latest` 或 `/tags` 以发现最新版本号与资产文件名，再结合 `ENABLE_RELEASE_DOWNLOAD` 或 `ENABLE_ARCHIVE_DOWNLOAD` 拉取实际文件。以能力粒度命名（`ENABLE_RELEASE_METADATA` 而非泛化的域名开关）可避免未来扩展其他 `api.github.com` 路径时静默扩大旧开关的放行面；同时与公开 Release/Archive 下载保持一致的纯公开零凭据策略，客户端可通过已透传的 `ETag` / `If-None-Match`（`304 Not Modified`）缓解 `api.github.com` 未认证每小时 60 次的配额限制。
+- **接受的代价**：不支持私有仓库元数据查询，所有白名单客户端共享 VPS 单出口 IP 的匿名 API 限额（60 次/小时）；不代理 GraphQL、`/users/*`、`/issues` 等其他 GitHub API 路径或写操作；不改写 JSON 响应中的 `browser_download_url`（由客户端自行拼接中继前缀）；超过 `4 MiB` 的超大响应会被直接拒绝。
+- **重估条件**：若未来确需为 `api.github.com` 接入其他明确只读路径或认证配额提升方案，需按相同最小权限粒度单独新增开关并重新评估凭据隔离边界。
 
 

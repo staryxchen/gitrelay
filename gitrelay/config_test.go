@@ -9,7 +9,7 @@ func cleanConfigEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
 		"LISTEN_ADDR", "MAX_CONCURRENT", "REQUESTS_PER_SECOND", "REQUEST_BURST", "GIT_REQUEST_MAX_BYTES",
-		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH", "ENABLE_RELEASE_DOWNLOAD", "ENABLE_ARCHIVE_DOWNLOAD", "ENABLE_LFS", "ENABLE_API_PROXY",
+		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH", "ENABLE_RELEASE_DOWNLOAD", "ENABLE_ARCHIVE_DOWNLOAD", "ENABLE_LFS", "ENABLE_RELEASE_METADATA",
 	} {
 		old, present := os.LookupEnv(name)
 		os.Unsetenv(name)
@@ -47,8 +47,8 @@ func TestConfigurationValidation(t *testing.T) {
 	if c.EnableLFS {
 		t.Fatal("default EnableLFS = true, want false")
 	}
-	if c.EnableAPIProxy {
-		t.Fatal("default EnableAPIProxy = true, want false")
+	if c.EnableReleaseMetadata {
+		t.Fatal("default EnableReleaseMetadata = true, want false")
 	}
 	if c.GitRequestBytes != 32<<20 {
 		t.Fatalf("default GitRequestBytes = %d, want %d", c.GitRequestBytes, 32<<20)
@@ -95,9 +95,9 @@ func TestConfigurationValidation(t *testing.T) {
 		{"ENABLE_LFS", ""},
 		{"ENABLE_LFS", "yes"},
 		{"ENABLE_LFS", "2"},
-		{"ENABLE_API_PROXY", ""},
-		{"ENABLE_API_PROXY", "yes"},
-		{"ENABLE_API_PROXY", "2"},
+		{"ENABLE_RELEASE_METADATA", ""},
+		{"ENABLE_RELEASE_METADATA", "yes"},
+		{"ENABLE_RELEASE_METADATA", "2"},
 	} {
 		t.Run(tt.name+"="+tt.value, func(t *testing.T) {
 			t.Setenv(tt.name, tt.value)
@@ -167,10 +167,10 @@ func TestConfigurationValidation(t *testing.T) {
 		}
 	}
 	for _, value := range []string{"true", "false", "1", "0"} {
-		t.Setenv("ENABLE_API_PROXY", value)
+		t.Setenv("ENABLE_RELEASE_METADATA", value)
 		got, err := loadConfig()
-		if err != nil || got.EnableAPIProxy != (value == "true" || value == "1") {
-			t.Fatalf("ENABLE_API_PROXY=%q err=%v EnableAPIProxy=%v", value, err, got.EnableAPIProxy)
+		if err != nil || got.EnableReleaseMetadata != (value == "true" || value == "1") {
+			t.Fatalf("ENABLE_RELEASE_METADATA=%q err=%v EnableReleaseMetadata=%v", value, err, got.EnableReleaseMetadata)
 		}
 	}
 	t.Run("limits", func(t *testing.T) {

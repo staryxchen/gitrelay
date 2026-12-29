@@ -24,7 +24,7 @@ type config struct {
 	EnableReleaseDownload bool
 	EnableArchiveDownload bool
 	EnableLFS             bool
-	EnableAPIProxy        bool
+	EnableReleaseMetadata bool
 }
 
 func loadConfig() (config, error) {
@@ -75,7 +75,7 @@ func loadConfig() (config, error) {
 		{"ENABLE_RELEASE_DOWNLOAD", &c.EnableReleaseDownload},
 		{"ENABLE_ARCHIVE_DOWNLOAD", &c.EnableArchiveDownload},
 		{"ENABLE_LFS", &c.EnableLFS},
-		{"ENABLE_API_PROXY", &c.EnableAPIProxy},
+		{"ENABLE_RELEASE_METADATA", &c.EnableReleaseMetadata},
 	} {
 		if value, ok := os.LookupEnv(b.name); ok {
 			enabled, err := strconv.ParseBool(value)

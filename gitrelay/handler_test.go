@@ -2541,7 +2541,7 @@ func TestLFSBatchClearsReadDeadlineForKeepAliveReuse(t *testing.T) {
 	sendAndCheck(2)
 }
 
-func TestAPIMetadataProxyDisabledByDefault(t *testing.T) {
+func TestReleaseMetadataDisabledByDefault(t *testing.T) {
 	logger, logs := newTestLogger()
 	var upstreamCalls atomic.Int64
 	h := newHandler(testConfig(), handlerOptions{
@@ -2575,7 +2575,7 @@ func TestAPIMetadataProxyDisabledByDefault(t *testing.T) {
 	}
 }
 
-func TestAPIMetadataProxyRoutesHeadersAndMetrics(t *testing.T) {
+func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 	const secretTag = "v9.9.9-secret-tag"
 	var gotRequests int
 	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
@@ -2616,7 +2616,7 @@ func TestAPIMetadataProxyRoutesHeadersAndMetrics(t *testing.T) {
 	})
 
 	cfg := testConfig()
-	cfg.EnableAPIProxy = true
+	cfg.EnableReleaseMetadata = true
 	logger, logs := newTestLogger()
 	h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
 
@@ -2693,16 +2693,16 @@ func TestAPIMetadataProxyRoutesHeadersAndMetrics(t *testing.T) {
 		t.Fatalf("GET /users/o: status=%d, want 400", rec.Code)
 	}
 
-	// Verify /metrics increments gitrelay_api_requests_total.
+	// Verify /metrics increments gitrelay_release_metadata_requests_total.
 	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
-	wantMetric := fmt.Sprintf("gitrelay_api_requests_total %d\n", len(paths)+2) // 6 GET + 1 HEAD + 1 GET with body
+	wantMetric := fmt.Sprintf("gitrelay_release_metadata_requests_total %d\n", len(paths)+2) // 6 GET + 1 HEAD + 1 GET with body
 	if !strings.Contains(metrics.Body.String(), wantMetric) {
 		t.Fatalf("metrics missing %q:\n%s", wantMetric, metrics.Body.String())
 	}
 
-	// Verify log privacy: action="api_metadata", repo="o/r", no tag/path/token/cookie.
+	// Verify log privacy: action="release_metadata", repo="o/r", no tag/path/token/cookie.
 	logText := logs.String()
-	if !strings.Contains(logText, `"action":"api_metadata"`) || !strings.Contains(logText, `"repo":"o/r"`) {
+	if !strings.Contains(logText, `"action":"release_metadata"`) || !strings.Contains(logText, `"repo":"o/r"`) {
 		t.Fatalf("logs missing action/repo: %s", logText)
 	}
 	for _, forbidden := range []string{secretTag, sentinelToken, "session=secret", "releases/latest", "per_page"} {
@@ -2712,61 +2712,83 @@ func TestAPIMetadataProxyRoutesHeadersAndMetrics(t *testing.T) {
 	}
 }
 
-func TestAPIMetadataProxyAuthAndRedirects(t *testing.T) {
-	t.Run("auth_passthrough_enabled_forwards_auth_and_401_challenge", func(t *testing.T) {
-		var sawAuth string
+func TestReleaseMetadataAuthAndRedirects(t *testing.T) {
+	t.Run("auth_passthrough_enabled_still_strips_credentials_and_preserves_401", func(t *testing.T) {
+		var sawAuth, sawCookie string
 		client := scriptUpstream(http.StatusUnauthorized, http.Header{
 			"WWW-Authenticate": {`Bearer realm="api.github.com"`},
+			"Set-Cookie":       {"gh_sess=secret"},
 			"Content-Type":     {"application/json"},
 		}, `{"message":"Requires authentication"}`, func(r *http.Request) {
 			sawAuth = r.Header.Get("Authorization")
+			sawCookie = r.Header.Get("Cookie")
 		})
 		cfg := testConfig()
-		cfg.EnableAPIProxy = true
+		cfg.EnableReleaseMetadata = true
 		cfg.AuthPassthrough = true
-		h := newHandler(cfg, handlerOptions{Client: client})
+		logger, logs := newTestLogger()
+		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
 
 		rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", http.Header{
 			"Authorization": {"Bearer " + sentinelToken},
+			"Cookie":        {"session=secret"},
 		}, "")
-		if sawAuth != "Bearer "+sentinelToken {
-			t.Fatalf("upstream Authorization = %q, want Bearer %s", sawAuth, sentinelToken)
+		if sawAuth != "" {
+			t.Fatalf("upstream Authorization = %q, want empty", sawAuth)
+		}
+		if sawCookie != "" {
+			t.Fatalf("upstream Cookie = %q, want empty", sawCookie)
 		}
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("status=%d, want 401", rec.Code)
 		}
-		if rec.Header().Get("WWW-Authenticate") != `Bearer realm="api.github.com"` {
-			t.Fatalf("WWW-Authenticate = %q", rec.Header().Get("WWW-Authenticate"))
+		if rec.Header().Get("WWW-Authenticate") != "" {
+			t.Fatalf("WWW-Authenticate leaked: %q", rec.Header().Get("WWW-Authenticate"))
+		}
+		if rec.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("Set-Cookie leaked: %q", rec.Header().Get("Set-Cookie"))
+		}
+		if strings.Contains(logs.String(), sentinelToken) {
+			t.Fatalf("logs leaked token: %s", logs.String())
 		}
 	})
 
-	t.Run("auth_passthrough_disabled_strips_auth_and_rewrites_401_to_403", func(t *testing.T) {
-		var sawAuth string
+	t.Run("auth_passthrough_disabled_strips_credentials_and_preserves_401", func(t *testing.T) {
+		var sawAuth, sawCookie string
 		client := scriptUpstream(http.StatusUnauthorized, http.Header{
 			"WWW-Authenticate": {`Bearer realm="api.github.com"`},
+			"Set-Cookie":       {"gh_sess=secret"},
 		}, `{"message":"Requires authentication"}`, func(r *http.Request) {
 			sawAuth = r.Header.Get("Authorization")
+			sawCookie = r.Header.Get("Cookie")
 		})
 		cfg := testConfig()
-		cfg.EnableAPIProxy = true
+		cfg.EnableReleaseMetadata = true
 		cfg.AuthPassthrough = false
 		logger, logs := newTestLogger()
 		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
 
 		rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", http.Header{
 			"Authorization": {"Bearer " + sentinelToken},
+			"Cookie":        {"session=secret"},
 		}, "")
 		if sawAuth != "" {
 			t.Fatalf("upstream Authorization = %q, want empty", sawAuth)
 		}
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("status=%d, want 403", rec.Code)
+		if sawCookie != "" {
+			t.Fatalf("upstream Cookie = %q, want empty", sawCookie)
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status=%d, want 401", rec.Code)
 		}
 		if rec.Header().Get("WWW-Authenticate") != "" {
 			t.Fatalf("WWW-Authenticate leaked: %q", rec.Header().Get("WWW-Authenticate"))
 		}
-		if !strings.Contains(logs.String(), `"error_kind":"feature_disabled"`) {
-			t.Fatalf("logs missing feature_disabled: %s", logs.String())
+		if rec.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("Set-Cookie leaked: %q", rec.Header().Get("Set-Cookie"))
+		}
+		if strings.Contains(logs.String(), sentinelToken) {
+			t.Fatalf("logs leaked token: %s", logs.String())
 		}
 	})
 
@@ -2789,7 +2811,7 @@ func TestAPIMetadataProxyAuthAndRedirects(t *testing.T) {
 					}
 				})
 				cfg := testConfig()
-				cfg.EnableAPIProxy = true
+				cfg.EnableReleaseMetadata = true
 				cfg.AuthPassthrough = true
 				logger, logs := newTestLogger()
 				h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
@@ -2822,7 +2844,7 @@ func TestAPIMetadataProxyAuthAndRedirects(t *testing.T) {
 			"X-RateLimit-Remaining": {"59"},
 		}, "", nil)
 		cfg := testConfig()
-		cfg.EnableAPIProxy = true
+		cfg.EnableReleaseMetadata = true
 		h := newHandler(cfg, handlerOptions{Client: client})
 
 		rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", http.Header{
@@ -2837,7 +2859,7 @@ func TestAPIMetadataProxyAuthAndRedirects(t *testing.T) {
 	})
 }
 
-func TestAPIMetadataProxyResponseSizeCeiling(t *testing.T) {
+func TestReleaseMetadataResponseSizeCeiling(t *testing.T) {
 	t.Run("known_content_length_over_4MiB_returns_502", func(t *testing.T) {
 		client := &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -2852,7 +2874,7 @@ func TestAPIMetadataProxyResponseSizeCeiling(t *testing.T) {
 			}),
 		}
 		cfg := testConfig()
-		cfg.EnableAPIProxy = true
+		cfg.EnableReleaseMetadata = true
 		logger, logs := newTestLogger()
 		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
 
@@ -2860,8 +2882,8 @@ func TestAPIMetadataProxyResponseSizeCeiling(t *testing.T) {
 		if rec.Code != http.StatusBadGateway {
 			t.Fatalf("status=%d, want 502", rec.Code)
 		}
-		if !strings.Contains(logs.String(), `"error_kind":"api_response_too_large"`) {
-			t.Fatalf("logs missing api_response_too_large: %s", logs.String())
+		if !strings.Contains(logs.String(), `"error_kind":"release_metadata_too_large"`) {
+			t.Fatalf("logs missing release_metadata_too_large: %s", logs.String())
 		}
 	})
 
@@ -2880,7 +2902,7 @@ func TestAPIMetadataProxyResponseSizeCeiling(t *testing.T) {
 			}),
 		}
 		cfg := testConfig()
-		cfg.EnableAPIProxy = true
+		cfg.EnableReleaseMetadata = true
 		h := newHandler(cfg, handlerOptions{Client: client})
 
 		rec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases", nil, "")
@@ -2904,15 +2926,15 @@ func TestAPIMetadataProxyResponseSizeCeiling(t *testing.T) {
 			}),
 		}
 		cfg := testConfig()
-		cfg.EnableAPIProxy = true
+		cfg.EnableReleaseMetadata = true
 		logger, logs := newTestLogger()
 		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
 
 		assertAbortAndUpstreamError(t, h, func() {
 			proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases", nil, "")
 		})
-		if !strings.Contains(logs.String(), `"error_kind":"api_response_too_large"`) {
-			t.Fatalf("logs missing api_response_too_large: %s", logs.String())
+		if !strings.Contains(logs.String(), `"error_kind":"release_metadata_too_large"`) {
+			t.Fatalf("logs missing release_metadata_too_large: %s", logs.String())
 		}
 	})
 }
