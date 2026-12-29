@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	copyBufSize         = 32 << 10
-	gitFlushInterval    = 50 * time.Millisecond
-	lfsBatchReadTimeout = 10 * time.Second
+	copyBufSize          = 32 << 10
+	gitFlushInterval     = 50 * time.Millisecond
+	lfsBatchReadTimeout  = 10 * time.Second
+	maxLFSBatchReadSlots = 16
 )
 
 var copyBufPool = sync.Pool{
@@ -68,6 +69,7 @@ type handler struct {
 	lfsBatchReadTimeout time.Duration
 	started             time.Time
 	slots               chan struct{}
+	lfsReadSlots        chan struct{}
 	stats               counters
 	mu                  sync.Mutex
 	tokens              float64
@@ -96,6 +98,7 @@ func newHandler(cfg config, opts handlerOptions) *handler {
 		lfsBatchReadTimeout: readTimeout,
 		started:             started,
 		slots:               make(chan struct{}, cfg.Concurrency),
+		lfsReadSlots:        make(chan struct{}, min(cfg.Concurrency, maxLFSBatchReadSlots)),
 		tokens:              float64(cfg.Burst),
 		last:                started,
 	}
@@ -265,6 +268,52 @@ func isReadTimeoutError(err error) bool {
 	return ok && netErr.Timeout()
 }
 
+func (h *handler) readLFSBatchBody(w http.ResponseWriter, r *http.Request) ([]byte, *countingReader, string, bool) {
+	select {
+	case h.lfsReadSlots <- struct{}{}:
+		defer func() { <-h.lfsReadSlots }()
+	default:
+		h.stats.rejectedConcurrency.Add(1)
+		w.Header().Set("Retry-After", "1")
+		writeLFSBatchError(w, "concurrent request limit exceeded", http.StatusTooManyRequests)
+		return nil, nil, "concurrency_limited", false
+	}
+	reqCounter := &countingReader{r: http.MaxBytesReader(w, r.Body, lfsBatchMaxRequestBytes)}
+	rc := http.NewResponseController(w)
+	deadlineSet := rc.SetReadDeadline(h.now().Add(h.lfsBatchReadTimeout)) == nil
+	reqBody, readErr := io.ReadAll(reqCounter)
+	if readErr == nil && deadlineSet {
+		_ = rc.SetReadDeadline(time.Time{})
+	}
+	if readErr != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](readErr); ok {
+			writeLFSBatchError(w, fmt.Sprintf("git lfs batch request body too large (limit: %s)", formatByteLimit(lfsBatchMaxRequestBytes)), http.StatusRequestEntityTooLarge)
+			return nil, reqCounter, "body_too_large", false
+		}
+		if isReadTimeoutError(readErr) {
+			w.Header().Set("Connection", "close")
+			writeLFSBatchError(w, "git lfs batch request body read timed out", http.StatusRequestTimeout)
+			return nil, reqCounter, "request_timeout", false
+		}
+		if r.Context().Err() != nil {
+			h.stats.clientAborts.Add(1)
+			return nil, reqCounter, "client_abort", false
+		}
+		writeLFSBatchError(w, "failed to read git lfs batch request", http.StatusBadRequest)
+		return nil, reqCounter, "invalid_lfs_request", false
+	}
+	canonicalBody, reqErr := parseLFSBatchRequest(reqBody)
+	if reqErr != nil {
+		if errors.Is(reqErr, errLFSUploadDisabled) {
+			writeLFSBatchError(w, errLFSUploadDisabled.Error(), http.StatusForbidden)
+			return nil, reqCounter, "feature_disabled", false
+		}
+		writeLFSBatchError(w, reqErr.Error(), http.StatusBadRequest)
+		return nil, reqCounter, "invalid_lfs_request", false
+	}
+	return canonicalBody, reqCounter, "", true
+}
+
 func writeTargetError(w http.ResponseWriter, action gitAction, msg string, status int) {
 	if action == actionLFSBatch {
 		writeLFSBatchError(w, msg, status)
@@ -398,43 +447,10 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			writeLFSBatchError(w, fmt.Sprintf("git lfs batch request body too large (limit: %s)", formatByteLimit(lfsBatchMaxRequestBytes)), http.StatusRequestEntityTooLarge)
 			return
 		}
-		reqCounter = &countingReader{r: http.MaxBytesReader(w, r.Body, lfsBatchMaxRequestBytes)}
-		rc := http.NewResponseController(w)
-		deadlineSet := rc.SetReadDeadline(h.now().Add(h.lfsBatchReadTimeout)) == nil
-		reqBody, readErr := io.ReadAll(reqCounter)
-		if readErr == nil && deadlineSet {
-			_ = rc.SetReadDeadline(time.Time{})
-		}
-		if readErr != nil {
-			if _, ok := errors.AsType[*http.MaxBytesError](readErr); ok {
-				errorKind = "body_too_large"
-				writeLFSBatchError(w, fmt.Sprintf("git lfs batch request body too large (limit: %s)", formatByteLimit(lfsBatchMaxRequestBytes)), http.StatusRequestEntityTooLarge)
-				return
-			}
-			if isReadTimeoutError(readErr) {
-				errorKind = "request_timeout"
-				w.Header().Set("Connection", "close")
-				writeLFSBatchError(w, "git lfs batch request body read timed out", http.StatusRequestTimeout)
-				return
-			}
-			if r.Context().Err() != nil {
-				h.stats.clientAborts.Add(1)
-				errorKind = "client_abort"
-				return
-			}
-			errorKind = "invalid_lfs_request"
-			writeLFSBatchError(w, "failed to read git lfs batch request", http.StatusBadRequest)
-			return
-		}
-		canonicalBody, reqErr := parseLFSBatchRequest(reqBody)
-		if reqErr != nil {
-			if errors.Is(reqErr, errLFSUploadDisabled) {
-				errorKind = "feature_disabled"
-				writeLFSBatchError(w, errLFSUploadDisabled.Error(), http.StatusForbidden)
-				return
-			}
-			errorKind = "invalid_lfs_request"
-			writeLFSBatchError(w, reqErr.Error(), http.StatusBadRequest)
+		var canonicalBody []byte
+		var ok bool
+		canonicalBody, reqCounter, errorKind, ok = h.readLFSBatchBody(w, r)
+		if !ok {
 			return
 		}
 		body = bytes.NewReader(canonicalBody)
