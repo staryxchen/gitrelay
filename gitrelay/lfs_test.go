@@ -1232,34 +1232,50 @@ func TestLFSBatchConcurrencyLimit429(t *testing.T) {
 			<-entered
 
 			hdr := http.Header{"Content-Type": {lfsBatchMediaType}}
+			wantRejected := 0
 			for _, tc := range batchPaths {
 				t.Run(tc.name, func(t *testing.T) {
 					rec := proxyRequest(t, h, http.MethodPost, "https://relay.example.com"+tc.path, hdr, `{"operation":"download"}`)
-					assertLFSBatchJSONError(t, rec, http.StatusTooManyRequests, "concurrent request limit exceeded")
-					if got := rec.Header().Get("Retry-After"); got != "1" {
-						t.Fatalf("Retry-After=%q, want %q", got, "1")
+					if enableLFS {
+						assertLFSBatchJSONError(t, rec, http.StatusTooManyRequests, "concurrent request limit exceeded")
+						if got := rec.Header().Get("Retry-After"); got != "1" {
+							t.Fatalf("Retry-After=%q, want %q", got, "1")
+						}
+					} else {
+						assertLFSBatchJSONError(t, rec, http.StatusForbidden, errLFSDisabled.Error())
 					}
 				})
+				if enableLFS {
+					wantRejected++
+				}
 			}
 
-			// Non-batch routes must stay text/plain on concurrency 429.
+			// Non-batch valid routes must stay text/plain on concurrency 429;
+			// invalid/disabled targets fail before acquiring upstream slots.
 			nonBatchCases := []struct {
-				name   string
-				method string
-				path   string
+				name       string
+				method     string
+				path       string
+				wantStatus int
 			}{
-				{"git_info_refs", http.MethodGet, "/https://github.com/o/r.git/info/refs?service=git-upload-pack"},
-				{"lfs_object_download", http.MethodGet, "/https://objects.githubusercontent.com/lfs/obj1?sig=abc"},
-				{"batch_with_query", http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch?foo=1"},
+				{"git_info_refs", http.MethodGet, "/https://github.com/o/r.git/info/refs?service=git-upload-pack", http.StatusTooManyRequests},
+				{"lfs_object_download", http.MethodGet, "/https://objects.githubusercontent.com/lfs/obj1?sig=abc", map[bool]int{true: http.StatusTooManyRequests, false: http.StatusBadRequest}[enableLFS]},
+				{"batch_with_query", http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch?foo=1", http.StatusBadRequest},
 			}
 			for _, tc := range nonBatchCases {
 				t.Run("plain_"+tc.name, func(t *testing.T) {
 					rec := proxyRequest(t, h, tc.method, "https://relay.example.com"+tc.path, nil, "")
-					assertPlainText429(t, rec, "concurrent request limit exceeded")
+					if tc.wantStatus == http.StatusTooManyRequests {
+						assertPlainText429(t, rec, "concurrent request limit exceeded")
+					} else if rec.Code != tc.wantStatus {
+						t.Fatalf("status=%d body=%q, want %d", rec.Code, rec.Body.String(), tc.wantStatus)
+					}
 				})
+				if tc.wantStatus == http.StatusTooManyRequests {
+					wantRejected++
+				}
 			}
 
-			wantRejected := len(batchPaths) + len(nonBatchCases)
 			metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
 			wantMetric := fmt.Sprintf("gitrelay_rejected_concurrency_total %d\n", wantRejected)
 			if metrics.Code != http.StatusOK ||
