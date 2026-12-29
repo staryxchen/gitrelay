@@ -3128,11 +3128,9 @@ func TestLandingPage(t *testing.T) {
 			"archive_download: disabled",
 			"lfs: disabled",
 			"release_metadata: disabled",
-			"https://<relay>/https://github.com/<owner>/<repo>.git",
-			"git clone https://relay.example.com/https://github.com/OWNER/REPO.git",
-			`git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
-			"curl -f -C - -o asset.tar.xz https://relay.example.com/https://github.com/OWNER/REPO/releases/download/TAG/asset.tar.xz",
-			"curl -f -o source.tar.gz https://relay.example.com/https://github.com/OWNER/REPO/archive/refs/tags/TAG.tar.gz",
+			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
+			"git_clone: git clone https://relay.example.com/https://github.com/OWNER/REPO.git",
+			`git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
 			"raw.githubusercontent.com",
 			"GitHub web pages",
 			"Git LFS",
@@ -3141,14 +3139,25 @@ func TestLandingPage(t *testing.T) {
 				t.Errorf("landing page body missing %q:\n%s", want, body)
 			}
 		}
-		for _, forbidden := range []string{"<html", "<script", "<style", "internal-secret.corp"} {
-			if strings.Contains(strings.ToLower(body), forbidden) {
+		for _, forbidden := range []string{
+			"<html",
+			"<script",
+			"<style",
+			"internal-secret.corp",
+			"curl ",
+			"releases/download/",
+			"releases/latest/download/",
+			"/archive/",
+			"/info/lfs/objects/batch",
+			"api.github.com/repos/",
+		} {
+			if strings.Contains(strings.ToLower(body), strings.ToLower(forbidden)) {
 				t.Errorf("landing page body unexpectedly contains %q:\n%s", forbidden, body)
 			}
 		}
 	})
 
-	t.Run("capability_flags_reflect_config", func(t *testing.T) {
+	t.Run("capability_flags_and_routes_reflect_config", func(t *testing.T) {
 		cfg := testConfig()
 		cfg.AuthPassthrough = true
 		cfg.EnablePush = true
@@ -3171,10 +3180,23 @@ func TestLandingPage(t *testing.T) {
 			"archive_download: enabled",
 			"lfs: enabled",
 			"release_metadata: enabled",
+			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
+			"release_download: https://<relay>/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
+			"release_latest: https://<relay>/https://github.com/<owner>/<repo>/releases/latest/download/<asset>",
+			"archive_download: https://<relay>/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)",
+			"lfs_batch: POST https://<relay>/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)",
+			"release_metadata_list: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases[?per_page=<n>&page=<n>]",
+			"release_metadata_latest: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/latest",
+			"release_metadata_tag: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/tags/<tag>",
+			"release_metadata_id: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/<id>",
+			"release_metadata_tags: https://<relay>/https://api.github.com/repos/<owner>/<repo>/tags[?per_page=<n>&page=<n>]",
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("landing page body missing %q:\n%s", want, body)
 			}
+		}
+		if strings.Contains(body, "curl ") {
+			t.Errorf("landing page body unexpectedly contains curl example:\n%s", body)
 		}
 	})
 
@@ -3248,6 +3270,35 @@ func TestLandingPage(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects_unexpected_request_body", func(t *testing.T) {
+		h := newHandler(testConfig(), handlerOptions{Client: noUpstreamClient(t, nil)})
+
+		t.Run("content_length", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://relay.example.com/", strings.NewReader("unexpected"))
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("GET / with body status=%d, want 400", rec.Code)
+			}
+			if !strings.Contains(rec.Body.String(), "request body is not supported") {
+				t.Fatalf("body=%q, want request body is not supported", rec.Body.String())
+			}
+		})
+
+		t.Run("transfer_encoding", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://relay.example.com/", nil)
+			req.TransferEncoding = []string{"chunked"}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("GET / with chunked Transfer-Encoding status=%d, want 400", rec.Code)
+			}
+			if !strings.Contains(rec.Body.String(), "request body is not supported") {
+				t.Fatalf("body=%q, want request body is not supported", rec.Body.String())
+			}
+		})
+	})
+
 	t.Run("rate_limit_enforced", func(t *testing.T) {
 		cfg := testConfig()
 		cfg.RequestsPerSec = 1
@@ -3274,24 +3325,21 @@ func TestLandingPage(t *testing.T) {
 		}
 	})
 
-	t.Run("concurrency_limit_enforced", func(t *testing.T) {
+	t.Run("does_not_consume_upstream_slots", func(t *testing.T) {
 		cfg := testConfig()
 		cfg.Concurrency = 1
 		h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
 
-		// Occupy the single concurrency slot.
+		// Occupy the single upstream concurrency slot.
 		h.slots <- struct{}{}
 		rec := proxyRequest(t, h, http.MethodGet, "/", nil, "")
 		<-h.slots
 
-		if rec.Code != http.StatusTooManyRequests {
-			t.Fatalf("GET / under full concurrency status=%d, want 429", rec.Code)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET / under full upstream concurrency status=%d, want 200", rec.Code)
 		}
-		if rec.Header().Get("Retry-After") != "1" {
-			t.Fatalf("Retry-After=%q, want 1", rec.Header().Get("Retry-After"))
-		}
-		if h.stats.rejectedConcurrency.Load() != 1 {
-			t.Fatalf("rejectedConcurrency=%d, want 1", h.stats.rejectedConcurrency.Load())
+		if h.stats.rejectedConcurrency.Load() != 0 {
+			t.Fatalf("rejectedConcurrency=%d, want 0", h.stats.rejectedConcurrency.Load())
 		}
 	})
 }

@@ -436,14 +436,9 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.cfg.EnableLandingPage && r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "" && !r.URL.ForceQuery {
-		select {
-		case h.slots <- struct{}{}:
-			defer func() { <-h.slots }()
-		default:
-			h.stats.rejectedConcurrency.Add(1)
-			errorKind = "concurrency_limited"
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "concurrent request limit exceeded", http.StatusTooManyRequests)
+		if r.ContentLength > 0 || len(r.TransferEncoding) > 0 {
+			errorKind = "unexpected_body"
+			http.Error(w, "request body is not supported", http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -999,27 +994,30 @@ func renderLandingPage(cfg config) string {
 	fmt.Fprintf(&b, "  release_metadata: %s\n", enabledState(cfg.EnableReleaseMetadata))
 	b.WriteString("\nroutes:\n")
 	b.WriteString("  git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git\n")
-	b.WriteString("  release_download: https://<relay>/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>\n")
-	b.WriteString("  release_latest: https://<relay>/https://github.com/<owner>/<repo>/releases/latest/download/<asset>\n")
-	b.WriteString("  archive_download: https://<relay>/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)\n")
-	b.WriteString("  release_metadata: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/latest\n")
+	if cfg.EnableReleaseDownload {
+		b.WriteString("  release_download: https://<relay>/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>\n")
+		b.WriteString("  release_latest: https://<relay>/https://github.com/<owner>/<repo>/releases/latest/download/<asset>\n")
+	}
+	if cfg.EnableArchiveDownload {
+		b.WriteString("  archive_download: https://<relay>/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)\n")
+	}
+	if cfg.EnableLFS {
+		b.WriteString("  lfs_batch: POST https://<relay>/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)\n")
+	}
+	if cfg.EnableReleaseMetadata {
+		b.WriteString("  release_metadata_list: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases[?per_page=<n>&page=<n>]\n")
+		b.WriteString("  release_metadata_latest: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/latest\n")
+		b.WriteString("  release_metadata_tag: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/tags/<tag>\n")
+		b.WriteString("  release_metadata_id: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/<id>\n")
+		b.WriteString("  release_metadata_tags: https://<relay>/https://api.github.com/repos/<owner>/<repo>/tags[?per_page=<n>&page=<n>]\n")
+	}
 	b.WriteString("\nexamples (replace relay.example.com with your relay host):\n")
-	b.WriteString("  git clone:\n")
-	b.WriteString("    git clone https://relay.example.com/https://github.com/OWNER/REPO.git\n")
-	b.WriteString("  git insteadOf:\n")
-	b.WriteString("    git config --global url.\"https://relay.example.com/https://github.com/\".insteadOf \"https://github.com/\"\n")
-	b.WriteString("  curl release (requires release_download: enabled):\n")
-	b.WriteString("    curl -f -C - -o asset.tar.xz https://relay.example.com/https://github.com/OWNER/REPO/releases/download/TAG/asset.tar.xz\n")
-	b.WriteString("    curl -fI https://relay.example.com/https://github.com/OWNER/REPO/releases/latest/download/asset.tar.xz\n")
-	b.WriteString("  curl archive (requires archive_download: enabled):\n")
-	b.WriteString("    curl -f -o source.tar.gz https://relay.example.com/https://github.com/OWNER/REPO/archive/refs/tags/TAG.tar.gz\n")
-	b.WriteString("    curl -f -o commit.zip https://relay.example.com/https://github.com/OWNER/REPO/archive/COMMIT_SHA.zip\n")
-	b.WriteString("  curl release metadata (requires release_metadata: enabled):\n")
-	b.WriteString("    curl -fsS https://relay.example.com/https://api.github.com/repos/OWNER/REPO/releases/latest\n")
+	b.WriteString("  git_clone: git clone https://relay.example.com/https://github.com/OWNER/REPO.git\n")
+	b.WriteString("  git_instead_of: git config --global url.\"https://relay.example.com/https://github.com/\".insteadOf \"https://github.com/\"\n")
 	b.WriteString("\nunsupported:\n")
 	b.WriteString("  - GitHub web pages (HTML)\n")
 	b.WriteString("  - raw.githubusercontent.com\n")
-	b.WriteString("  - Git LFS uploads and non-GitHub LFS servers (read-only Git LFS downloads require lfs: enabled)\n")
+	b.WriteString("  - Git LFS uploads and non-GitHub LFS servers\n")
 	b.WriteString("  - Private repository release assets, archive downloads, and release/tag metadata\n")
 	b.WriteString("  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts\n")
 	return b.String()
