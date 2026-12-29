@@ -25,16 +25,18 @@ type config struct {
 	EnableArchiveDownload bool
 	EnableLFS             bool
 	EnableReleaseMetadata bool
+	EnableLandingPage     bool
 }
 
 func loadConfig() (config, error) {
 	c := config{
-		Listen:          resolveListenAddr(),
-		Concurrency:     8,
-		RequestsPerSec:  10,
-		Burst:           20,
-		GitRequestBytes: 32 << 20,
-		GitPushBytes:    128 << 20,
+		Listen:            resolveListenAddr(),
+		Concurrency:       8,
+		RequestsPerSec:    10,
+		Burst:             20,
+		GitRequestBytes:   32 << 20,
+		GitPushBytes:      128 << 20,
+		EnableLandingPage: true,
 	}
 	for _, limit := range []struct {
 		name string
@@ -76,6 +78,7 @@ func loadConfig() (config, error) {
 		{"ENABLE_ARCHIVE_DOWNLOAD", &c.EnableArchiveDownload},
 		{"ENABLE_LFS", &c.EnableLFS},
 		{"ENABLE_RELEASE_METADATA", &c.EnableReleaseMetadata},
+		{"ENABLE_LANDING_PAGE", &c.EnableLandingPage},
 	} {
 		if value, ok := os.LookupEnv(b.name); ok {
 			enabled, err := strconv.ParseBool(value)

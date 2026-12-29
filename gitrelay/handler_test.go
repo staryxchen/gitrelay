@@ -31,11 +31,12 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 
 func testConfig() config {
 	return config{
-		Concurrency:     8,
-		RequestsPerSec:  10000,
-		Burst:           10000,
-		GitRequestBytes: 1024,
-		GitPushBytes:    2048,
+		Concurrency:       8,
+		RequestsPerSec:    10000,
+		Burst:             10000,
+		GitRequestBytes:   1024,
+		GitPushBytes:      2048,
+		EnableLandingPage: true,
 	}
 }
 
@@ -2935,6 +2936,215 @@ func TestReleaseMetadataResponseSizeCeiling(t *testing.T) {
 		})
 		if !strings.Contains(logs.String(), `"error_kind":"release_metadata_too_large"`) {
 			t.Fatalf("logs missing release_metadata_too_large: %s", logs.String())
+		}
+	})
+}
+
+func TestLandingPage(t *testing.T) {
+	t.Run("default_enabled_headers_and_body", func(t *testing.T) {
+		cleanConfigEnv(t)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var calls atomic.Int64
+		h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, &calls)})
+
+		req := httptest.NewRequest(http.MethodGet, "http://internal-secret.corp/", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d, want 200; body=%q", rec.Code, rec.Body.String())
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("upstream calls=%d, want 0", calls.Load())
+		}
+		for name, want := range map[string]string{
+			"Content-Type":            "text/plain; charset=utf-8",
+			"Cache-Control":           "private, no-store",
+			"Content-Security-Policy": "default-src 'none'; sandbox",
+			"X-Content-Type-Options":  "nosniff",
+			"Referrer-Policy":         "no-referrer",
+		} {
+			if got := rec.Header().Get(name); got != want {
+				t.Errorf("%s = %q, want %q", name, got, want)
+			}
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			"service: gitrelay",
+			"clone_fetch: enabled",
+			"auth_passthrough: disabled",
+			"push: disabled",
+			"release_download: disabled",
+			"archive_download: disabled",
+			"lfs: disabled",
+			"release_metadata: disabled",
+			"https://<relay>/https://github.com/<owner>/<repo>.git",
+			"git clone https://relay.example.com/https://github.com/OWNER/REPO.git",
+			`git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
+			"curl -f -C - -o asset.tar.xz https://relay.example.com/https://github.com/OWNER/REPO/releases/download/TAG/asset.tar.xz",
+			"curl -f -o source.tar.gz https://relay.example.com/https://github.com/OWNER/REPO/archive/refs/tags/TAG.tar.gz",
+			"raw.githubusercontent.com",
+			"GitHub web pages",
+			"Git LFS",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("landing page body missing %q:\n%s", want, body)
+			}
+		}
+		for _, forbidden := range []string{"<html", "<script", "<style", "internal-secret.corp"} {
+			if strings.Contains(strings.ToLower(body), forbidden) {
+				t.Errorf("landing page body unexpectedly contains %q:\n%s", forbidden, body)
+			}
+		}
+	})
+
+	t.Run("capability_flags_reflect_config", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.AuthPassthrough = true
+		cfg.EnablePush = true
+		cfg.EnableReleaseDownload = true
+		cfg.EnableArchiveDownload = true
+		cfg.EnableLFS = true
+		cfg.EnableReleaseMetadata = true
+		h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/", nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d, want 200", rec.Code)
+		}
+		body := rec.Body.String()
+		for _, want := range []string{
+			"clone_fetch: enabled",
+			"auth_passthrough: enabled",
+			"push: enabled",
+			"release_download: enabled",
+			"archive_download: enabled",
+			"lfs: enabled",
+			"release_metadata: enabled",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("landing page body missing %q:\n%s", want, body)
+			}
+		}
+	})
+
+	t.Run("disabled_returns_400_invalid_upstream_url", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.EnableLandingPage = false
+		h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/", nil, "")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d, want 400", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "invalid upstream URL") {
+			t.Fatalf("body=%q, want invalid upstream URL", rec.Body.String())
+		}
+	})
+
+	t.Run("query_parameters_return_400_without_reflection_or_redirect", func(t *testing.T) {
+		h := newHandler(testConfig(), handlerOptions{Client: noUpstreamClient(t, nil)})
+
+		for _, path := range []string{"/?q=https://github.com/owner/repo", "/?"} {
+			rec := proxyRequest(t, h, http.MethodGet, path, nil, "")
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("GET %s status=%d, want 400", path, rec.Code)
+			}
+			if loc := rec.Header().Get("Location"); loc != "" {
+				t.Fatalf("GET %s unexpected Location=%q", path, loc)
+			}
+			body := rec.Body.String()
+			if !strings.Contains(body, "invalid upstream URL") {
+				t.Fatalf("GET %s body=%q, want invalid upstream URL", path, body)
+			}
+			if strings.Contains(body, "owner/repo") || strings.Contains(body, "q=") {
+				t.Fatalf("GET %s reflected query parameters in body=%q", path, body)
+			}
+		}
+	})
+
+	t.Run("head_and_post_root_preserve_existing_behavior", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			enableDownloads  bool
+			wantHeadAllowHdr string
+		}{
+			{"default", false, "GET, POST"},
+			{"downloads_enabled", true, "GET, POST"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := testConfig()
+				cfg.EnableReleaseDownload = tc.enableDownloads
+				cfg.EnableArchiveDownload = tc.enableDownloads
+				cfg.EnableReleaseMetadata = tc.enableDownloads
+				h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
+
+				headRec := proxyRequest(t, h, http.MethodHead, "/", nil, "")
+				if headRec.Code != http.StatusMethodNotAllowed {
+					t.Fatalf("HEAD / status=%d, want 405", headRec.Code)
+				}
+				if got := headRec.Header().Get("Allow"); got != tc.wantHeadAllowHdr {
+					t.Fatalf("HEAD / Allow=%q, want %q", got, tc.wantHeadAllowHdr)
+				}
+
+				postRec := proxyRequest(t, h, http.MethodPost, "/", nil, "")
+				if postRec.Code != http.StatusBadRequest {
+					t.Fatalf("POST / status=%d, want 400", postRec.Code)
+				}
+				if !strings.Contains(postRec.Body.String(), "invalid upstream URL") {
+					t.Fatalf("POST / body=%q, want invalid upstream URL", postRec.Body.String())
+				}
+			})
+		}
+	})
+
+	t.Run("rate_limit_enforced", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.RequestsPerSec = 1
+		cfg.Burst = 1
+		now := time.Unix(1000, 0)
+		h := newHandler(cfg, handlerOptions{
+			Client: noUpstreamClient(t, nil),
+			Now:    func() time.Time { return now },
+		})
+
+		first := proxyRequest(t, h, http.MethodGet, "/", nil, "")
+		if first.Code != http.StatusOK {
+			t.Fatalf("first GET / status=%d, want 200", first.Code)
+		}
+		second := proxyRequest(t, h, http.MethodGet, "/", nil, "")
+		if second.Code != http.StatusTooManyRequests {
+			t.Fatalf("second GET / status=%d, want 429", second.Code)
+		}
+		if second.Header().Get("Retry-After") != "1" {
+			t.Fatalf("Retry-After=%q, want 1", second.Header().Get("Retry-After"))
+		}
+		if h.stats.rejectedRateLimit.Load() != 1 {
+			t.Fatalf("rejectedRateLimit=%d, want 1", h.stats.rejectedRateLimit.Load())
+		}
+	})
+
+	t.Run("concurrency_limit_enforced", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Concurrency = 1
+		h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
+
+		// Occupy the single concurrency slot.
+		h.slots <- struct{}{}
+		rec := proxyRequest(t, h, http.MethodGet, "/", nil, "")
+		<-h.slots
+
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("GET / under full concurrency status=%d, want 429", rec.Code)
+		}
+		if rec.Header().Get("Retry-After") != "1" {
+			t.Fatalf("Retry-After=%q, want 1", rec.Header().Get("Retry-After"))
+		}
+		if h.stats.rejectedConcurrency.Load() != 1 {
+			t.Fatalf("rejectedConcurrency=%d, want 1", h.stats.rejectedConcurrency.Load())
 		}
 	})
 }
