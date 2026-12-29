@@ -9,7 +9,7 @@ func cleanConfigEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
 		"LISTEN_ADDR", "MAX_CONCURRENT", "REQUESTS_PER_SECOND", "REQUEST_BURST", "GIT_REQUEST_MAX_BYTES",
-		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH", "ENABLE_RELEASE_DOWNLOAD", "ENABLE_ARCHIVE_DOWNLOAD", "ENABLE_LFS", "ENABLE_RELEASE_METADATA",
+		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH", "ENABLE_RELEASE_DOWNLOAD", "ENABLE_ARCHIVE_DOWNLOAD", "ENABLE_LFS", "ENABLE_RELEASE_METADATA", "ENABLE_LANDING_PAGE",
 	} {
 		old, present := os.LookupEnv(name)
 		os.Unsetenv(name)
@@ -49,6 +49,9 @@ func TestConfigurationValidation(t *testing.T) {
 	}
 	if c.EnableReleaseMetadata {
 		t.Fatal("default EnableReleaseMetadata = true, want false")
+	}
+	if !c.EnableLandingPage {
+		t.Fatal("default EnableLandingPage = false, want true")
 	}
 	if c.GitRequestBytes != 32<<20 {
 		t.Fatalf("default GitRequestBytes = %d, want %d", c.GitRequestBytes, 32<<20)
@@ -98,6 +101,9 @@ func TestConfigurationValidation(t *testing.T) {
 		{"ENABLE_RELEASE_METADATA", ""},
 		{"ENABLE_RELEASE_METADATA", "yes"},
 		{"ENABLE_RELEASE_METADATA", "2"},
+		{"ENABLE_LANDING_PAGE", ""},
+		{"ENABLE_LANDING_PAGE", "yes"},
+		{"ENABLE_LANDING_PAGE", "2"},
 	} {
 		t.Run(tt.name+"="+tt.value, func(t *testing.T) {
 			t.Setenv(tt.name, tt.value)
@@ -171,6 +177,13 @@ func TestConfigurationValidation(t *testing.T) {
 		got, err := loadConfig()
 		if err != nil || got.EnableReleaseMetadata != (value == "true" || value == "1") {
 			t.Fatalf("ENABLE_RELEASE_METADATA=%q err=%v EnableReleaseMetadata=%v", value, err, got.EnableReleaseMetadata)
+		}
+	}
+	for _, value := range []string{"true", "false", "1", "0"} {
+		t.Setenv("ENABLE_LANDING_PAGE", value)
+		got, err := loadConfig()
+		if err != nil || got.EnableLandingPage != (value == "true" || value == "1") {
+			t.Fatalf("ENABLE_LANDING_PAGE=%q err=%v EnableLandingPage=%v", value, err, got.EnableLandingPage)
 		}
 	}
 	t.Run("limits", func(t *testing.T) {

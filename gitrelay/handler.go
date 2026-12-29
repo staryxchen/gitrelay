@@ -70,6 +70,7 @@ type handler struct {
 	now                 func() time.Time
 	lfsBatchReadTimeout time.Duration
 	gitBodyReadTimeout  time.Duration
+	landingBody         string
 	started             time.Time
 	slots               chan struct{}
 	lfsReadSlots        chan struct{}
@@ -104,6 +105,7 @@ func newHandler(cfg config, opts handlerOptions) *handler {
 		now:                 nowFn,
 		lfsBatchReadTimeout: readTimeout,
 		gitBodyReadTimeout:  gitReadTimeout,
+		landingBody:         renderLandingPage(cfg),
 		started:             started,
 		slots:               make(chan struct{}, cfg.Concurrency),
 		lfsReadSlots:        make(chan struct{}, min(cfg.Concurrency, maxLFSBatchReadSlots)),
@@ -431,6 +433,16 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.stats.rejectedRateLimit.Add(1)
 		errorKind = "rate_limited"
 		writeRateLimitError(w, r, "request rate exceeded")
+		return
+	}
+	if h.cfg.EnableLandingPage && r.Method == http.MethodGet && r.URL.Path == "/" && r.URL.RawQuery == "" && !r.URL.ForceQuery {
+		if r.ContentLength > 0 || len(r.TransferEncoding) > 0 {
+			errorKind = "unexpected_body"
+			http.Error(w, "request body is not supported", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, h.landingBody)
 		return
 	}
 	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableLFS, h.cfg.EnableReleaseMetadata)
@@ -959,6 +971,56 @@ func stripHopHeaders(dst, src http.Header) {
 	} {
 		dst.Del(name)
 	}
+}
+
+func enabledState(v bool) string {
+	if v {
+		return "enabled"
+	}
+	return "disabled"
+}
+
+func renderLandingPage(cfg config) string {
+	var b strings.Builder
+	b.WriteString("service: gitrelay\n")
+	b.WriteString("purpose: Stateless GitHub Git Smart HTTP relay (zero disk cache, zero server-side credentials)\n\n")
+	b.WriteString("capabilities:\n")
+	b.WriteString("  clone_fetch: enabled\n")
+	fmt.Fprintf(&b, "  auth_passthrough: %s\n", enabledState(cfg.AuthPassthrough))
+	fmt.Fprintf(&b, "  push: %s\n", enabledState(cfg.EnablePush))
+	fmt.Fprintf(&b, "  release_download: %s\n", enabledState(cfg.EnableReleaseDownload))
+	fmt.Fprintf(&b, "  archive_download: %s\n", enabledState(cfg.EnableArchiveDownload))
+	fmt.Fprintf(&b, "  lfs: %s\n", enabledState(cfg.EnableLFS))
+	fmt.Fprintf(&b, "  release_metadata: %s\n", enabledState(cfg.EnableReleaseMetadata))
+	b.WriteString("\nroutes:\n")
+	b.WriteString("  git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git\n")
+	if cfg.EnableReleaseDownload {
+		b.WriteString("  release_download: https://<relay>/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>\n")
+		b.WriteString("  release_latest: https://<relay>/https://github.com/<owner>/<repo>/releases/latest/download/<asset>\n")
+	}
+	if cfg.EnableArchiveDownload {
+		b.WriteString("  archive_download: https://<relay>/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)\n")
+	}
+	if cfg.EnableLFS {
+		b.WriteString("  lfs_batch: POST https://<relay>/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)\n")
+	}
+	if cfg.EnableReleaseMetadata {
+		b.WriteString("  release_metadata_list: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases[?per_page=<n>&page=<n>]\n")
+		b.WriteString("  release_metadata_latest: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/latest\n")
+		b.WriteString("  release_metadata_tag: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/tags/<tag>\n")
+		b.WriteString("  release_metadata_id: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/<id>\n")
+		b.WriteString("  release_metadata_tags: https://<relay>/https://api.github.com/repos/<owner>/<repo>/tags[?per_page=<n>&page=<n>]\n")
+	}
+	b.WriteString("\nexamples (replace relay.example.com with your relay host):\n")
+	b.WriteString("  git_clone: git clone https://relay.example.com/https://github.com/OWNER/REPO.git\n")
+	b.WriteString("  git_instead_of: git config --global url.\"https://relay.example.com/https://github.com/\".insteadOf \"https://github.com/\"\n")
+	b.WriteString("\nunsupported:\n")
+	b.WriteString("  - GitHub web pages (HTML)\n")
+	b.WriteString("  - raw.githubusercontent.com\n")
+	b.WriteString("  - Git LFS uploads and non-GitHub LFS servers\n")
+	b.WriteString("  - Private repository release assets, archive downloads, and release/tag metadata\n")
+	b.WriteString("  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts\n")
+	return b.String()
 }
 
 func (h *handler) metrics(w http.ResponseWriter) {

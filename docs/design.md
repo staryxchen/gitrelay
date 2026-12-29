@@ -113,4 +113,12 @@
 - **接受的代价**：不支持私有仓库元数据查询，所有白名单客户端共享 VPS 单出口 IP 的匿名 API 限额（60 次/小时）；不代理 GraphQL、`/users/*`、`/issues` 等其他 GitHub API 路径或写操作；不改写 JSON 响应中的 `browser_download_url`（由客户端自行拼接中继前缀）；超过 `4 MiB` 的超大响应会被直接拒绝。
 - **重估条件**：若未来确需为 `api.github.com` 接入其他明确只读路径或认证配额提升方案，需按相同最小权限粒度单独新增开关并重新评估凭据隔离边界。
 
+## ADR-14 在根路径 `GET /` 提供纯文本能力与路由说明页
+
+- **决策**：新增环境变量 `ENABLE_LANDING_PAGE`（默认 `true`，启动日志输出 `landing_page_enabled`）。开启时，对空查询字符串（`r.URL.RawQuery == "" && !r.URL.ForceQuery`）且无请求体的 `GET /` 返回 HTTP `200 OK`、`Content-Type: text/plain; charset=utf-8` 的预渲染纯文本能力与路由说明页；关闭（`ENABLE_LANDING_PAGE=false`）或携带查询参数（如 `/?q=...`、`/?`）以及 `POST /` 仍交由 `parseTarget` 返回 `400 invalid upstream URL`（零查询回显、零重定向），`HEAD /` 继续在限流前返回 `405`。响应沿用全局安全响应头（`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`、`Referrer-Policy: no-referrer`、`Cache-Control: private, no-store`），不输出 HTML/CSS/JS 或请求 `Host`。`GET /` 在 `checkMethod` 与 `h.allow()` 令牌桶限流之后处理，但不占用上游并发槽 `MAX_CONCURRENT`（零上游 I/O）；若携带意外请求体（`r.ContentLength > 0 || len(r.TransferEncoding) > 0`），与其他 `GET` 路由一致返回 `400`（`error_kind="unexpected_body"`）。页面内容在进程启动时按生效配置动态生成结构化 `key: value` 纯文本，仅列出当前已开启能力对应的精确路由模板，避免与客户端文档发生漂移。
+- **原因与取舍**：白名单客户端或自动化 Agent 首次访问根路径时，原本只能收到 `400 invalid upstream URL`，无法一次请求得知中继当前开启的能力与可用路由格式。采用零依赖、预渲染纯文本而非 HTML 页面，既满足 Agent 与人类可读性，又维持严格 CSP 沙箱与极低内存开销；跳过 `h.slots` 避免本地纯内存响应与上游网络请求互相挤占并发配额。
+- **接受的代价**：根路径仅提供纯文本说明，不提供交互式网页表单或动态输入拼接；若希望保持历史 `400` 行为，需显式设置 `ENABLE_LANDING_PAGE=false`。
+- **重估条件**：若未来需要在独立管理面板中提供交互式配置能力，应与无状态转发进程解耦并单独设计鉴权边界，不在 `gitrelay` 内引入 HTML 渲染或前端资源。
+
+
 
