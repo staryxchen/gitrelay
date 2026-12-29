@@ -1249,11 +1249,14 @@ func TestReleaseDownloadDisabledByDefault(t *testing.T) {
 
 func TestReleaseDownloadStreamingAndGuardrails(t *testing.T) {
 	const (
-		tagPath    = "/https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz"
-		latestPath = "/https://github.com/boostorg/boost/releases/latest/download/boost-1.92.0-b2-nodocs.tar.xz"
-		assetBody  = "0123456789abcdef"
-		secretPAT  = "ghp_SUPER_SECRET_RELEASE_TOKEN"
-		secretSig  = "SECRET_SAS_SIGNATURE_123"
+		tagPath           = "/https://github.com/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz"
+		latestPath        = "/https://github.com/boostorg/boost/releases/latest/download/boost-1.92.0-b2-nodocs.tar.xz"
+		slashedLatestPath = "/https://github.com/kubernetes-sigs/kustomize/releases/latest/download/checksums.txt"
+		slashedTagPath    = "/https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize/v5.8.3/checksums.txt"
+		slashedEncTagPath = "/https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.8.3/checksums.txt"
+		assetBody         = "0123456789abcdef"
+		secretPAT         = "ghp_SUPER_SECRET_RELEASE_TOKEN"
+		secretSig         = "SECRET_SAS_SIGNATURE_123"
 	)
 	upstream := http2Upstream(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
@@ -1265,6 +1268,12 @@ func TestReleaseDownloadStreamingAndGuardrails(t *testing.T) {
 			w.WriteHeader(http.StatusFound)
 		case r.Host == "github.com" && r.URL.Path == "/boostorg/boost/releases/download/boost-1.92.0/boost-1.92.0-b2-nodocs.tar.xz":
 			w.Header().Set("Location", "https://release-assets.githubusercontent.com/github-production-release-asset/7590028/uuid?sig="+secretSig)
+			w.WriteHeader(http.StatusFound)
+		case r.Host == "github.com" && r.URL.Path == "/kubernetes-sigs/kustomize/releases/latest/download/checksums.txt":
+			w.Header().Set("Location", "/kubernetes-sigs/kustomize/releases/download/kustomize/v5.8.3/checksums.txt")
+			w.WriteHeader(http.StatusFound)
+		case r.Host == "github.com" && r.URL.Path == "/kubernetes-sigs/kustomize/releases/download/kustomize/v5.8.3/checksums.txt":
+			w.Header().Set("Location", "https://release-assets.githubusercontent.com/github-production-release-asset/7590028/kustomize-checksums?sig="+secretSig)
 			w.WriteHeader(http.StatusFound)
 		case r.Host == "release-assets.githubusercontent.com":
 			w.Header().Set("Content-Type", "application/octet-stream")
@@ -1331,6 +1340,22 @@ func TestReleaseDownloadStreamingAndGuardrails(t *testing.T) {
 		t.Fatalf("2-hop GET status=%d body=%q", rec2.Code, rec2.Body.String())
 	}
 
+	// 2-hop latest GET redirecting to a slashed tag and then to release-assets.
+	recSlashedLatest := proxyRequest(t, h, http.MethodGet, slashedLatestPath, http.Header{"Authorization": {"Bearer " + secretPAT}}, "")
+	if recSlashedLatest.Code != http.StatusOK || recSlashedLatest.Body.String() != assetBody {
+		t.Fatalf("2-hop slashed latest GET status=%d body=%q", recSlashedLatest.Code, recSlashedLatest.Body.String())
+	}
+
+	// Direct GET and HEAD on unencoded and %2F-encoded slashed tag release URLs.
+	recSlashedTag := proxyRequest(t, h, http.MethodGet, slashedTagPath, nil, "")
+	if recSlashedTag.Code != http.StatusOK || recSlashedTag.Body.String() != assetBody {
+		t.Fatalf("slashed tag GET status=%d body=%q", recSlashedTag.Code, recSlashedTag.Body.String())
+	}
+	headSlashedEnc := proxyRequest(t, h, http.MethodHead, slashedEncTagPath, nil, "")
+	if headSlashedEnc.Code != http.StatusOK || headSlashedEnc.Body.Len() != 0 || headSlashedEnc.Header().Get("Content-Length") != "16" {
+		t.Fatalf("encoded slashed tag HEAD status=%d len=%d cl=%q", headSlashedEnc.Code, headSlashedEnc.Body.Len(), headSlashedEnc.Header().Get("Content-Length"))
+	}
+
 	// HEAD request must return Content-Length without triggering stream_interrupted.
 	head := proxyRequest(t, h, http.MethodHead, tagPath, nil, "")
 	if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("Content-Length") != "16" {
@@ -1377,16 +1402,18 @@ func TestReleaseDownloadStreamingAndGuardrails(t *testing.T) {
 
 	// Verify metrics and zero secret leakage in logs.
 	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
-	if !strings.Contains(metrics.Body.String(), "gitrelay_release_downloads_total 4\n") {
-		t.Fatalf("metrics missing release_downloads_total 4:\n%s", metrics.Body.String())
+	if !strings.Contains(metrics.Body.String(), "gitrelay_release_downloads_total 7\n") {
+		t.Fatalf("metrics missing release_downloads_total 7:\n%s", metrics.Body.String())
 	}
 	logText := logs.String()
-	for _, secret := range []string{secretPAT, secretSig, "gh_sess", "boost-1.92.0-b2-nodocs.tar.xz"} {
+	for _, secret := range []string{secretPAT, secretSig, "gh_sess", "boost-1.92.0-b2-nodocs.tar.xz", "kustomize/v5.8.3", "checksums.txt"} {
 		if strings.Contains(logText, secret) {
 			t.Fatalf("log leaked %q:\n%s", secret, logText)
 		}
 	}
-	if !strings.Contains(logText, `"action":"release_download"`) || !strings.Contains(logText, `"repo":"boostorg/boost"`) {
+	if !strings.Contains(logText, `"action":"release_download"`) ||
+		!strings.Contains(logText, `"repo":"boostorg/boost"`) ||
+		!strings.Contains(logText, `"repo":"kubernetes-sigs/kustomize"`) {
 		t.Fatalf("missing expected log fields:\n%s", logText)
 	}
 }

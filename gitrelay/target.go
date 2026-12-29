@@ -21,6 +21,8 @@ const (
 	apiUpstreamHost                 = "api.github.com"
 	releaseMetadataMaxResponseBytes = 4 << 20
 	maxDownloadRedirects            = 2
+	maxReleasePathSegments          = 16
+	maxReleasePathBytes             = 512
 	maxArchivePathSegments          = 16
 	maxArchivePathBytes             = 512
 )
@@ -199,18 +201,58 @@ func decodePathSegment(escaped string) (string, bool) {
 	return decoded, true
 }
 
+func appendDecodedReleaseTagSegments(dst []string, raw string, maxTotal int) ([]string, bool) {
+	start := 0
+	for i := 0; i+2 < len(raw); i++ {
+		if raw[i] == '%' && raw[i+1] == '2' && (raw[i+2] == 'F' || raw[i+2] == 'f') {
+			if len(dst) >= maxTotal {
+				return nil, false
+			}
+			seg, ok := decodePathSegment(raw[start:i])
+			if !ok {
+				return nil, false
+			}
+			dst = append(dst, seg)
+			i += 2
+			start = i + 1
+		}
+	}
+	if len(dst) >= maxTotal {
+		return nil, false
+	}
+	seg, ok := decodePathSegment(raw[start:])
+	if !ok {
+		return nil, false
+	}
+	return append(dst, seg), true
+}
+
 func parseReleasePath(owner, repo, rawRepo string, escapedParts []string) (string, bool) {
-	if len(escapedParts) != 6 || strings.HasSuffix(rawRepo, ".git") || escapedParts[2] != "releases" {
+	if len(escapedParts) < 6 || len(escapedParts) > maxReleasePathSegments ||
+		strings.HasSuffix(rawRepo, ".git") || escapedParts[2] != "releases" {
 		return "", false
 	}
 	switch {
 	case escapedParts[3] == "download":
-		tag, okTag := decodePathSegment(escapedParts[4])
-		asset, okAsset := decodePathSegment(escapedParts[5])
-		if okTag && okAsset {
-			return "/" + owner + "/" + repo + "/releases/download/" + tag + "/" + asset, true
+		const maxTagSegments = maxReleasePathSegments - 5
+		tagSegs := make([]string, 0, len(escapedParts)-5)
+		for _, raw := range escapedParts[4 : len(escapedParts)-1] {
+			var ok bool
+			tagSegs, ok = appendDecodedReleaseTagSegments(tagSegs, raw, maxTagSegments)
+			if !ok {
+				return "", false
+			}
 		}
-	case escapedParts[3] == "latest" && escapedParts[4] == "download":
+		asset, ok := decodePathSegment(escapedParts[len(escapedParts)-1])
+		if !ok {
+			return "", false
+		}
+		path := "/" + owner + "/" + repo + "/releases/download/" + strings.Join(tagSegs, "/") + "/" + asset
+		if len(path) > maxReleasePathBytes {
+			return "", false
+		}
+		return path, true
+	case len(escapedParts) == 6 && escapedParts[3] == "latest" && escapedParts[4] == "download":
 		if asset, ok := decodePathSegment(escapedParts[5]); ok {
 			return "/" + owner + "/" + repo + "/releases/latest/download/" + asset, true
 		}
