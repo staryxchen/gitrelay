@@ -28,11 +28,42 @@ run_test() {
   TESTS_RUN=$((TESTS_RUN + 1))
   local case_dir="${TMP_ROOT}/case_${TESTS_RUN}"
   mkdir -p "$case_dir"
-  if "$@" "$case_dir"; then
+  local rc=0
+  set +e
+  (
+    set -Eeuo pipefail
+    trap 'printf "  command failed (exit %d) at line %d: %s\n" "$?" "$LINENO" "$BASH_COMMAND" >&2' ERR
+    "$@" "$case_dir"
+  )
+  rc=$?
+  set -e
+  if (( rc == 0 )); then
     pass "$name"
   else
     fail "$name"
   fi
+}
+
+_selftest_nonzero_followed_by_pass() {
+  grep -q '^expected$' <<< "actual"
+  true
+}
+
+test_runner_enforces_errexit_in_subshell() {
+  local dir="$1"
+  local selftest_tmp="${dir}/selftest_tmp"
+  mkdir -p "$selftest_tmp"
+  local out
+  out="$(
+    TMP_ROOT="$selftest_tmp"
+    TESTS_RUN=0
+    TESTS_FAILED=0
+    run_test "selftest non-zero followed by pass" _selftest_nonzero_followed_by_pass 2>&1
+    printf 'SELFTEST_SUMMARY:%d:%d\n' "$TESTS_RUN" "$TESTS_FAILED"
+  )"
+  grep -q '^FAIL: selftest non-zero followed by pass$' <<< "$out"
+  grep -q 'command failed (exit 1) at line [0-9]\+: grep -q' <<< "$out"
+  grep -q '^SELFTEST_SUMMARY:1:1$' <<< "$out"
 }
 
 make_stubs() {
@@ -179,6 +210,34 @@ case "$url" in
     emit_code "${STUB_ARCHIVE_GET_CODE:-403}"
     exit 0
     ;;
+  */api.github.com/repos/*/issues)
+    emit_code "400"
+    exit 0
+    ;;
+  */api.github.com/repos/*/releases/latest\?*)
+    emit_code "400"
+    exit 0
+    ;;
+  */api.github.com/repos/*/releases/latest)
+    if [[ "$method" == "HEAD" ]]; then
+      emit_code "${STUB_RMETA_HEAD_CODE:-405}"
+      exit 0
+    fi
+    code="${STUB_RMETA_GET_CODE:-403}"
+    if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      printf '{"tag_name":"v1.0.0"}' > "$out_file"
+    fi
+    emit_code "$code"
+    exit 0
+    ;;
+  */api.github.com/repos/*/tags*)
+    code="${STUB_RMETA_TAGS_CODE:-200}"
+    if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      printf '[{"name":"v1.0.0"}]' > "$out_file"
+    fi
+    emit_code "$code"
+    exit 0
+    ;;
   */releases/*\?*)
     emit_code "400"
     exit 0
@@ -207,34 +266,6 @@ case "$url" in
     ;;
   */info/lfs/objects/batch)
     emit_code "${STUB_LFS_BATCH_CODE:-403}"
-    exit 0
-    ;;
-  */api.github.com/repos/*/issues)
-    emit_code "400"
-    exit 0
-    ;;
-  */api.github.com/repos/*/releases/latest\?*)
-    emit_code "400"
-    exit 0
-    ;;
-  */api.github.com/repos/*/releases/latest)
-    if [[ "$method" == "HEAD" ]]; then
-      emit_code "${STUB_RMETA_HEAD_CODE:-405}"
-      exit 0
-    fi
-    code="${STUB_RMETA_GET_CODE:-403}"
-    if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
-      printf '{"tag_name":"v1.0.0"}' > "$out_file"
-    fi
-    emit_code "$code"
-    exit 0
-    ;;
-  */api.github.com/repos/*/tags*)
-    code="${STUB_RMETA_TAGS_CODE:-200}"
-    if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
-      printf '[{"name":"v1.0.0"}]' > "$out_file"
-    fi
-    emit_code "$code"
     exit 0
     ;;
   */info/refs\?service=git-upload-pack)
@@ -289,7 +320,7 @@ test_default_readonly_relay_head_405_then_get_403() {
   grep -q '^\[PASS\] archive download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] release download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] git lfs disabled by default (HTTP 403)$' <<< "$out"
-  grep -q '^\[PASS\] release metadata disabled by default (HTTP 403)$' <<< "$out"
+  grep -q '^\[PASS\] release metadata download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] read-only boundary enforced (git push rejected)$' <<< "$out"
   grep -q '^Summary: 9/9 passed, 0 failed$' <<< "$out"
 
@@ -309,6 +340,7 @@ test_direct_head_403_skips_extra_get() {
     STUB_CURL_LOG="$curl_log" \
     STUB_ARCHIVE_HEAD_CODE=403 \
     STUB_RELEASE_HEAD_CODE=403 \
+    STUB_RMETA_HEAD_CODE=403 \
     STUB_LFS_BATCH_CODE=403 \
     STUB_GIT_PUSH_MODE=reject_403 \
     run_verify "$dir" --skip-large https://relay.example.com 2>&1
@@ -338,6 +370,7 @@ test_multi_feature_hints_and_no_archive_get_download() {
     STUB_CURL_LOG="$curl_log" \
     STUB_ARCHIVE_HEAD_CODE=200 \
     STUB_RELEASE_HEAD_CODE=200 \
+    STUB_RMETA_HEAD_CODE=200 \
     STUB_LFS_BATCH_CODE=200 \
     STUB_GIT_PUSH_MODE=auth_fail \
     run_verify "$dir" --skip-large https://relay.example.com 2>&1
@@ -440,6 +473,7 @@ test_release_metadata_enabled_checks() {
   grep -q '^GET https://relay\.example\.com/https://api\.github\.com/repos/staryxchen/gitrelay/tags?per_page=1&page=1$' "$curl_log"
 }
 
+run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
 run_test "help documents --skip-disabled-checks and existing flags" test_help_documents_skip_disabled_checks
 run_test "default read-only relay checks HEAD 405 then GET 403 and passes" test_default_readonly_relay_head_405_then_get_403
 run_test "direct HEAD 403 passes without issuing an extra GET" test_direct_head_403_skips_extra_get

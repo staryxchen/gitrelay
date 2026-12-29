@@ -157,7 +157,7 @@ acquire_ops_lock() {
   if command -v "$FLOCK_CMD" >/dev/null 2>&1 || [[ -x "$FLOCK_CMD" ]]; then
     exec 9>"$lock_file"
     if ! "$FLOCK_CMD" -w 30 9; then
-      exec 9>&- 2>/dev/null || true
+      exec 9>&- || true
       echo "error: timed out waiting for lock ${lock_file}" >&2
       return 1
     fi
@@ -168,7 +168,7 @@ acquire_ops_lock() {
 
 release_ops_lock() {
   if [[ "$OPS_LOCK_ACQUIRED" == true ]]; then
-    exec 9>&- 2>/dev/null || true
+    exec 9>&- || true
     OPS_LOCK_ACQUIRED=false
   fi
 }
