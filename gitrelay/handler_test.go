@@ -2476,6 +2476,153 @@ func TestLFSBatchStalledBodyReadTimeoutDoesNotExhaustSlots(t *testing.T) {
 	}
 }
 
+func TestLFSBatchPreSlotReadConcurrencyLimit(t *testing.T) {
+	const batchPath = "/https://github.com/o/r.git/info/lfs/objects/batch"
+
+	var upstreamBatchCalls atomic.Int64
+	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/o/r.git/info/lfs/objects/batch" {
+			upstreamBatchCalls.Add(1)
+			w.Header().Set("Content-Type", lfsBatchMediaType)
+			_, _ = io.WriteString(w, `{"transfer":"basic","objects":[]}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		_, _ = io.WriteString(w, "0000")
+	})
+
+	logger, logs := newTestLogger()
+	cfg := testConfig()
+	cfg.EnableLFS = true
+	cfg.Concurrency = 2
+	h := newHandler(cfg, handlerOptions{
+		Client:              client,
+		Logger:              logger,
+		LFSBatchReadTimeout: 300 * time.Millisecond,
+	})
+
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	reqHeaders := fmt.Sprintf(
+		"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nContent-Length: 64\r\n\r\n",
+		batchPath,
+		srv.Listener.Addr().String(),
+		lfsBatchMediaType,
+	)
+
+	conns := make([]net.Conn, cfg.Concurrency)
+	for i := range conns {
+		conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial stalled conn %d: %v", i, err)
+		}
+		conns[i] = conn
+		t.Cleanup(func() { _ = conn.Close() })
+		if _, err := io.WriteString(conn, reqHeaders); err != nil {
+			t.Fatalf("write headers on conn %d: %v", i, err)
+		}
+	}
+
+	// Wait until both stalled requests have acquired the pre-slot LFS read semaphore.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(h.lfsReadSlots) < cfg.Concurrency {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for lfsReadSlots to fill: len=%d, want %d", len(h.lfsReadSlots), cfg.Concurrency)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// An additional LFS batch request must be rejected immediately with 429 JSON error.
+	excessReq, err := http.NewRequest(http.MethodPost, srv.URL+batchPath, strings.NewReader(`{"operation":"download"}`))
+	if err != nil {
+		t.Fatalf("new excess request: %v", err)
+	}
+	excessReq.Header.Set("Content-Type", lfsBatchMediaType)
+	excessResp, err := srv.Client().Do(excessReq)
+	if err != nil {
+		t.Fatalf("send excess LFS batch request: %v", err)
+	}
+	excessBody, _ := io.ReadAll(excessResp.Body)
+	_ = excessResp.Body.Close()
+	if excessResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("excess status=%d body=%q, want 429", excessResp.StatusCode, string(excessBody))
+	}
+	if got := excessResp.Header.Get("Content-Type"); got != lfsBatchMediaType {
+		t.Fatalf("excess Content-Type=%q, want %q", got, lfsBatchMediaType)
+	}
+	if got := excessResp.Header.Get("Retry-After"); got != "1" {
+		t.Fatalf("excess Retry-After=%q, want %q", got, "1")
+	}
+	var errBody lfsBatchErrorBody
+	if err := json.Unmarshal(excessBody, &errBody); err != nil || errBody.Message != "concurrent request limit exceeded" {
+		t.Fatalf("excess unexpected error body: %q (err=%v)", string(excessBody), err)
+	}
+
+	// Normal upstream h.slots traffic must remain unaffected while lfsReadSlots is full.
+	validResp, err := srv.Client().Get(srv.URL + infoRefsPath)
+	if err != nil {
+		t.Fatalf("probe valid info/refs while lfsReadSlots full: %v", err)
+	}
+	validBody, _ := io.ReadAll(validResp.Body)
+	_ = validResp.Body.Close()
+	if validResp.StatusCode != http.StatusOK || string(validBody) != "0000" {
+		t.Fatalf("probe valid info/refs while lfsReadSlots full: status=%d body=%q, want 200 \"0000\"", validResp.StatusCode, string(validBody))
+	}
+
+	// Wait for the stalled reads to time out and release their lfsReadSlots tokens.
+	for i, conn := range conns {
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("read timeout response on conn %d: %v", i, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestTimeout {
+			t.Fatalf("conn %d status=%d, want 408", i, resp.StatusCode)
+		}
+	}
+
+	// After stalled reads finish, a subsequent valid LFS batch request must succeed.
+	okReq, err := http.NewRequest(http.MethodPost, srv.URL+batchPath, strings.NewReader(`{"operation":"download"}`))
+	if err != nil {
+		t.Fatalf("new follow-up request: %v", err)
+	}
+	okReq.Header.Set("Content-Type", lfsBatchMediaType)
+	okResp, err := srv.Client().Do(okReq)
+	if err != nil {
+		t.Fatalf("send follow-up LFS batch request: %v", err)
+	}
+	_, _ = io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("follow-up LFS batch status=%d, want 200", okResp.StatusCode)
+	}
+
+	metricsResp, err := srv.Client().Get(srv.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	metricsBody, _ := io.ReadAll(metricsResp.Body)
+	_ = metricsResp.Body.Close()
+	for _, want := range []string{
+		"gitrelay_active_requests 0\n",
+		"gitrelay_rejected_concurrency_total 1\n",
+	} {
+		if !strings.Contains(string(metricsBody), want) {
+			t.Fatalf("metrics missing %q:\n%s", want, string(metricsBody))
+		}
+	}
+	if upstreamBatchCalls.Load() != 1 {
+		t.Fatalf("upstreamBatchCalls=%d, want 1", upstreamBatchCalls.Load())
+	}
+	srv.Close()
+	if !strings.Contains(logs.String(), `"error_kind":"concurrency_limited"`) {
+		t.Fatalf("logs missing error_kind=concurrency_limited:\n%s", logs.String())
+	}
+}
+
 func TestLFSBatchClearsReadDeadlineForKeepAliveReuse(t *testing.T) {
 	const (
 		batchPath    = "/https://github.com/o/r.git/info/lfs/objects/batch"

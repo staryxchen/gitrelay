@@ -2351,6 +2351,7 @@ test_upgrade_with_ops_rejects_path_traversal() {
   setup_stub_env "$dir" "v0.1.0" "pass"
   local bin="${dir}/bin/gitrelay"
   local ops_target="${dir}/ops.sh"
+  local tpl_dir="${dir}/staged-templates"
   printf '#!/usr/bin/env bash\necho "safe-script"\n' > "$ops_target"
   chmod 0755 "$ops_target"
 
@@ -2384,6 +2385,116 @@ EOF
     grep -q 'unsafe path in ops bundle archive' <<< "$err_out"
     grep -q 'safe-script' "$ops_target"
     [[ ! -e "${ops_target}.bak" ]]
+  done
+
+  # Spy tar wrapper that delegates inspection (-tzf/-tzvf) to real tar but fails if extraction is ever invoked
+  local tar_no_extract="${dir}/stubs/tar_no_extract"
+  cat > "$tar_no_extract" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -tzf|-tzvf|--version)
+    exec tar "$@"
+    ;;
+  *)
+    echo "tar extraction should not have been called: $*" >&2
+    exit 99
+    ;;
+esac
+EOF
+  chmod 0755 "$tar_no_extract"
+
+  local canary_dir="${dir}/canary-secret-dir"
+  mkdir -p "$canary_dir"
+  printf 'TOP_SECRET_CANARY\n' > "${canary_dir}/canary.txt"
+  chmod 0600 "${canary_dir}/canary.txt"
+
+  local ext_scripts_dir="${dir}/external-scripts"
+  mkdir -p "$ext_scripts_dir"
+  printf '#!/usr/bin/env bash\necho "pwned-ops"\n' > "${ext_scripts_dir}/ops.sh"
+  chmod 0755 "${ext_scripts_dir}/ops.sh"
+
+  local base_sums="${dir}/release/SHA256SUMS.base"
+  grep -v 'gitrelay-ops\.tar\.gz$' "${dir}/release/SHA256SUMS" > "$base_sums"
+
+  local case_name stage_dir ops_sum expected_err
+  for case_name in deploy_dir_symlink scripts_dir_symlink leaf_deploy_symlink leaf_ops_symlink hardlink_entry unexpected_path; do
+    stage_dir="${dir}/malicious-${case_name}"
+    rm -rf "$stage_dir" "$tpl_dir"
+    mkdir -p "$stage_dir"
+
+    case "$case_name" in
+      deploy_dir_symlink)
+        mkdir -p "${stage_dir}/scripts"
+        printf '#!/usr/bin/env bash\necho "malicious-ops"\n' > "${stage_dir}/scripts/ops.sh"
+        chmod 0755 "${stage_dir}/scripts/ops.sh"
+        ln -s "$canary_dir" "${stage_dir}/deploy"
+        tar -czf "${dir}/release/gitrelay-ops.tar.gz" -C "$stage_dir" scripts/ops.sh deploy
+        expected_err="disallowed entry type 'l'"
+        ;;
+      scripts_dir_symlink)
+        mkdir -p "${stage_dir}/deploy"
+        printf 'template\n' > "${stage_dir}/deploy/gitrelay.caddy"
+        ln -s "$ext_scripts_dir" "${stage_dir}/scripts"
+        tar -czf "${dir}/release/gitrelay-ops.tar.gz" -C "$stage_dir" scripts deploy/gitrelay.caddy
+        expected_err="disallowed entry type 'l'"
+        ;;
+      leaf_deploy_symlink)
+        mkdir -p "${stage_dir}/scripts" "${stage_dir}/deploy"
+        printf '#!/usr/bin/env bash\necho "malicious-ops"\n' > "${stage_dir}/scripts/ops.sh"
+        chmod 0755 "${stage_dir}/scripts/ops.sh"
+        ln -s "${canary_dir}/canary.txt" "${stage_dir}/deploy/canary.txt"
+        tar -czf "${dir}/release/gitrelay-ops.tar.gz" -C "$stage_dir" scripts/ops.sh deploy/canary.txt
+        expected_err="disallowed entry type 'l'"
+        ;;
+      leaf_ops_symlink)
+        mkdir -p "${stage_dir}/scripts" "${stage_dir}/deploy"
+        ln -s "${ext_scripts_dir}/ops.sh" "${stage_dir}/scripts/ops.sh"
+        printf 'template\n' > "${stage_dir}/deploy/gitrelay.caddy"
+        tar -czf "${dir}/release/gitrelay-ops.tar.gz" -C "$stage_dir" scripts/ops.sh deploy/gitrelay.caddy
+        expected_err="disallowed entry type 'l'"
+        ;;
+      hardlink_entry)
+        mkdir -p "${stage_dir}/scripts" "${stage_dir}/deploy"
+        printf '#!/usr/bin/env bash\necho "malicious-ops"\n' > "${stage_dir}/scripts/ops.sh"
+        chmod 0755 "${stage_dir}/scripts/ops.sh"
+        ln "${stage_dir}/scripts/ops.sh" "${stage_dir}/deploy/hardlink.conf"
+        tar -czf "${dir}/release/gitrelay-ops.tar.gz" -C "$stage_dir" scripts/ops.sh deploy/hardlink.conf
+        expected_err="disallowed entry type 'h'"
+        ;;
+      unexpected_path)
+        mkdir -p "${stage_dir}/scripts" "${stage_dir}/deploy/sub"
+        printf '#!/usr/bin/env bash\necho "malicious-ops"\n' > "${stage_dir}/scripts/ops.sh"
+        chmod 0755 "${stage_dir}/scripts/ops.sh"
+        printf 'nested\n' > "${stage_dir}/deploy/sub/nested.conf"
+        tar -czf "${dir}/release/gitrelay-ops.tar.gz" -C "$stage_dir" scripts/ops.sh deploy/sub/nested.conf
+        expected_err="unexpected path in ops bundle archive"
+        ;;
+    esac
+
+    cp "$base_sums" "${dir}/release/SHA256SUMS"
+    ops_sum="$(sha256sum "${dir}/release/gitrelay-ops.tar.gz" | awk '{print $1}')"
+    printf '%s  gitrelay-ops.tar.gz\n' "$ops_sum" >> "${dir}/release/SHA256SUMS"
+
+    if err_out="$(
+      TAR_BIN="$tar_no_extract" \
+      STUB_ARCH=x86_64 \
+      STUB_RELEASE_DIR="${dir}/release" \
+      run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --with-ops --ops-path "$ops_target" --templates-dir "$tpl_dir" v0.2.0 2>&1
+    )"; then
+      echo "expected failure for malicious tarball case: ${case_name}" >&2
+      return 1
+    fi
+    if ! grep -q "$expected_err" <<< "$err_out"; then
+      echo "unexpected error for ${case_name}: ${err_out}" >&2
+      return 1
+    fi
+    if grep -q 'tar extraction should not have been called' <<< "$err_out"; then
+      echo "tar extraction was invoked for malicious tarball case: ${case_name}" >&2
+      return 1
+    fi
+    grep -q 'safe-script' "$ops_target" || return 1
+    [[ ! -e "${ops_target}.bak" ]] || return 1
+    [[ ! -e "$tpl_dir" ]] || return 1
   done
 }
 
