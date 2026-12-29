@@ -1197,6 +1197,11 @@ atomic_install_bin() {
 
 resolve_canonical_path() {
   local raw="$1"
+  local resolved=""
+  if command -v realpath >/dev/null 2>&1 && resolved="$(realpath -m -- "$raw" 2>/dev/null)"; then
+    printf '%s' "$resolved"
+    return 0
+  fi
   local probe="$raw"
   local suffix=""
   while [[ ! -e "$probe" && "$probe" != "/" && "$probe" != "." ]]; do
@@ -1228,6 +1233,10 @@ validate_templates_dir() {
   local dir="$1"
   if [[ -z "$dir" ]]; then
     echo "error: --templates-dir requires a non-empty directory path" >&2
+    return 1
+  fi
+  if [[ "$dir" == ".." || "$dir" == "../"* || "$dir" == *"/.." || "$dir" == *"/../"* ]]; then
+    echo "error: --templates-dir must not contain '..' path components: '${dir}'" >&2
     return 1
   fi
   local resolved

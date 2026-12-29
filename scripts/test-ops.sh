@@ -1637,9 +1637,21 @@ test_upgrade_with_ops_templates_dir_and_etc_guard() {
   prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
   prepare_ops_bundle_in_release "${dir}/release" $'#!/usr/bin/env bash\necho "new"' 0
 
-  # 1. Protected /etc/* live paths must be rejected before any changes
+  # 1. Protected /etc/* live paths, '..' traversal after non-existent components, and symlinks to /etc must be rejected before any changes
+  local etc_link="${dir}/etc-link"
+  ln -s /etc "$etc_link"
   local bad_dir
-  for bad_dir in /etc/systemd/system /etc/gitrelay /etc/caddy /etc/nginx /etc/caddy/sub; do
+  for bad_dir in \
+    /etc/systemd/system \
+    /etc/gitrelay \
+    /etc/caddy \
+    /etc/nginx \
+    /etc/caddy/sub \
+    /tmp/missing/../../etc/caddy \
+    "${dir}/missing/../../etc/gitrelay" \
+    "../etc/nginx" \
+    ".." \
+    "${etc_link}/caddy"; do
     if STUB_ARCH=x86_64 \
        STUB_RELEASE_DIR="${dir}/release" \
        run_ops "$dir" upgrade --bin "$bin" --env-file "${dir}/missing.env" --with-ops --ops-path "$ops_target" --templates-dir "$bad_dir" v0.2.0 >/dev/null 2>&1; then
