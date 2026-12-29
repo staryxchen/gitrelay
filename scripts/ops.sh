@@ -11,7 +11,7 @@ usage:
   ops.sh upgrade [--bin PATH] [--env-file PATH] [--base-url URL] [--no-rollback] [--with-ops] [--ops-path PATH] [--templates-dir DIR] <VERSION>
   ops.sh rollback [--bin PATH] [--env-file PATH]
   ops.sh feature list [--env-file PATH] [--skip-caddy-check]
-  ops.sh feature enable [--env-file PATH] [--bin PATH] [--caddyfile PATH] [--push-max-bytes BYTES] [--with-auth-passthrough] [--skip-caddy-check] <NAME>
+  ops.sh feature enable [--env-file PATH] [--bin PATH] [--caddyfile PATH] [--site DOMAIN] [--push-max-bytes BYTES] [--with-auth-passthrough] [--skip-caddy-check] <NAME>
   ops.sh feature disable [--env-file PATH] [--bin PATH] [--skip-caddy-check] <NAME>
 
 Manage Caddy allowlist IPs, inspect runtime health, upgrade/rollback gitrelay binaries,
@@ -1624,12 +1624,24 @@ validate_push_max_bytes() {
 }
 
 validate_caddy_log_redaction() {
+  local mode="${1:-auth}"
   if [[ ! -r "$CADDYFILE_PATH" ]]; then
     echo "error: Caddyfile not readable: ${CADDYFILE_PATH} (pass --skip-caddy-check for non-Caddy proxies)" >&2
     return 1
   fi
   if ! command -v "$CADDY_CMD" >/dev/null 2>&1 && [[ ! -x "$CADDY_CMD" ]]; then
     echo "error: caddy binary not found: ${CADDY_CMD} (pass --skip-caddy-check for non-Caddy proxies)" >&2
+    return 1
+  fi
+
+  local site_list_out
+  if ! site_list_out="$(run_caddyfile_awk "list" "$CADDYFILE_PATH" "$SITE_NAME" "")"; then
+    return 1
+  fi
+  local site_label
+  site_label="$(awk 'NR == 1 && sub(/^site:[ \t]+/, "") { print; exit }' <<< "$site_list_out")"
+  if [[ -z "$site_label" ]]; then
+    echo "error: failed to resolve target site from ${CADDYFILE_PATH}" >&2
     return 1
   fi
 
@@ -1648,75 +1660,423 @@ validate_caddy_log_redaction() {
   fi
 
   local check_err
-  if ! check_err="$(awk '
-    function check_header_delete(json, header,    pat, pos, s, close_pos, obj) {
-      pat = "\"" header "\":{"
-      s = json
-      pos = index(s, pat)
-      while (pos > 0) {
-        s = substr(s, pos + length(pat))
-        close_pos = index(s, "}")
-        if (close_pos == 0) return 0
-        obj = substr(s, 1, close_pos - 1)
-        if (index(obj, "\"filter\":\"delete\"") > 0) return 1
-        s = substr(s, close_pos + 1)
-        pos = index(s, pat)
-      }
-      return 0
-    }
-    {
-      raw = raw $0 "\n"
-    }
-    END {
-      in_str = 0
-      esc = 0
-      compact = ""
-      n = length(raw)
-      for (i = 1; i <= n; i++) {
-        ch = substr(raw, i, 1)
-        if (in_str) {
-          compact = compact ch
-          if (esc) {
-            esc = 0
-          } else if (ch == "\\") {
-            esc = 1
-          } else if (ch == "\"") {
-            in_str = 0
-          }
+  if ! check_err="$(awk -v site_label="$site_label" -v mode="$mode" '
+    function skip_ws(    c) {
+      while (pos <= src_len) {
+        c = substr(src, pos, 1)
+        if (c == " " || c == "\t" || c == "\n" || c == "\r") {
+          pos++
         } else {
-          if (ch == "\"") {
-            in_str = 1
-            compact = compact ch
-          } else if (ch != " " && ch != "\t" && ch != "\n" && ch != "\r") {
-            compact = compact ch
-          }
+          break
         }
       }
-      gsub(/\\u003[eE]/, ">", compact)
-
-      if (index(compact, "\"log_credentials\":true") > 0) {
-        print "Caddy config enables log_credentials=true; disable it before enabling auth passthrough"
-        exit 1
+    }
+    function parse_string(    out, ch, esc_ch, hex, hex_lc) {
+      if (pos > src_len || substr(src, pos, 1) != "\"") {
+        parse_err = 1
+        return ""
       }
-      if (index(compact, "\"format\":\"filter\"") == 0) {
-        print "Caddy config is missing a log `format filter` encoder (see deploy/gitrelay.caddy)"
-        exit 1
+      pos++
+      out = ""
+      while (pos <= src_len) {
+        ch = substr(src, pos, 1)
+        pos++
+        if (ch == "\"") {
+          return out
+        }
+        if (ch == "\\") {
+          if (pos > src_len) {
+            parse_err = 1
+            return ""
+          }
+          esc_ch = substr(src, pos, 1)
+          pos++
+          if (esc_ch == "\"" || esc_ch == "\\" || esc_ch == "/") {
+            out = out esc_ch
+          } else if (esc_ch == "b") {
+            out = out "\b"
+          } else if (esc_ch == "f") {
+            out = out "\f"
+          } else if (esc_ch == "n") {
+            out = out "\n"
+          } else if (esc_ch == "r") {
+            out = out "\r"
+          } else if (esc_ch == "t") {
+            out = out "\t"
+          } else if (esc_ch == "u") {
+            if (pos + 3 > src_len) {
+              parse_err = 1
+              return ""
+            }
+            hex = substr(src, pos, 4)
+            if (hex !~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$/) {
+              parse_err = 1
+              return ""
+            }
+            pos += 4
+            hex_lc = tolower(hex)
+            if (hex_lc == "003e") out = out ">"
+            else if (hex_lc == "003c") out = out "<"
+            else if (hex_lc == "0026") out = out "&"
+            else out = out "\\u" hex
+          } else {
+            parse_err = 1
+            return ""
+          }
+        } else {
+          out = out ch
+        }
       }
-
-      req[1] = "request>headers>Authorization"
-      req[2] = "request>headers>Cookie"
-      req[3] = "request>headers>Proxy-Authorization"
-      req[4] = "resp_headers>Set-Cookie"
+      parse_err = 1
+      return ""
+    }
+    function parse_number(    start_pos, ch) {
+      start_pos = pos
+      if (pos <= src_len && substr(src, pos, 1) == "-") pos++
+      if (pos > src_len || substr(src, pos, 1) !~ /^[0-9]$/) {
+        parse_err = 1
+        return ""
+      }
+      if (substr(src, pos, 1) == "0") {
+        pos++
+      } else {
+        while (pos <= src_len && substr(src, pos, 1) ~ /^[0-9]$/) pos++
+      }
+      if (pos <= src_len && substr(src, pos, 1) == ".") {
+        pos++
+        if (pos > src_len || substr(src, pos, 1) !~ /^[0-9]$/) {
+          parse_err = 1
+          return ""
+        }
+        while (pos <= src_len && substr(src, pos, 1) ~ /^[0-9]$/) pos++
+      }
+      if (pos <= src_len) {
+        ch = substr(src, pos, 1)
+        if (ch == "e" || ch == "E") {
+          pos++
+          if (pos <= src_len) {
+            ch = substr(src, pos, 1)
+            if (ch == "+" || ch == "-") pos++
+          }
+          if (pos > src_len || substr(src, pos, 1) !~ /^[0-9]$/) {
+            parse_err = 1
+            return ""
+          }
+          while (pos <= src_len && substr(src, pos, 1) ~ /^[0-9]$/) pos++
+        }
+      }
+      return substr(src, start_pos, pos - start_pos)
+    }
+    function record_primitive(depth, vtype, val,    srv, host_lc, cnt) {
+      if (depth == 6 && key_stack[1] == "apps" && key_stack[2] == "http" && key_stack[3] == "servers" && key_stack[5] == "logs") {
+        srv = key_stack[4]
+        if (key_stack[6] == "log_credentials" && vtype == "bool") {
+          srv_log_creds[srv] = val
+        } else if (key_stack[6] == "default_logger_name" && vtype == "string") {
+          srv_default_logger[srv] = val
+        }
+      } else if (depth == 7 && key_stack[1] == "apps" && key_stack[2] == "http" && key_stack[3] == "servers" && key_stack[5] == "logs" && key_stack[6] == "logger_names") {
+        srv = key_stack[4]
+        host_lc = tolower(key_stack[7])
+        if (vtype == "string" && val != "") {
+          cnt = host_logger_cnt[srv, host_lc] + 1
+          host_logger_cnt[srv, host_lc] = cnt
+          host_loggers[srv, host_lc, cnt] = val
+        } else {
+          host_logger_invalid[srv, host_lc] = 1
+        }
+      } else if (depth == 8 && key_stack[1] == "apps" && key_stack[2] == "http" && key_stack[3] == "servers" && key_stack[5] == "logs" && key_stack[6] == "logger_names" && key_stack[8] == "[]") {
+        srv = key_stack[4]
+        host_lc = tolower(key_stack[7])
+        if (vtype == "string" && val != "") {
+          cnt = host_logger_cnt[srv, host_lc] + 1
+          host_logger_cnt[srv, host_lc] = cnt
+          host_loggers[srv, host_lc, cnt] = val
+        } else {
+          host_logger_invalid[srv, host_lc] = 1
+        }
+      } else if (depth == 5 && key_stack[1] == "logging" && key_stack[2] == "logs" && key_stack[4] == "encoder" && key_stack[5] == "format") {
+        if (vtype == "string") {
+          log_format[key_stack[3]] = val
+        }
+      } else if (depth == 7 && key_stack[1] == "logging" && key_stack[2] == "logs" && key_stack[4] == "encoder" && key_stack[5] == "fields" && key_stack[7] == "filter") {
+        if (vtype == "string") {
+          log_field_filter[key_stack[3], key_stack[6]] = val
+        }
+      } else if (depth == 10 && key_stack[1] == "apps" && key_stack[2] == "http" && key_stack[3] == "servers" && key_stack[5] == "routes" && key_stack[6] == "[]" && key_stack[7] == "match" && key_stack[8] == "[]" && key_stack[9] == "host" && key_stack[10] == "[]") {
+        if (vtype == "string" && val != "") {
+          srv_route_host[key_stack[4], tolower(val)] = 1
+          srv_has_route_hosts[key_stack[4]] = 1
+        }
+      }
+    }
+    function parse_object(depth,    k, ch, srv, host_lc) {
+      pos++ # skip "{"
+      skip_ws()
+      if (pos <= src_len && substr(src, pos, 1) == "}") {
+        pos++
+        return
+      }
+      while (pos <= src_len) {
+        skip_ws()
+        k = parse_string()
+        if (parse_err) return
+        skip_ws()
+        if (pos > src_len || substr(src, pos, 1) != ":") {
+          parse_err = 1
+          return
+        }
+        pos++
+        key_stack[depth + 1] = k
+        if (depth == 3 && key_stack[1] == "apps" && key_stack[2] == "http" && key_stack[3] == "servers") {
+          servers[k] = 1
+        } else if (depth == 2 && key_stack[1] == "logging" && key_stack[2] == "logs") {
+          log_exists[k] = 1
+        } else if (depth == 6 && key_stack[1] == "apps" && key_stack[2] == "http" && key_stack[3] == "servers" && key_stack[5] == "logs" && key_stack[6] == "logger_names") {
+          srv = key_stack[4]
+          host_lc = tolower(k)
+          has_logger_name[srv, host_lc] = 1
+        }
+        parse_value(depth + 1)
+        if (parse_err) return
+        skip_ws()
+        if (pos > src_len) {
+          parse_err = 1
+          return
+        }
+        ch = substr(src, pos, 1)
+        if (ch == ",") {
+          pos++
+          continue
+        }
+        if (ch == "}") {
+          pos++
+          return
+        }
+        parse_err = 1
+        return
+      }
+      parse_err = 1
+    }
+    function parse_array(depth,    ch) {
+      pos++ # skip "["
+      skip_ws()
+      if (pos <= src_len && substr(src, pos, 1) == "]") {
+        pos++
+        return
+      }
+      while (pos <= src_len) {
+        key_stack[depth + 1] = "[]"
+        parse_value(depth + 1)
+        if (parse_err) return
+        skip_ws()
+        if (pos > src_len) {
+          parse_err = 1
+          return
+        }
+        ch = substr(src, pos, 1)
+        if (ch == ",") {
+          pos++
+          continue
+        }
+        if (ch == "]") {
+          pos++
+          return
+        }
+        parse_err = 1
+        return
+      }
+      parse_err = 1
+    }
+    function parse_value(depth,    ch, v) {
+      skip_ws()
+      if (pos > src_len) {
+        parse_err = 1
+        return
+      }
+      ch = substr(src, pos, 1)
+      if (ch == "{") {
+        parse_object(depth)
+      } else if (ch == "[") {
+        parse_array(depth)
+      } else if (ch == "\"") {
+        v = parse_string()
+        if (!parse_err) record_primitive(depth, "string", v)
+      } else if (substr(src, pos, 4) == "true") {
+        pos += 4
+        record_primitive(depth, "bool", "true")
+      } else if (substr(src, pos, 5) == "false") {
+        pos += 5
+        record_primitive(depth, "bool", "false")
+      } else if (substr(src, pos, 4) == "null") {
+        pos += 4
+        record_primitive(depth, "null", "null")
+      } else if (ch == "-" || ch ~ /^[0-9]$/) {
+        v = parse_number()
+        if (!parse_err) record_primitive(depth, "number", v)
+      } else {
+        parse_err = 1
+      }
+    }
+    function normalize_host_candidates(raw_tok, out,    s, slash_idx, rb_idx, col_idx) {
+      s = tolower(raw_tok)
+      sub(/^https?:\/\//, "", s)
+      slash_idx = index(s, "/")
+      if (slash_idx > 0) s = substr(s, 1, slash_idx - 1)
+      if (s == "") return 0
+      out[1] = s
+      if (substr(s, 1, 1) == "[") {
+        rb_idx = index(s, "]")
+        if (rb_idx > 2 && rb_idx < length(s) && substr(s, rb_idx + 1, 1) == ":") {
+          out[2] = substr(s, 2, rb_idx - 2)
+          return 2
+        }
+        return 1
+      }
+      col_idx = index(s, ":")
+      if (col_idx > 1) {
+        out[2] = substr(s, 1, col_idx - 1)
+        return 2
+      }
+      return 1
+    }
+    function validate_logger(lname, host_display,    i, missing) {
+      if (!(lname in log_exists)) {
+        print "Caddy logger `" lname "` for site `" host_display "` is not defined under logging.logs"
+        return 0
+      }
+      if (log_format[lname] != "filter") {
+        print "Caddy logger `" lname "` for site `" host_display "` is missing a log `format filter` encoder (see deploy/gitrelay.caddy)"
+        return 0
+      }
       missing = ""
-      for (i = 1; i <= 4; i++) {
-        if (!check_header_delete(compact, req[i])) {
+      for (i = 1; i <= req_count; i++) {
+        if (log_field_filter[lname, req[i]] != "delete") {
           missing = (missing == "" ? req[i] : missing ", " req[i])
         }
       }
       if (missing != "") {
-        print "Caddy log filter does not delete required headers: " missing
+        print "Caddy log filter `" lname "` for site `" host_display "` does not delete required fields: " missing
+        return 0
+      }
+      return 1
+    }
+    {
+      src = src $0 "\n"
+    }
+    END {
+      src_len = length(src)
+      pos = 1
+      parse_err = 0
+      parse_value(0)
+      skip_ws()
+      if (parse_err || pos <= src_len) {
+        print "invalid JSON from caddy adapt"
         exit 1
       }
+
+      if (mode == "lfs") {
+        req_count = 1
+        req[1] = "request>uri"
+      } else {
+        req_count = 4
+        req[1] = "request>headers>Authorization"
+        req[2] = "request>headers>Cookie"
+        req[3] = "request>headers>Proxy-Authorization"
+        req[4] = "resp_headers>Set-Cookie"
+      }
+
+      tmp_label = site_label
+      gsub(/,/, " ", tmp_label)
+      n_toks = split(tmp_label, toks, /[ \t]+/)
+      host_count = 0
+      for (i = 1; i <= n_toks; i++) {
+        if (toks[i] == "") continue
+        host_count++
+        hosts[host_count] = toks[i]
+      }
+      if (host_count == 0) {
+        print "unable to extract target hostname from site `" site_label "`"
+        exit 1
+      }
+
+      for (hi = 1; hi <= host_count; hi++) {
+        raw_host = hosts[hi]
+        n_cand = normalize_host_candidates(raw_host, cand)
+        if (n_cand == 0) {
+          print "unable to normalize target hostname `" raw_host "`"
+          exit 1
+        }
+        display_host = cand[1]
+
+        explicit_found = 0
+        for (srv in servers) {
+          matched_key = ""
+          for (ci = 1; ci <= n_cand; ci++) {
+            if ((srv SUBSEP cand[ci]) in has_logger_name) {
+              matched_key = cand[ci]
+              break
+            }
+          }
+          if (matched_key == "") continue
+          explicit_found = 1
+          if (srv_log_creds[srv] == "true") {
+            print "Caddy server `" srv "` for site `" display_host "` enables log_credentials=true; disable it first"
+            exit 1
+          }
+          if ((srv SUBSEP matched_key) in host_logger_invalid) {
+            print "Caddy server `" srv "` has invalid logger mapping for site `" display_host "`"
+            exit 1
+          }
+          cnt = host_logger_cnt[srv, matched_key] + 0
+          if (cnt == 0) {
+            print "Caddy server `" srv "` maps site `" display_host "` to no logger"
+            exit 1
+          }
+          for (li = 1; li <= cnt; li++) {
+            lname = host_loggers[srv, matched_key, li]
+            if (!validate_logger(lname, display_host)) exit 1
+          }
+        }
+
+        if (!explicit_found) {
+          route_matched_any = 0
+          for (srv in servers) {
+            for (ci = 1; ci <= n_cand; ci++) {
+              if ((srv SUBSEP cand[ci]) in srv_route_host) {
+                route_matched_any = 1
+                break
+              }
+            }
+          }
+          fallback_found = 0
+          for (srv in servers) {
+            if (route_matched_any) {
+              srv_matches_host = 0
+              for (ci = 1; ci <= n_cand; ci++) {
+                if ((srv SUBSEP cand[ci]) in srv_route_host) {
+                  srv_matches_host = 1
+                  break
+                }
+              }
+              if (!srv_matches_host) continue
+            }
+            if (srv_log_creds[srv] == "true") {
+              print "Caddy server `" srv "` for site `" display_host "` enables log_credentials=true; disable it first"
+              exit 1
+            }
+            if (srv_default_logger[srv] != "") {
+              fallback_found = 1
+              if (!validate_logger(srv_default_logger[srv], display_host)) exit 1
+            }
+          }
+          if (!fallback_found) {
+            print "target site `" display_host "` has no mapped logger in apps.http.servers.*.logs.logger_names or default_logger_name"
+            exit 1
+          }
+        }
+      }
+
       exit 0
     }
   ' <<< "$adapted_json")"; then
@@ -1906,10 +2266,18 @@ cmd_feature_modify() {
     return 1
   fi
 
-  if [[ "$action" == "enable" && ( "$feature_name" == "auth-passthrough" || "$feature_name" == "push" ) ]]; then
-    if [[ "$skip_caddy_check" == false ]]; then
-      if ! validate_caddy_log_redaction; then
-        return 1
+  if [[ "$action" == "enable" ]]; then
+    if [[ "$feature_name" == "auth-passthrough" || "$feature_name" == "push" ]]; then
+      if [[ "$skip_caddy_check" == false ]]; then
+        if ! validate_caddy_log_redaction "auth"; then
+          return 1
+        fi
+      fi
+    elif [[ "$feature_name" == "lfs" ]]; then
+      if [[ "$skip_caddy_check" == false ]]; then
+        if ! validate_caddy_log_redaction "lfs"; then
+          return 1
+        fi
       fi
     fi
   fi

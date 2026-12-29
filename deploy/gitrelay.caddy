@@ -12,6 +12,7 @@ relay.example.com {
 				request>headers>Cookie delete
 				request>headers>Proxy-Authorization delete
 				resp_headers>Set-Cookie delete
+				request>uri delete
 			}
 		}
 	}

@@ -176,7 +176,11 @@ case "${1:-}" in
     "http": {
       "servers": {
         "srv0": {
-          "logs": {}
+          "logs": {
+            "logger_names": {
+              "relay.example.com": "log0"
+            }
+          }
         }
       }
     }
@@ -191,7 +195,8 @@ case "${1:-}" in
             "request\u003eheaders\u003eAuthorization": { "filter": "delete" },
             "request\u003eheaders\u003eCookie": { "filter": "delete" },
             "request\u003eheaders\u003eProxy-Authorization": { "filter": "delete" },
-            "resp_headers\u003eSet-Cookie": { "filter": "delete" }
+            "resp_headers\u003eSet-Cookie": { "filter": "delete" },
+            "request\u003euri": { "filter": "delete" }
           }
         }
       }
@@ -356,7 +361,7 @@ test_help_output() {
   grep -q 'ops.sh upgrade ' <<< "$out"
   grep -q 'ops.sh rollback ' <<< "$out"
   grep -q 'ops.sh feature list .*--skip-caddy-check' <<< "$out"
-  grep -q 'ops.sh feature enable ' <<< "$out"
+  grep -q 'ops.sh feature enable .*--site' <<< "$out"
   grep -q 'ops.sh feature disable .*--skip-caddy-check' <<< "$out"
   grep -q -- '--base-url' <<< "$out"
   grep -q -- '--no-rollback' <<< "$out"
@@ -622,13 +627,29 @@ test_feature_caddy_log_redaction_checks() {
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
   local caddyfile="${dir}/Caddyfile"
+  local multi_caddyfile="${dir}/Caddyfile.multi"
   local adapt_json="${dir}/adapt.json"
   cp "${repo_root}/deploy/gitrelay.caddy" "$caddyfile"
 
-  # 1. log_credentials: true must block
+  cat > "$multi_caddyfile" <<'CADDY'
+other.example.com {
+	@allowed remote_ip 198.51.100.10
+	handle @allowed {
+		reverse_proxy 127.0.0.1:9000
+	}
+}
+relay.example.com {
+	@allowed remote_ip 203.0.113.10
+	handle @allowed {
+		reverse_proxy 127.0.0.1:8080
+	}
+}
+CADDY
+
+  # 1. log_credentials: true on the target site's server must block
   cat > "$adapt_json" <<'JSON'
 {
-  "apps": { "http": { "servers": { "srv0": { "logs": { "log_credentials": true } } } } },
+  "apps": { "http": { "servers": { "srv0": { "logs": { "log_credentials": true, "logger_names": { "relay.example.com": "log0" } } } } } },
   "logging": { "logs": { "log0": { "encoder": {
     "format": "filter",
     "fields": {
@@ -646,9 +667,10 @@ JSON
     return 1
   fi
 
-  # 2. Missing Set-Cookie filter must block
+  # 2. Missing Set-Cookie filter on the target site logger must block
   cat > "$adapt_json" <<'JSON'
 {
+  "apps": { "http": { "servers": { "srv0": { "logs": { "logger_names": { "relay.example.com": "log0" } } } } } },
   "logging": { "logs": { "log0": { "encoder": {
     "format": "filter",
     "fields": {
@@ -665,9 +687,68 @@ JSON
     return 1
   fi
 
-  # 3. Multi-site JSON where first occurrence uses non-delete filter and second uses delete must pass
+  # 3. Multi-site false-pass rejection: only other.example.com redacts logs, relay.example.com does not
   cat > "$adapt_json" <<'JSON'
 {
+  "apps": {
+    "http": {
+      "servers": {
+        "srv0": {
+          "logs": {
+            "logger_names": {
+              "other.example.com": "other_log",
+              "relay.example.com": "relay_log"
+            }
+          }
+        }
+      }
+    }
+  },
+  "logging": {
+    "logs": {
+      "other_log": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request>headers>Authorization": { "filter": "delete" },
+            "request>headers>Cookie": { "filter": "delete" },
+            "request>headers>Proxy-Authorization": { "filter": "delete" },
+            "resp_headers>Set-Cookie": { "filter": "delete" }
+          }
+        }
+      },
+      "relay_log": {
+        "encoder": {
+          "format": "json"
+        }
+      }
+    }
+  }
+}
+JSON
+  if STUB_ENV_FILE="$envf" \
+     STUB_CADDY_ADAPT_FILE="$adapt_json" \
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$multi_caddyfile" --site relay.example.com auth-passthrough >/dev/null 2>&1; then
+    return 1
+  fi
+
+  # 4. Multi-site Caddyfile without --site or RELAY_SITE must fail closed
+  cat > "$adapt_json" <<'JSON'
+{
+  "apps": {
+    "http": {
+      "servers": {
+        "srv0": {
+          "logs": {
+            "logger_names": {
+              "other.example.com": "other_site",
+              "relay.example.com": "gitrelay_site"
+            }
+          }
+        }
+      }
+    }
+  },
   "logging": {
     "logs": {
       "other_site": {
@@ -696,17 +777,60 @@ JSON
   }
 }
 JSON
+  local err_out=""
+  if err_out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_CADDY_ADAPT_FILE="$adapt_json" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$multi_caddyfile" auth-passthrough 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'pass --site DOMAIN' <<< "$err_out"
+
+  # 5. Multi-site --site disambiguation: relay.example.com deletes all four headers while other.example.com uses replace -> passes
   STUB_ENV_FILE="$envf" \
   STUB_CADDY_ADAPT_FILE="$adapt_json" \
-  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$multi_caddyfile" --site relay.example.com auth-passthrough >/dev/null
   grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
 
-  # 4. Multi-site JSON where matching headers only use non-delete filter must fail cleanly (no infinite loop)
+  # RELAY_SITE env override also disambiguates
+  rm -f "$envf"
+  RELAY_SITE="relay.example.com" \
+  STUB_ENV_FILE="$envf" \
+  STUB_CADDY_ADAPT_FILE="$adapt_json" \
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$multi_caddyfile" auth-passthrough >/dev/null
+  grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
+
+  # 6. Array-valued logger_names (Caddy 2.8+): fails if any mapped logger omits delete, passes when all delete
   cat > "$adapt_json" <<'JSON'
 {
+  "apps": {
+    "http": {
+      "servers": {
+        "srv0": {
+          "logs": {
+            "logger_names": {
+              "relay.example.com": ["log0", "log1"]
+            }
+          }
+        }
+      }
+    }
+  },
   "logging": {
     "logs": {
-      "site0": {
+      "log0": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request>headers>Authorization": { "filter": "delete" },
+            "request>headers>Cookie": { "filter": "delete" },
+            "request>headers>Proxy-Authorization": { "filter": "delete" },
+            "resp_headers>Set-Cookie": { "filter": "delete" }
+          }
+        }
+      },
+      "log1": {
         "encoder": {
           "format": "filter",
           "fields": {
@@ -728,11 +852,226 @@ JSON
     return 1
   fi
 
-  # 5. --skip-caddy-check bypasses Caddy validation
+  cat > "$adapt_json" <<'JSON'
+{
+  "apps": {
+    "http": {
+      "servers": {
+        "srv0": {
+          "logs": {
+            "logger_names": {
+              "relay.example.com": ["log0", "log1"]
+            }
+          }
+        }
+      }
+    }
+  },
+  "logging": {
+    "logs": {
+      "log0": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request>headers>Authorization": { "filter": "delete" },
+            "request>headers>Cookie": { "filter": "delete" },
+            "request>headers>Proxy-Authorization": { "filter": "delete" },
+            "resp_headers>Set-Cookie": { "filter": "delete" }
+          }
+        }
+      },
+      "log1": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request\u003eheaders\u003eAuthorization": { "filter": "delete" },
+            "request\u003eheaders\u003eCookie": { "filter": "delete" },
+            "request\u003eheaders\u003eProxy-Authorization": { "filter": "delete" },
+            "resp_headers\u003eSet-Cookie": { "filter": "delete" }
+          }
+        }
+      }
+    }
+  }
+}
+JSON
+  STUB_ENV_FILE="$envf" \
+  STUB_CADDY_ADAPT_FILE="$adapt_json" \
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null
+  grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
+
+  # 7. default_logger_name fallback: applies only when target host has no explicit logger_names entry
+  cat > "$adapt_json" <<'JSON'
+{
+  "apps": {
+    "http": {
+      "servers": {
+        "srv0": {
+          "logs": {
+            "default_logger_name": "default_redacted",
+            "logger_names": {
+              "other.example.com": "other_log"
+            }
+          }
+        }
+      }
+    }
+  },
+  "logging": {
+    "logs": {
+      "default_redacted": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request>headers>Authorization": { "filter": "delete" },
+            "request>headers>Cookie": { "filter": "delete" },
+            "request>headers>Proxy-Authorization": { "filter": "delete" },
+            "resp_headers>Set-Cookie": { "filter": "delete" }
+          }
+        }
+      },
+      "other_log": {
+        "encoder": { "format": "json" }
+      }
+    }
+  }
+}
+JSON
+  rm -f "$envf"
+  STUB_ENV_FILE="$envf" \
+  STUB_CADDY_ADAPT_FILE="$adapt_json" \
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null
+  grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
+
+  # Explicit unredacted logger_names entry must NOT fall back to redacted default_logger_name
+  cat > "$adapt_json" <<'JSON'
+{
+  "apps": {
+    "http": {
+      "servers": {
+        "srv0": {
+          "logs": {
+            "default_logger_name": "default_redacted",
+            "logger_names": {
+              "relay.example.com": "unredacted_log"
+            }
+          }
+        }
+      }
+    }
+  },
+  "logging": {
+    "logs": {
+      "default_redacted": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request>headers>Authorization": { "filter": "delete" },
+            "request>headers>Cookie": { "filter": "delete" },
+            "request>headers>Proxy-Authorization": { "filter": "delete" },
+            "resp_headers>Set-Cookie": { "filter": "delete" }
+          }
+        }
+      },
+      "unredacted_log": {
+        "encoder": { "format": "json" }
+      }
+    }
+  }
+}
+JSON
+  rm -f "$envf"
+  if STUB_ENV_FILE="$envf" \
+     STUB_CADDY_ADAPT_FILE="$adapt_json" \
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" auth-passthrough >/dev/null 2>&1; then
+    return 1
+  fi
+
+  # 8. feature enable lfs requires request>uri delete on target site logger, unless --skip-caddy-check is passed
+  cat > "$adapt_json" <<'JSON'
+{
+  "apps": {
+    "http": {
+      "servers": {
+        "srv0": {
+          "logs": {
+            "logger_names": {
+              "relay.example.com": "log0"
+            }
+          }
+        }
+      }
+    }
+  },
+  "logging": {
+    "logs": {
+      "log0": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request>headers>Authorization": { "filter": "delete" },
+            "request>headers>Cookie": { "filter": "delete" },
+            "request>headers>Proxy-Authorization": { "filter": "delete" },
+            "resp_headers>Set-Cookie": { "filter": "delete" }
+          }
+        }
+      }
+    }
+  }
+}
+JSON
+  rm -f "$envf"
+  if STUB_ENV_FILE="$envf" \
+     STUB_CADDY_ADAPT_FILE="$adapt_json" \
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" lfs >/dev/null 2>&1; then
+    return 1
+  fi
+
+  cat > "$adapt_json" <<'JSON'
+{
+  "apps": {
+    "http": {
+      "servers": {
+        "srv0": {
+          "logs": {
+            "logger_names": {
+              "relay.example.com": ["log0"]
+            }
+          }
+        }
+      }
+    }
+  },
+  "logging": {
+    "logs": {
+      "log0": {
+        "encoder": {
+          "format": "filter",
+          "fields": {
+            "request\u003euri": { "filter": "delete" }
+          }
+        }
+      }
+    }
+  }
+}
+JSON
+  STUB_ENV_FILE="$envf" \
+  STUB_CADDY_ADAPT_FILE="$adapt_json" \
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" lfs >/dev/null
+  grep -q '^ENABLE_LFS=true$' "$envf"
+
+  # 9. --skip-caddy-check bypasses Caddy validation for both auth-passthrough and lfs
+  rm -f "$envf"
   STUB_ENV_FILE="$envf" \
   STUB_CADDY_VALIDATE_FAIL=1 \
   run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" --skip-caddy-check auth-passthrough >/dev/null
   grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' "$envf"
+
+  STUB_ENV_FILE="$envf" \
+  STUB_CADDY_VALIDATE_FAIL=1 \
+  run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" --skip-caddy-check lfs >/dev/null
+  grep -q '^ENABLE_LFS=true$' "$envf"
 }
 
 test_feature_empty_push_max_bytes_no_field_shift() {
@@ -821,12 +1160,20 @@ test_feature_lfs_enable_disable_and_rollback() {
   setup_stub_env "$dir" "v0.2.0" "pass"
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
+  local caddyfile="${dir}/Caddyfile"
+  cp "${repo_root}/deploy/gitrelay.caddy" "$caddyfile"
 
-  # Enabling lfs must work independently of auth-passthrough and without a Caddyfile
+  # Enabling lfs must fail without a readable Caddyfile unless --skip-caddy-check is passed
+  if STUB_ENV_FILE="$envf" \
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" lfs >/dev/null 2>&1; then
+    return 1
+  fi
+
+  # Enabling lfs works independently of auth-passthrough when Caddy redacts request>uri
   local out
   out="$(
     STUB_ENV_FILE="$envf" \
-    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" lfs
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" lfs
   )"
   grep -q '^\[OK\] startup log verified: .*lfs_enabled=true$' <<< "$out"
   grep -q '^enabled: lfs ' <<< "$out"
@@ -836,14 +1183,14 @@ test_feature_lfs_enable_disable_and_rollback() {
   grep -q '^ENABLE_AUTH_PASSTHROUGH=false (default)$' <<< "$out"
   grep -q '^ENABLE_LFS=true$' <<< "$out"
 
-  # Flags restricted to push must be rejected for lfs, while --skip-caddy-check is accepted as a no-op
+  # Flags restricted to push must be rejected for lfs, while --skip-caddy-check skips Caddy validation
   if STUB_ENV_FILE="$envf" \
-     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --with-auth-passthrough lfs >/dev/null 2>&1; then
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" --with-auth-passthrough lfs >/dev/null 2>&1; then
     return 1
   fi
   out="$(
     STUB_ENV_FILE="$envf" \
-    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --skip-caddy-check lfs
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" --skip-caddy-check lfs
   )"
   grep -q '^unchanged: lfs already enabled ' <<< "$out"
 
@@ -859,7 +1206,7 @@ test_feature_lfs_enable_disable_and_rollback() {
   # Rollback restores previous ENABLE_LFS=false when restart/healthcheck fails
   make_stub_gitrelay "$bin" "v0.2.0" "fail"
   if STUB_ENV_FILE="$envf" \
-     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" lfs >/dev/null 2>&1; then
+     run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" lfs >/dev/null 2>&1; then
     return 1
   fi
   grep -q '^ENABLE_LFS=false$' "$envf"
@@ -870,13 +1217,15 @@ test_feature_lfs_startup_log_mismatch_detected() {
   setup_stub_env "$dir" "v0.2.0" "pass"
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
+  local caddyfile="${dir}/Caddyfile"
+  cp "${repo_root}/deploy/gitrelay.caddy" "$caddyfile"
   local jfile="${dir}/journal.log"
   echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"lfs_enabled":false}' > "$jfile"
 
   local err_out=""
   if err_out="$(
     STUB_JOURNAL_FILE="$jfile" \
-    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" lfs 2>&1
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "$caddyfile" lfs 2>&1
   )"; then
     return 1
   fi
