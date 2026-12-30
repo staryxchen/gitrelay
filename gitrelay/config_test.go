@@ -9,7 +9,7 @@ func cleanConfigEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
 		"LISTEN_ADDR", "MAX_CONCURRENT", "REQUESTS_PER_SECOND", "REQUEST_BURST", "GIT_REQUEST_MAX_BYTES",
-		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH", "ENABLE_RELEASE_DOWNLOAD", "ENABLE_ARCHIVE_DOWNLOAD", "ENABLE_RAW_DOWNLOAD", "ENABLE_LFS", "ENABLE_RELEASE_METADATA", "ENABLE_LANDING_PAGE",
+		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH", "ENABLE_RELEASE_DOWNLOAD", "ENABLE_ARCHIVE_DOWNLOAD", "ENABLE_RAW_DOWNLOAD", "ENABLE_LFS", "ENABLE_RELEASE_METADATA", "ENABLE_LANDING_PAGE", "ALLOWED_REPOS", "BLOCKED_REPOS",
 	} {
 		old, present := os.LookupEnv(name)
 		os.Unsetenv(name)
@@ -287,4 +287,114 @@ func TestIsLoopbackRequestHost(t *testing.T) {
 			t.Errorf("isLoopbackRequestHost(%q) = %v, want %v", tt.hostport, got, tt.want)
 		}
 	}
+}
+
+func TestRepoPolicyConfig(t *testing.T) {
+	t.Run("empty_defaults", func(t *testing.T) {
+		cleanConfigEnv(t)
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig() err = %v", err)
+		}
+		if cfg.RepoPolicy.hasAllowlist() || cfg.RepoPolicy.hasBlocklist() {
+			t.Fatalf("expected empty policy by default, got %+v", cfg.RepoPolicy)
+		}
+		if !cfg.RepoPolicy.allow("any-org", "any-repo") {
+			t.Fatal("empty policy should allow any valid repository")
+		}
+	})
+
+	t.Run("whitespace_and_empty_segments", func(t *testing.T) {
+		cleanConfigEnv(t)
+		t.Setenv("ALLOWED_REPOS", " , \t ,  ")
+		t.Setenv("BLOCKED_REPOS", ",,,")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig() err = %v", err)
+		}
+		if cfg.RepoPolicy.hasAllowlist() || cfg.RepoPolicy.hasBlocklist() {
+			t.Fatalf("expected empty policy for blank segments, got %+v", cfg.RepoPolicy)
+		}
+	})
+
+	t.Run("valid_parsing_normalization_and_precedence", func(t *testing.T) {
+		cleanConfigEnv(t)
+		t.Setenv("ALLOWED_REPOS", " My-Org/* , , GoLang/Go.git , git/git.GIT , dot-org/my.repo.git ")
+		t.Setenv("BLOCKED_REPOS", " MY-ORG/Huge-Assets.git , Blocked-Org/* ")
+		cfg, err := loadConfig()
+		if err != nil {
+			t.Fatalf("loadConfig() err = %v", err)
+		}
+		if !cfg.RepoPolicy.hasAllowlist() || !cfg.RepoPolicy.hasBlocklist() {
+			t.Fatalf("expected both allowlist and blocklist enabled, got %+v", cfg.RepoPolicy)
+		}
+		for _, tc := range []struct {
+			owner, repo string
+			want        bool
+		}{
+			{"my-org", "app", true},
+			{"MY-ORG", "APP", true},
+			{"golang", "go", true},
+			{"GoLang", "GO", true},
+			{"golang", "go.git", true},
+			{"golang", "go.GIT", true},
+			{"git", "git", true},
+			{"dot-org", "my.repo", true},
+			{"dot-org", "my.repo.GIT", true},
+			{"my-org", "huge-assets", false},
+			{"MY-ORG", "HUGE-ASSETS", false},
+			{"my-org", "huge-assets.git", false},
+			{"my-org", "huge-assets.GIT", false},
+			{"MY-ORG", "Huge-Assets.Git", false},
+			{"blocked-org", "anything", false},
+			{"other-org", "repo", false},
+			{"golang", "tools", false},
+		} {
+			if got := cfg.RepoPolicy.allow(tc.owner, tc.repo); got != tc.want {
+				t.Errorf("allow(%q, %q) = %v, want %v", tc.owner, tc.repo, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("malformed_rules_rejected", func(t *testing.T) {
+		badRules := []string{
+			"*/*",
+			"*/repo",
+			"org-*/*",
+			"org/app-*",
+			"org/*-app",
+			"org",
+			"org/",
+			"/repo",
+			"org/repo/extra",
+			"https://github.com/org/repo",
+			"-badorg/*",
+			"-badorg/repo",
+			"bad_owner/repo",
+			"bad.owner/repo",
+			"org/.git",
+			"org/..git",
+			"org/...git",
+			"org/.",
+			"org/..",
+			"org/repo.git.git",
+			"org/*.git",
+			"org/repo?foo=1",
+			"org/repo#frag",
+			"org /repo",
+			"org/ repo",
+			"valid/repo,bad_rule",
+		}
+		for _, envName := range []string{"ALLOWED_REPOS", "BLOCKED_REPOS"} {
+			for _, rule := range badRules {
+				t.Run(envName+"="+rule, func(t *testing.T) {
+					cleanConfigEnv(t)
+					t.Setenv(envName, rule)
+					if _, err := loadConfig(); err == nil {
+						t.Fatalf("loadConfig() accepted malformed %s=%q", envName, rule)
+					}
+				})
+			}
+		}
+	})
 }

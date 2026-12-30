@@ -18,7 +18,7 @@ git -C REPO fetch --prune
 git -C REPO remote set-url origin https://relay.example.com/https://github.com/OWNER/REPO
 ```
 
-白名单客户端可通过 `GET /` 直接查看当前中继实例已开启的能力清单（`clone_fetch`、`auth_passthrough`、`push`、`release_download`、`archive_download`、`raw_download`、`lfs`、`release_metadata`）与常用命令模板，也可用于快速验证出口 IP 白名单是否已生效（浏览器打开根地址同样可读；若服务端显式设置了 `ENABLE_LANDING_PAGE=false`，则根路径返回 `400`）：
+白名单客户端可通过 `GET /` 直接查看当前中继实例已开启的能力清单（`clone_fetch`、`auth_passthrough`、`push`、`release_download`、`archive_download`、`raw_download`、`lfs`、`release_metadata`、`repo_allowlist`、`repo_blocklist`，其中仓库策略仅展示 `enabled`/`disabled` 开关状态而不泄露具体规则）与常用命令模板，也可用于快速验证出口 IP 白名单是否已生效（浏览器打开根地址同样可读；若服务端显式设置了 `ENABLE_LANDING_PAGE=false`，则根路径返回 `400`）：
 
 ```sh
 curl -fsS https://relay.example.com/
@@ -171,6 +171,7 @@ E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUM
 | 下载公开 Release / Archive / Raw 返回 `403`（`release downloads are disabled on this relay` / `archive downloads are disabled on this relay` / `raw downloads are disabled on this relay`） | 路径格式合法，但服务端未开启对应可选下载开关 | 联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true` 或 `ENABLE_RAW_DOWNLOAD=true` |
 | Git LFS 拉取或推送返回 `403`（`git lfs is disabled on this relay` / `git lfs upload is disabled on this relay`） | 服务端未开启 `ENABLE_LFS=true`，或触发了 LFS 上传（只读 LFS 代理无条件拒绝 `operation: "upload"`，与 `ENABLE_PUSH` 无关） | 联系服务端开启 `ENABLE_LFS=true`；只读中继不支持 LFS 上传，推送请直连上游 |
 | 查询 Release/Tag 元数据 API 返回 `403`（`release metadata proxy is disabled on this relay`） | 路径格式合法，但服务端未开启 `ENABLE_RELEASE_METADATA=true` | 联系服务端开启 `ENABLE_RELEASE_METADATA=true` |
+| 请求返回 `403`（`repository not allowed`） | 服务端配置了 `ALLOWED_REPOS` / `BLOCKED_REPOS` 仓库访问策略，目标仓库不在允许范围或位于黑名单 | 确认目标仓库是否应被放行，联系服务端调整 `ALLOWED_REPOS` / `BLOCKED_REPOS` 后重启，或改用直连访问 |
 | 请求返回 `400`（如 `missing GitHub path suffix`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（缺少 Git Smart HTTP 或下载后缀）、使用了非 `https://github.com` 协议/主机、携带非法查询参数，或访问了不支持的 GitHub 路径（如 `/blob/`） | 核对目标地址格式并使用 `git clone` / `curl` 请求受支持端点 |
 | 请求返回 `413`（响应体包含当前生效的 MiB 与字节上限） | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB、LFS batch 固定 1 MiB） | 拆分提交历史后再推送，或按需由服务端调整 `GIT_REQUEST_MAX_BYTES` / `GIT_PUSH_MAX_BYTES` |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |

@@ -3378,6 +3378,8 @@ func TestLandingPage(t *testing.T) {
 			"raw_download: disabled",
 			"lfs: disabled",
 			"release_metadata: disabled",
+			"repo_allowlist: disabled",
+			"repo_blocklist: disabled",
 			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
 			"git_clone: git clone https://relay.example.com/https://github.com/OWNER/REPO.git",
 			`git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
@@ -3416,6 +3418,20 @@ func TestLandingPage(t *testing.T) {
 		cfg.EnableRawDownload = true
 		cfg.EnableLFS = true
 		cfg.EnableReleaseMetadata = true
+		allowedOwners, allowedRepos, err := parseRepoRules("ALLOWED_REPOS", "secret-org/*,other-org/private-repo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		blockedOwners, blockedRepos, err := parseRepoRules("BLOCKED_REPOS", "blocked-org/*,secret-org/blocked-repo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.RepoPolicy = repoPolicy{
+			allowedOwners: allowedOwners,
+			allowedRepos:  allowedRepos,
+			blockedOwners: blockedOwners,
+			blockedRepos:  blockedRepos,
+		}
 		h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
 
 		rec := proxyRequest(t, h, http.MethodGet, "/", nil, "")
@@ -3432,6 +3448,8 @@ func TestLandingPage(t *testing.T) {
 			"raw_download: enabled",
 			"lfs: enabled",
 			"release_metadata: enabled",
+			"repo_allowlist: enabled",
+			"repo_blocklist: enabled",
 			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
 			"release_download: https://<relay>/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
 			"release_latest: https://<relay>/https://github.com/<owner>/<repo>/releases/latest/download/<asset>",
@@ -3451,6 +3469,75 @@ func TestLandingPage(t *testing.T) {
 		}
 		if strings.Contains(body, "curl ") {
 			t.Errorf("landing page body unexpectedly contains curl example:\n%s", body)
+		}
+		for _, forbidden := range []string{
+			"secret-org",
+			"other-org",
+			"private-repo",
+			"blocked-org",
+			"blocked-repo",
+		} {
+			if strings.Contains(strings.ToLower(body), forbidden) {
+				t.Errorf("landing page body unexpectedly leaked repo policy rule %q:\n%s", forbidden, body)
+			}
+		}
+	})
+
+	t.Run("repo_policy_flags_toggle_independently_without_leaking_rules", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			allowedRepos  string
+			blockedRepos  string
+			wantAllowlist string
+			wantBlocklist string
+			forbidden     []string
+		}{
+			{
+				name:          "allowlist_only",
+				allowedRepos:  "corp-allow/*,team-a/service-x",
+				wantAllowlist: "repo_allowlist: enabled",
+				wantBlocklist: "repo_blocklist: disabled",
+				forbidden:     []string{"corp-allow", "team-a", "service-x"},
+			},
+			{
+				name:          "blocklist_only",
+				blockedRepos:  "corp-deny/*,team-b/secret-y",
+				wantAllowlist: "repo_allowlist: disabled",
+				wantBlocklist: "repo_blocklist: enabled",
+				forbidden:     []string{"corp-deny", "team-b", "secret-y"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cleanConfigEnv(t)
+				if tc.allowedRepos != "" {
+					t.Setenv("ALLOWED_REPOS", tc.allowedRepos)
+				}
+				if tc.blockedRepos != "" {
+					t.Setenv("BLOCKED_REPOS", tc.blockedRepos)
+				}
+				cfg, err := loadConfig()
+				if err != nil {
+					t.Fatal(err)
+				}
+				h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
+
+				rec := proxyRequest(t, h, http.MethodGet, "/", nil, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status=%d, want 200", rec.Code)
+				}
+				body := rec.Body.String()
+				if !strings.Contains(body, tc.wantAllowlist) {
+					t.Errorf("landing page body missing %q:\n%s", tc.wantAllowlist, body)
+				}
+				if !strings.Contains(body, tc.wantBlocklist) {
+					t.Errorf("landing page body missing %q:\n%s", tc.wantBlocklist, body)
+				}
+				for _, secret := range tc.forbidden {
+					if strings.Contains(strings.ToLower(body), secret) {
+						t.Errorf("landing page body unexpectedly leaked repo policy rule %q:\n%s", secret, body)
+					}
+				}
+			})
 		}
 	})
 
@@ -3882,4 +3969,286 @@ func TestGitBodyClearsReadDeadlineForKeepAliveReuse(t *testing.T) {
 	// If the read deadline was not cleared, the keep-alive connection would time out.
 	time.Sleep(200 * time.Millisecond)
 	sendAndCheck(2)
+}
+
+func mustRepoPolicy(t *testing.T, allowed, blocked string) repoPolicy {
+	t.Helper()
+	ao, ar, err := parseRepoRules("ALLOWED_REPOS", allowed)
+	if err != nil {
+		t.Fatalf("parseRepoRules(ALLOWED_REPOS=%q): %v", allowed, err)
+	}
+	bo, br, err := parseRepoRules("BLOCKED_REPOS", blocked)
+	if err != nil {
+		t.Fatalf("parseRepoRules(BLOCKED_REPOS=%q): %v", blocked, err)
+	}
+	return repoPolicy{
+		allowedOwners: ao,
+		allowedRepos:  ar,
+		blockedOwners: bo,
+		blockedRepos:  br,
+	}
+}
+
+func TestRepoPolicyEnforcement(t *testing.T) {
+	t.Run("allowlist_only_across_routes", func(t *testing.T) {
+		var upstreamCalls atomic.Int64
+		client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			upstreamCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "ok")
+		})
+		logger, logs := newTestLogger()
+		cfg := testConfig()
+		cfg.EnableReleaseDownload = true
+		cfg.EnableArchiveDownload = true
+		cfg.EnableLFS = true
+		cfg.EnableReleaseMetadata = true
+		cfg.RepoPolicy = mustRepoPolicy(t, "my-org/*,golang/go", "")
+		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+
+		// Allowed requests across Git Smart HTTP, Release, Archive, LFS batch, Release Metadata.
+		allowedReqs := []struct {
+			method, path string
+			headers      http.Header
+			body         string
+		}{
+			{http.MethodGet, "/https://github.com/My-Org/App.git/info/refs?service=git-upload-pack", nil, ""},
+			{http.MethodPost, "/https://github.com/golang/go.git/git-upload-pack", http.Header{"Content-Type": {"application/x-git-upload-pack-request"}}, "0000"},
+			{http.MethodGet, "/https://github.com/my-org/app/releases/download/v1.0.0/app.tar.gz", nil, ""},
+			{http.MethodGet, "/https://github.com/golang/go/archive/refs/tags/go1.26.0.tar.gz", nil, ""},
+			{http.MethodGet, "/https://api.github.com/repos/my-org/app/releases/latest", nil, ""},
+		}
+		for _, tc := range allowedReqs {
+			rec := proxyRequest(t, h, tc.method, tc.path, tc.headers, tc.body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s %s status=%d body=%q, want 200", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		}
+		wantCalls := int64(len(allowedReqs))
+		if got := upstreamCalls.Load(); got != wantCalls {
+			t.Fatalf("upstream calls = %d, want %d", got, wantCalls)
+		}
+
+		// Disallowed requests must be rejected before dialing upstream or incrementing per-action counters.
+		disallowedReqs := []struct {
+			method, path string
+			headers      http.Header
+			body         string
+		}{
+			{http.MethodGet, "/https://github.com/other-org/repo.git/info/refs?service=git-upload-pack", http.Header{"Authorization": {sentinelAuthorization}, "Cookie": {"session=secret"}}, ""},
+			{http.MethodPost, "/https://github.com/golang/tools.git/git-upload-pack", http.Header{"Content-Type": {"application/x-git-upload-pack-request"}}, "0000"},
+			{http.MethodGet, "/https://github.com/other-org/repo/releases/download/v1.0.0/app.tar.gz", nil, ""},
+			{http.MethodGet, "/https://github.com/other-org/repo/archive/refs/heads/main.tar.gz", nil, ""},
+			{http.MethodPost, "/https://github.com/other-org/repo.git/info/lfs/objects/batch", http.Header{"Content-Type": {lfsBatchMediaType}}, `{"operation":"download","objects":[]}`},
+			{http.MethodGet, "/https://api.github.com/repos/other-org/repo/releases/latest", nil, ""},
+		}
+		for _, tc := range disallowedReqs {
+			logs.Reset()
+			rec := proxyRequest(t, h, tc.method, tc.path, tc.headers, tc.body)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s status=%d body=%q, want 403", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+			if strings.HasSuffix(tc.path, "/info/lfs/objects/batch") {
+				if ct := rec.Header().Get("Content-Type"); ct != lfsBatchMediaType {
+					t.Fatalf("%s %s Content-Type=%q, want %q", tc.method, tc.path, ct, lfsBatchMediaType)
+				}
+				if strings.TrimSpace(rec.Body.String()) != `{"message":"repository not allowed"}` {
+					t.Fatalf("%s %s body=%q, want %q", tc.method, tc.path, rec.Body.String(), `{"message":"repository not allowed"}`)
+				}
+			} else {
+				if strings.TrimSpace(rec.Body.String()) != "repository not allowed" {
+					t.Fatalf("%s %s body=%q, want %q", tc.method, tc.path, rec.Body.String(), "repository not allowed")
+				}
+				if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+					t.Fatalf("%s %s Content-Type=%q, want text/plain", tc.method, tc.path, ct)
+				}
+			}
+			logOut := logs.String()
+			if !strings.Contains(logOut, `"error_kind":"repo_not_allowed"`) {
+				t.Fatalf("%s %s logs missing error_kind=repo_not_allowed: %s", tc.method, tc.path, logOut)
+			}
+			for _, secret := range []string{sentinelToken, sentinelEncoded, "session=secret", "service=git-upload-pack"} {
+				if strings.Contains(logOut, secret) || strings.Contains(rec.Body.String(), secret) {
+					t.Fatalf("%s %s leaked %q in logs or body", tc.method, tc.path, secret)
+				}
+			}
+		}
+		if got := upstreamCalls.Load(); got != wantCalls {
+			t.Fatalf("disallowed requests contacted upstream: calls=%d, want %d", got, wantCalls)
+		}
+
+		metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+		body := metrics.Body.String()
+		wantRejected := fmt.Sprintf("gitrelay_rejected_repo_policy_total %d\n", len(disallowedReqs))
+		if !strings.Contains(body, "# TYPE gitrelay_rejected_repo_policy_total counter\n"+wantRejected) {
+			t.Fatalf("metrics missing %q:\n%s", wantRejected, body)
+		}
+		// Per-action counters should only reflect the allowed requests (1 each, 0 for lfs_batch).
+		for _, wantLine := range []string{
+			"gitrelay_info_refs_total 1\n",
+			"gitrelay_upload_pack_total 1\n",
+			"gitrelay_release_downloads_total 1\n",
+			"gitrelay_archive_downloads_total 1\n",
+			"gitrelay_lfs_batch_total 0\n",
+			"gitrelay_release_metadata_requests_total 1\n",
+		} {
+			if !strings.Contains(body, wantLine) {
+				t.Fatalf("metrics missing %q:\n%s", wantLine, body)
+			}
+		}
+	})
+
+	t.Run("blocklist_only", func(t *testing.T) {
+		var calls atomic.Int64
+		client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		cfg := testConfig()
+		cfg.RepoPolicy = mustRepoPolicy(t, "", "bad-org/*,good-org/secret.git")
+		h := newHandler(cfg, handlerOptions{Client: client})
+
+		if rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/good-org/public.git/info/refs?service=git-upload-pack", nil, ""); rec.Code != http.StatusOK {
+			t.Fatalf("unblocked repo status=%d, want 200", rec.Code)
+		}
+		for _, path := range []string{
+			"/https://github.com/bad-org/any.git/info/refs?service=git-upload-pack",
+			"/https://github.com/good-org/secret.git/info/refs?service=git-upload-pack",
+			"/https://github.com/good-org/secret.GIT/info/refs?service=git-upload-pack",
+		} {
+			rec := proxyRequest(t, h, http.MethodGet, path, nil, "")
+			if rec.Code != http.StatusForbidden || strings.TrimSpace(rec.Body.String()) != "repository not allowed" {
+				t.Fatalf("%s status=%d body=%q, want 403 repository not allowed", path, rec.Code, rec.Body.String())
+			}
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("upstream calls = %d, want 1", calls.Load())
+		}
+	})
+
+	t.Run("deny_overrides_allow_precedence", func(t *testing.T) {
+		var calls atomic.Int64
+		client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		cfg := testConfig()
+		cfg.EnableReleaseDownload = true
+		cfg.EnableArchiveDownload = true
+		cfg.RepoPolicy = mustRepoPolicy(t, "my-org/*", "my-org/huge-assets")
+		h := newHandler(cfg, handlerOptions{Client: client})
+
+		if rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/my-org/app.git/info/refs?service=git-upload-pack", nil, ""); rec.Code != http.StatusOK {
+			t.Fatalf("allowed org repo status=%d, want 200", rec.Code)
+		}
+		for _, path := range []string{
+			"/https://github.com/my-org/huge-assets.git/info/refs?service=git-upload-pack",
+			"/https://github.com/my-org/huge-assets.GIT/info/refs?service=git-upload-pack",
+			"/https://github.com/my-org/huge-assets/releases/download/v1/big.bin",
+			"/https://github.com/my-org/huge-assets/archive/refs/heads/main.zip",
+			"/https://github.com/other-org/app.git/info/refs?service=git-upload-pack",
+		} {
+			rec := proxyRequest(t, h, http.MethodGet, path, nil, "")
+			if rec.Code != http.StatusForbidden || strings.TrimSpace(rec.Body.String()) != "repository not allowed" {
+				t.Fatalf("%s status=%d body=%q, want 403 repository not allowed", path, rec.Code, rec.Body.String())
+			}
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("upstream calls = %d, want 1", calls.Load())
+		}
+	})
+}
+
+func TestRepoPolicyBlocksDisallowedRedirects(t *testing.T) {
+	policy := mustRepoPolicy(t, "my-org/*", "my-org/blocked")
+
+	t.Run("git_info_refs_redirect_to_disallowed_repo", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			location string
+		}{
+			{"blocked_repo", "https://github.com/my-org/blocked.git/info/refs?service=git-upload-pack"},
+			{"non_allowlisted_repo", "https://github.com/evil-org/transferred.git/info/refs?service=git-upload-pack"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := scriptUpstream(http.StatusMovedPermanently, http.Header{"Location": {tc.location}}, "", nil)
+				logger, logs := newTestLogger()
+				cfg := testConfig()
+				cfg.RepoPolicy = policy
+				h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+
+				rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/my-org/old.git/info/refs?service=git-upload-pack", nil, "")
+				if rec.Code != http.StatusBadGateway {
+					t.Fatalf("status=%d body=%q, want 502", rec.Code, rec.Body.String())
+				}
+				if rec.Header().Get("Location") != "" {
+					t.Fatalf("unexpected Location header leaked: %q", rec.Header().Get("Location"))
+				}
+				if strings.Contains(rec.Body.String(), "blocked") || strings.Contains(rec.Body.String(), "evil-org") ||
+					strings.Contains(logs.String(), "blocked") || strings.Contains(logs.String(), "evil-org") {
+					t.Fatalf("disallowed redirect target leaked in body=%q or logs=%s", rec.Body.String(), logs.String())
+				}
+				if !strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) {
+					t.Fatalf("logs missing error_kind=upstream_redirect: %s", logs.String())
+				}
+			})
+		}
+	})
+
+	t.Run("release_and_archive_redirect_to_disallowed_repo", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			reqPath  string
+			location string
+		}{
+			{
+				"release_to_blocked",
+				"/https://github.com/my-org/old/releases/latest/download/app.tar.gz",
+				"https://github.com/my-org/blocked/releases/download/v1/app.tar.gz",
+			},
+			{
+				"release_to_non_allowlisted",
+				"/https://github.com/my-org/old/releases/latest/download/app.tar.gz",
+				"https://github.com/other-org/repo/releases/download/v1/app.tar.gz",
+			},
+			{
+				"archive_to_blocked",
+				"/https://github.com/my-org/old/archive/refs/heads/main.tar.gz",
+				"https://github.com/my-org/blocked/archive/refs/heads/main.tar.gz",
+			},
+			{
+				"archive_to_non_allowlisted",
+				"/https://github.com/my-org/old/archive/refs/heads/main.tar.gz",
+				"https://github.com/other-org/repo/archive/refs/heads/main.tar.gz",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var calls atomic.Int64
+				client := scriptUpstream(http.StatusFound, http.Header{"Location": {tc.location}}, "", func(*http.Request) {
+					calls.Add(1)
+				})
+				logger, logs := newTestLogger()
+				cfg := testConfig()
+				cfg.EnableReleaseDownload = true
+				cfg.EnableArchiveDownload = true
+				cfg.RepoPolicy = policy
+				h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+
+				rec := proxyRequest(t, h, http.MethodGet, tc.reqPath, nil, "")
+				if rec.Code != http.StatusBadGateway {
+					t.Fatalf("status=%d body=%q, want 502", rec.Code, rec.Body.String())
+				}
+				if calls.Load() != 1 {
+					t.Fatalf("upstream calls=%d, want 1 (must not follow disallowed redirect)", calls.Load())
+				}
+				if strings.Contains(rec.Body.String(), "blocked") || strings.Contains(rec.Body.String(), "other-org") ||
+					strings.Contains(logs.String(), "blocked") || strings.Contains(logs.String(), "other-org") {
+					t.Fatalf("disallowed redirect target leaked in body=%q or logs=%s", rec.Body.String(), logs.String())
+				}
+				if !strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) {
+					t.Fatalf("logs missing error_kind=upstream_redirect: %s", logs.String())
+				}
+			})
+		}
+	})
 }

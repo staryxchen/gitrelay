@@ -192,6 +192,8 @@ func TestCLIHelpContent(t *testing.T) {
 		{"ENABLE_LFS", []string{"default false"}},
 		{"ENABLE_RELEASE_METADATA", []string{"default false"}},
 		{"ENABLE_LANDING_PAGE", []string{"default true"}},
+		{"ALLOWED_REPOS", []string{"owner/*", "owner/repo"}},
+		{"BLOCKED_REPOS", []string{"owner/*", "owner/repo", "ALLOWED_REPOS"}},
 	}
 	lines := strings.Split(envSection, "\n")
 	if len(lines) != len(wantVars) {

@@ -643,7 +643,7 @@ func parseRedirectLocation(baseHost string, statusCode int, locations []string) 
 	return u, nil
 }
 
-func parseRedirectTarget(current target, statusCode int, locations []string) (target, error) {
+func parseRedirectTarget(current target, statusCode int, locations []string, policy repoPolicy) (target, error) {
 	if current.Action != actionUploadPackRefs {
 		return target{}, errUnsupportedRedirect
 	}
@@ -653,6 +653,9 @@ func parseRedirectTarget(current target, statusCode int, locations []string) (ta
 	}
 	next, err := parseUpstreamURL(http.MethodGet, u, false, false, false, false, false, false)
 	if err != nil {
+		return target{}, errUnsupportedRedirect
+	}
+	if !policy.allow(next.Owner, next.Repo) {
 		return target{}, errUnsupportedRedirect
 	}
 	if next.UpstreamURL.String() == current.UpstreamURL.String() {
@@ -704,7 +707,7 @@ func hasSafeAssetPath(u *url.URL) bool {
 	return true
 }
 
-func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode int, locations []string) (*url.URL, error) {
+func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode int, locations []string, policy repoPolicy) (*url.URL, error) {
 	u, err := parseRedirectLocation(current.Host, statusCode, locations)
 	if err != nil {
 		return nil, err
@@ -716,7 +719,7 @@ func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode 
 	switch {
 	case u.Host == allowedUpstreamHost:
 		next, err := parseUpstreamURL(http.MethodGet, u, false, action == actionReleaseDownload, action == actionArchiveDownload, action == actionRawDownload, false, false)
-		if err != nil || next.Action != action {
+		if err != nil || next.Action != action || !policy.allow(next.Owner, next.Repo) {
 			return nil, errUnsupportedRedirect
 		}
 		nextURL = next.UpstreamURL
@@ -734,8 +737,8 @@ func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode 
 		if u.RawQuery != "" {
 			return nil, errUnsupportedRedirect
 		}
-		_, _, rawPath, ok := parseRawHostPath(u)
-		if !ok {
+		owner, repo, rawPath, ok := parseRawHostPath(u)
+		if !ok || !policy.allow(owner, repo) {
 			return nil, errUnsupportedRedirect
 		}
 		nextURL = &url.URL{

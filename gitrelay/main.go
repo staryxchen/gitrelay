@@ -55,7 +55,9 @@ Environment:
   ENABLE_RAW_DOWNLOAD      Allow public GitHub raw file downloads (default false; true or false)
   ENABLE_LFS               Allow read-only Git LFS batch and object downloads (default false; true or false)
   ENABLE_RELEASE_METADATA  Allow public read-only GitHub release and tag metadata API (default false; true or false)
-  ENABLE_LANDING_PAGE      Serve plain-text usage guide on GET / (default true; true or false)`
+  ENABLE_LANDING_PAGE      Serve plain-text usage guide on GET / (default true; true or false)
+  ALLOWED_REPOS            Optional comma-separated repository allowlist (owner/* or owner/repo; default empty)
+  BLOCKED_REPOS            Optional comma-separated repository blocklist (owner/* or owner/repo; overrides ALLOWED_REPOS)`
 
 type buildInfo struct {
 	Version   string
@@ -261,7 +263,7 @@ func run(log *slog.Logger, info buildInfo) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	log.Info("service started", "listen", c.Listen, "version", info.Version, "commit", info.Commit, "built", info.BuildTime, "auth_passthrough", c.AuthPassthrough, "push_enabled", c.EnablePush, "release_download_enabled", c.EnableReleaseDownload, "archive_download_enabled", c.EnableArchiveDownload, "raw_download_enabled", c.EnableRawDownload, "lfs_enabled", c.EnableLFS, "release_metadata_enabled", c.EnableReleaseMetadata, "landing_page_enabled", c.EnableLandingPage)
+	log.Info("service started", "listen", c.Listen, "version", info.Version, "commit", info.Commit, "built", info.BuildTime, "auth_passthrough", c.AuthPassthrough, "push_enabled", c.EnablePush, "release_download_enabled", c.EnableReleaseDownload, "archive_download_enabled", c.EnableArchiveDownload, "raw_download_enabled", c.EnableRawDownload, "lfs_enabled", c.EnableLFS, "release_metadata_enabled", c.EnableReleaseMetadata, "landing_page_enabled", c.EnableLandingPage, "repo_allowlist_enabled", c.RepoPolicy.hasAllowlist(), "repo_blocklist_enabled", c.RepoPolicy.hasBlocklist())
 	select {
 	case err := <-done:
 		return err

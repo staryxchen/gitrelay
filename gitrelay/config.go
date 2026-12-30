@@ -12,6 +12,81 @@ import (
 
 const defaultListenAddr = "127.0.0.1:8080"
 
+type repoPolicy struct {
+	allowedOwners map[string]struct{}
+	allowedRepos  map[string]struct{}
+	blockedOwners map[string]struct{}
+	blockedRepos  map[string]struct{}
+}
+
+func (p repoPolicy) hasAllowlist() bool {
+	return len(p.allowedOwners) > 0 || len(p.allowedRepos) > 0
+}
+
+func (p repoPolicy) hasBlocklist() bool {
+	return len(p.blockedOwners) > 0 || len(p.blockedRepos) > 0
+}
+
+func (p repoPolicy) allow(owner, repo string) bool {
+	if !p.hasAllowlist() && !p.hasBlocklist() {
+		return true
+	}
+	lowerOwner := strings.ToLower(owner)
+	lowerRepoName := strings.TrimSuffix(strings.ToLower(repo), ".git")
+	lowerRepo := lowerOwner + "/" + lowerRepoName
+	if _, blocked := p.blockedOwners[lowerOwner]; blocked {
+		return false
+	}
+	if _, blocked := p.blockedRepos[lowerRepo]; blocked {
+		return false
+	}
+	if p.hasAllowlist() {
+		if _, ok := p.allowedOwners[lowerOwner]; ok {
+			return true
+		}
+		if _, ok := p.allowedRepos[lowerRepo]; ok {
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+func parseRepoRules(envName, raw string) (map[string]struct{}, map[string]struct{}, error) {
+	var owners, repos map[string]struct{}
+	for segment := range strings.SplitSeq(raw, ",") {
+		entry := strings.TrimSpace(segment)
+		if entry == "" {
+			continue
+		}
+		owner, repo, ok := strings.Cut(entry, "/")
+		if !ok || strings.Contains(repo, "/") {
+			return nil, nil, fmt.Errorf("%s contains invalid rule %q: expected owner/repo or owner/*", envName, entry)
+		}
+		owner = strings.ToLower(owner)
+		repo = strings.ToLower(repo)
+		if !isValidOwner(owner) {
+			return nil, nil, fmt.Errorf("%s contains invalid owner in rule %q: expected owner/repo or owner/*", envName, entry)
+		}
+		if repo == "*" {
+			if owners == nil {
+				owners = make(map[string]struct{})
+			}
+			owners[owner] = struct{}{}
+			continue
+		}
+		repo = strings.TrimSuffix(repo, ".git")
+		if !isValidRepo(repo) || repo == "." || repo == ".." || strings.HasSuffix(repo, ".git") {
+			return nil, nil, fmt.Errorf("%s contains invalid repository in rule %q: expected owner/repo or owner/*", envName, entry)
+		}
+		if repos == nil {
+			repos = make(map[string]struct{})
+		}
+		repos[owner+"/"+repo] = struct{}{}
+	}
+	return owners, repos, nil
+}
+
 type config struct {
 	Listen                string
 	Concurrency           int
@@ -27,6 +102,7 @@ type config struct {
 	EnableLFS             bool
 	EnableReleaseMetadata bool
 	EnableLandingPage     bool
+	RepoPolicy            repoPolicy
 }
 
 func loadConfig() (config, error) {
@@ -95,6 +171,13 @@ func loadConfig() (config, error) {
 	}
 	if c.EnablePush && !c.AuthPassthrough {
 		return c, errors.New("ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true")
+	}
+	var err error
+	if c.RepoPolicy.allowedOwners, c.RepoPolicy.allowedRepos, err = parseRepoRules("ALLOWED_REPOS", os.Getenv("ALLOWED_REPOS")); err != nil {
+		return c, err
+	}
+	if c.RepoPolicy.blockedOwners, c.RepoPolicy.blockedRepos, err = parseRepoRules("BLOCKED_REPOS", os.Getenv("BLOCKED_REPOS")); err != nil {
+		return c, err
 	}
 	return c, nil
 }
