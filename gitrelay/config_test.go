@@ -9,7 +9,7 @@ func cleanConfigEnv(t *testing.T) {
 	t.Helper()
 	for _, name := range []string{
 		"LISTEN_ADDR", "MAX_CONCURRENT", "REQUESTS_PER_SECOND", "REQUEST_BURST", "GIT_REQUEST_MAX_BYTES",
-		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH", "ENABLE_RELEASE_DOWNLOAD", "ENABLE_ARCHIVE_DOWNLOAD", "ENABLE_LFS", "ENABLE_RELEASE_METADATA", "ENABLE_LANDING_PAGE", "ALLOWED_REPOS", "BLOCKED_REPOS",
+		"GIT_PUSH_MAX_BYTES", "ENABLE_AUTH_PASSTHROUGH", "ENABLE_PUSH", "ENABLE_RELEASE_DOWNLOAD", "ENABLE_ARCHIVE_DOWNLOAD", "ENABLE_RAW_DOWNLOAD", "ENABLE_LFS", "ENABLE_RELEASE_METADATA", "ENABLE_LANDING_PAGE", "ALLOWED_REPOS", "BLOCKED_REPOS",
 	} {
 		old, present := os.LookupEnv(name)
 		os.Unsetenv(name)
@@ -43,6 +43,9 @@ func TestConfigurationValidation(t *testing.T) {
 	}
 	if c.EnableArchiveDownload {
 		t.Fatal("default EnableArchiveDownload = true, want false")
+	}
+	if c.EnableRawDownload {
+		t.Fatal("default EnableRawDownload = true, want false")
 	}
 	if c.EnableLFS {
 		t.Fatal("default EnableLFS = true, want false")
@@ -95,6 +98,9 @@ func TestConfigurationValidation(t *testing.T) {
 		{"ENABLE_ARCHIVE_DOWNLOAD", ""},
 		{"ENABLE_ARCHIVE_DOWNLOAD", "yes"},
 		{"ENABLE_ARCHIVE_DOWNLOAD", "2"},
+		{"ENABLE_RAW_DOWNLOAD", ""},
+		{"ENABLE_RAW_DOWNLOAD", "yes"},
+		{"ENABLE_RAW_DOWNLOAD", "2"},
 		{"ENABLE_LFS", ""},
 		{"ENABLE_LFS", "yes"},
 		{"ENABLE_LFS", "2"},
@@ -163,6 +169,13 @@ func TestConfigurationValidation(t *testing.T) {
 		got, err := loadConfig()
 		if err != nil || got.EnableArchiveDownload != (value == "true" || value == "1") {
 			t.Fatalf("ENABLE_ARCHIVE_DOWNLOAD=%q err=%v EnableArchiveDownload=%v", value, err, got.EnableArchiveDownload)
+		}
+	}
+	for _, value := range []string{"true", "false", "1", "0"} {
+		t.Setenv("ENABLE_RAW_DOWNLOAD", value)
+		got, err := loadConfig()
+		if err != nil || got.EnableRawDownload != (value == "true" || value == "1") {
+			t.Fatalf("ENABLE_RAW_DOWNLOAD=%q err=%v EnableRawDownload=%v", value, err, got.EnableRawDownload)
 		}
 	}
 	for _, value := range []string{"true", "false", "1", "0"} {

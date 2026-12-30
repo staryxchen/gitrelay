@@ -6,7 +6,7 @@
 
 ## ADR-1 仅做 Git Smart HTTP 中继，不做通用代理与文件镜像
 
-- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、Git LFS、`api.github.com`、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开；公开 GitHub Archive 源码包流式下载由 ADR-11 单独打开；只读 Git LFS 代理（batch 元数据与白名单对象存储流式下载）由 ADR-12 单独打开；公开只读 GitHub Release/Tag 元数据 API 代理（`ENABLE_RELEASE_METADATA`，`api.github.com` 严格白名单路径）由 ADR-13 单独打开。
+- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、Raw 文件、Git LFS、`api.github.com`、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开；公开 GitHub Archive 源码包流式下载由 ADR-11 单独打开；只读 Git LFS 代理（batch 元数据与白名单对象存储流式下载）由 ADR-12 单独打开；公开只读 GitHub Release/Tag 元数据 API 代理（`ENABLE_RELEASE_METADATA`，`api.github.com` 严格白名单路径）由 ADR-13 单独打开；公开 GitHub Raw 文件流式下载（`ENABLE_RAW_DOWNLOAD`，`raw.githubusercontent.com` 与 `github.com/<owner>/<repo>/raw/...`）由 ADR-15 单独打开。
 - **原因与取舍**：支持任意下载或 `CONNECT` 会立刻把个人小服务变成开放代理或高带宽大文件镜像，既放大 SSRF、滥用和滥发流量风险，也容易把低配 VPS 带宽和内存打满。把协议面收窄到 Git Smart HTTP，使目标解析、请求体校验和内容类型约束都可以精确白名单化。
 - **接受的代价**：无法直接用同一服务加速 `curl` 下载 GitHub Release 二进制或 Raw 脚本。
 - **重估条件**：已通过 ADR-12 完成只读 Git LFS 代理的域名白名单、大小上限与凭据隔离设计；若未来需要支持 Git LFS 上传（`PUT` 对象存储）或第三方自建 LFS 服务器，仍需单独评估上传限流、超时与主机边界。
@@ -120,12 +120,23 @@
 - **接受的代价**：根路径仅提供纯文本说明，不提供交互式网页表单或动态输入拼接；若希望保持历史 `400` 行为，需显式设置 `ENABLE_LANDING_PAGE=false`。
 - **重估条件**：若未来需要在独立管理面板中提供交互式配置能力，应与无状态转发进程解耦并单独设计鉴权边界，不在 `gitrelay` 内引入 HTML 渲染或前端资源。
 
-## ADR-15 通过环境变量配置启动期仓库白名单与黑名单（`ALLOWED_REPOS` / `BLOCKED_REPOS`）
+## ADR-15 可选开启公开 GitHub Raw 文件流式下载加速
+
+- **决策**：默认关闭 `ENABLE_RAW_DOWNLOAD=false`（独立于 `ENABLE_RELEASE_DOWNLOAD`、`ENABLE_ARCHIVE_DOWNLOAD`、`ENABLE_LFS`、`ENABLE_RELEASE_METADATA` 与 `ENABLE_AUTH_PASSTHROUGH`）。关闭时，对结构合法的 `raw.githubusercontent.com` 与 `github.com/<owner>/<repo>/raw/...` 的 `GET` 请求返回 `403 Forbidden`（`raw downloads are disabled on this relay`）并记录 `error_kind="feature_disabled"`，对非法路径或携带查询参数的请求返回 `400 Bad Request`（`error_kind="invalid_target"`），`HEAD` 请求仍在限流和并发槽之前返回 `405 Method Not Allowed`，且 `guardedDial` 继续阻断 `raw.githubusercontent.com:443`，保持默认部署的主机白名单、方法白名单与攻击面零变化。仅当显式开启 `ENABLE_RAW_DOWNLOAD=true` 时：
+  - **路径与方法白名单**：放行无查询字符串、无请求体的 `GET` 与 `HEAD` 请求访问两种公开 Raw URL 形式：`https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path...>`（至少 4 段）与 `https://github.com/<owner>/<repo>/raw/<ref>/<path...>`（至少 5 段），兼容 `/https://...`、`/https:/...` 与裸主机前缀。全部路径段均经 `decodePathSegment` 校验，拒绝 `<repo>` 带 `.git` 后缀、空段、`.`、`..`、控制字符、百分号编码斜杠、反斜杠、多重编码穿越、用户信息、片段与显式端口，并将路径严格限制在最多 32 段且规范化总长不超过 1024 字节。明确不放行 `github.com/.../blob/...` HTML 页面。开启后顶层方法白名单扩展为 `GET, HEAD, POST`，但仅对已开启的公开下载或元数据路由放行 `HEAD`，`/healthz`、`/metrics` 与所有 Git Smart HTTP 路径的 `HEAD` 仍在限流和并发槽之前返回 `405`。
+  - **拨号与重定向隔离**：`isAllowedDialHost` 与 `guardedDial` 仅在 `ENABLE_RAW_DOWNLOAD=true` 时额外允许 `raw.githubusercontent.com:443`，每跳均执行完整 DNS 解析与公网 IP 固定拨号（与 Release、Archive、LFS、Metadata 开关严格隔离）。复用 `doPublicDownloadRequest` 在服务端循环跟随最多 2 跳 `301`/`302`/`307`/`308` 重定向：每跳经 `parseDownloadRedirectTarget` 校验，主机白名单严格隔离为 `{github.com, raw.githubusercontent.com}`，要求 `https` 协议、空查询字符串、无用户信息与显式端口；跳向 `github.com` 时须通过 `actionRawDownload` 路径校验，跳向 `raw.githubusercontent.com` 时须通过 `parseRawHostPath` 校验（沿用首跳的 4–32 段、1024 字节上限、`owner`/`repo` 合法性与非 `.git` 后缀约束）并由规范化路径重建目标 URL；非白名单主机、带查询参数、自环或超过 2 跳均直接返回 `502 Bad Gateway`。
+  - **零凭据隔离与无状态流式转发（遵守 ADR-3、ADR-5）**：无论 `ENABLE_AUTH_PASSTHROUGH` 是否开启，首跳与后续跳转均以 `allowAuth=false` 严格剥离 `Authorization` 与 `Cookie`，响应省略 `WWW-Authenticate` 与 `Set-Cookie`，透传 `Range`/`If-Range` 请求头及 `Accept-Ranges`/`Content-Range`/`Content-Disposition`/`ETag`/`Last-Modified` 响应头，复用现有 32 KiB `copyBufPool` 零落盘流式写出，并共享现有 `MAX_CONCURRENT` 并发槽与全局令牌桶限流。
+  - **O(1) 轻量观测（遵守 ADR-7）**：启动日志记录 `raw_download_enabled`；`/metrics` 新增固定 `atomic.Int64` 标量 `gitrelay_raw_downloads_total`；请求日志仅记录 `action="raw_download"` 与 `repo`，严禁输出文件路径、`<ref>`、`Location` 或查询参数。
+- **原因与取舍**：在受限网络环境中，服务器初始化脚本与容器构建高频使用 `curl` 从 `raw.githubusercontent.com` 或 `github.com/<owner>/<repo>/raw/...` 拉取单个脚本或配置文件。通过默认关闭的独立开关、隔离的 2 跳服务端重定向跟随与零凭据流式转发，在不影响默认安全边界的前提下，避免客户端为了单个文件执行整库 `git clone` 或额外维护第二套代理。
+- **接受的代价**：不支持私有仓库 Raw 文件下载（不转发 `Authorization` 或带签名令牌的查询参数）；不支持 `github.com/.../blob/...` 网页路径自动改写；Raw 文件下载与 Git Smart HTTP 共享全局 `MAX_CONCURRENT` 与令牌桶配额。
+- **重估条件**：若未来确需支持私有仓库 Raw 文件拉取，需单独评估 `raw.githubusercontent.com` 短期签名令牌与凭据隔离模型，不复用公开零凭据通道。
+
+## ADR-16 通过环境变量配置启动期仓库白名单与黑名单（`ALLOWED_REPOS` / `BLOCKED_REPOS`）
 
 - **决策**：新增可选环境变量 `ALLOWED_REPOS` 与 `BLOCKED_REPOS`（默认均为空，未配置时放行全部语法合法的 GitHub 仓库，保持零破坏性兼容）。规则以逗号分隔，忽略前后空白与空段，仅接受精确仓库规则（`owner/repo`）与组织通配规则（`owner/*`）：启动时统一规范化为小写并去除仓库名末尾可选的单个 `.git` 后缀，随后沿用 `isValidOwner` 与 `isValidRepo` 严格校验语法；任何畸形规则、非法字符、`*/*` 或部分通配（如 `org/app-*`）均在绑定回环监听端口前直接失败退出。解析后的规则编译为不可变的小写 O(1) 哈希表（`allowedOwners`、`allowedRepos`、`blockedOwners`、`blockedRepos`），并在 `ServeHTTP` 完成 `parseTarget` 后、递增各路由上游计数器及读取请求体前完成策略判定：
   - **拒绝优先（deny-overrides-allow）**：命中 `BLOCKED_REPOS` 的仓库一律拒绝；当 `ALLOWED_REPOS` 非空时，未命中 `ALLOWED_REPOS` 的仓库一律拒绝。
   - **统一拒绝响应与观测**：被策略拦截的请求在拨号上游前经 `writeTargetError` 返回 HTTP `403 Forbidden`（`POST /info/lfs/objects/batch` 返回 `application/vnd.git-lfs+json` 错误体 `{"message":"repository not allowed"}`，其余路由返回纯文本 `repository not allowed`），结构化日志记录 `error_kind="repo_not_allowed"`（不记录原始 URL、查询参数、`Authorization` 或 `Cookie`），`/metrics` 新增 O(1) 标量计数器 `gitrelay_rejected_repo_policy_total`（不引入按组织或仓库展开的高基数标签）。
-  - **重定向目标同源校验与边界说明**：`parseRedirectTarget`（Git Smart HTTP `info/refs` 改写）与 `parseDownloadRedirectTarget`（Release / Archive 服务端跟随）在重定向目标指向 `github.com` 时执行相同的仓库策略校验；若上游仓库改名或转移至策略外的仓库，立即返回 `502 Bad Gateway`（`error_kind="upstream_redirect"`）且不泄露或跟随被禁止的目标。需要注意：`actionLFSObjectDownload` 对应的对象存储 URL 不包含 `owner/repo`，因此仓库策略在 `POST /info/lfs/objects/batch` 阶段生效；此外，Release/Archive 重定向至 `codeload.github.com` 或对象存储主机（`release-assets.githubusercontent.com` / `objects.githubusercontent.com`）的下载跳不再按仓库策略重新评估（已在初始请求及 `github.com` 跳转阶段完成校验）。
+  - **重定向目标同源校验与边界说明**：`parseRedirectTarget`（Git Smart HTTP `info/refs` 改写）与 `parseDownloadRedirectTarget`（Release / Archive / Raw 服务端跟随）在重定向目标指向 `github.com` 或 `raw.githubusercontent.com` 时执行相同的仓库策略校验；若上游仓库改名或转移至策略外的仓库，立即返回 `502 Bad Gateway`（`error_kind="upstream_redirect"`）且不泄露或跟随被禁止的目标。需要注意：`actionLFSObjectDownload` 对应的对象存储 URL 不包含 `owner/repo`，因此仓库策略在 `POST /info/lfs/objects/batch` 阶段生效；此外，Release/Archive 重定向至 `codeload.github.com` 或对象存储主机（`release-assets.githubusercontent.com` / `objects.githubusercontent.com`）的下载跳不再按仓库策略重新评估（已在初始请求及 `github.com` 跳转阶段完成校验）。
 - **原因与取舍**：在多人共享或 CI 专用 VPS 中，前置反代仅能按源 IP/mTLS 限制接入方，无法把转发范围收敛到指定组织或仓库。通过无依赖的启动期环境变量与 O(1) 静态映射实现仓库级访问控制，既防止非预期仓库消耗出口带宽，又不引入正则 ReDoS 风险、外部状态或运行期锁竞争。
 - **接受的代价**：不支持正则表达式、部分前缀通配（如 `org/app-*`）与免重启热更新；调整策略需更新环境文件并重启 `gitrelay`（`systemctl restart gitrelay`）。
 - **重估条件**：若未来需要在超大规模多租户场景下支持动态策略热更新或按用户差异化配额，应单独评估外部控制面，而不在无状态转发路径中引入正则或动态高基数指标。

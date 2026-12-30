@@ -55,7 +55,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 			t.Fatalf("dialed unresolved host: %s", addr)
 		}
 		return nil, errors.New("test connection")
-	}, false, false, false, false)
+	}, false, false, false, false, false)
 	dial(t.Context(), "tcp", "github.com:443")
 	if called != 1 {
 		t.Fatal("dial not attempted")
@@ -65,7 +65,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 		{netip.MustParseAddr("140.82.112.3"), netip.MustParseAddr("10.0.0.1")},
 	} {
 		dial = guardedDial(staticLookup(ips...),
-			func(context.Context, string, string) (net.Conn, error) { t.Fatal("unsafe dial"); return nil, nil }, false, false, false, false)
+			func(context.Context, string, string) (net.Conn, error) { t.Fatal("unsafe dial"); return nil, nil }, false, false, false, false, false)
 		if _, err := dial(t.Context(), "tcp", "github.com:443"); err == nil {
 			t.Fatal("unsafe DNS accepted")
 		}
@@ -91,7 +91,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 	dial = guardedDial(staticLookup(netip.MustParseAddr("140.82.112.3"), netip.MustParseAddr("140.82.113.4")), func(_ context.Context, _, addr string) (net.Conn, error) {
 		dialed = append(dialed, addr)
 		return first, nil
-	}, false, false, false, false)
+	}, false, false, false, false, false)
 	conn, err := dial(t.Context(), "tcp", "github.com:443")
 	if err != nil || conn != first || len(dialed) != 1 || dialed[0] != "140.82.112.3:443" {
 		t.Fatalf("conn=%v err=%v dialed=%v", conn, err, dialed)
@@ -101,7 +101,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 	}, func(context.Context, string, string) (net.Conn, error) {
 		t.Fatal("dialed after dns error")
 		return nil, nil
-	}, false, false, false, false)
+	}, false, false, false, false, false)
 	if _, err := dial(t.Context(), "tcp", "github.com:443"); err == nil || err.Error() != "dns down" {
 		t.Fatalf("err=%v", err)
 	}
@@ -110,6 +110,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 		name                 string
 		allowRelease         bool
 		allowArchive         bool
+		allowRaw             bool
 		allowLFS             bool
 		allowReleaseMetadata bool
 		ip                   netip.Addr
@@ -144,8 +145,26 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 			},
 			disallowedHosts: []string{
 				"release-assets.githubusercontent.com:443",
+				"raw.githubusercontent.com:443",
 				"codeload.github.com:80",
 			},
+		},
+		{
+			name:     "raw",
+			allowRaw: true,
+			ip:       netip.MustParseAddr("185.199.108.133"),
+			allowedHosts: []string{
+				"github.com:443",
+				"raw.githubusercontent.com:443",
+			},
+			disallowedHosts: []string{
+				"release-assets.githubusercontent.com:443",
+				"objects.githubusercontent.com:443",
+				"codeload.github.com:443",
+				"api.github.com:443",
+				"raw.githubusercontent.com:80",
+			},
+			privateHost: "raw.githubusercontent.com:443",
 		},
 		{
 			name:     "lfs",
@@ -195,7 +214,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 					t.Fatalf("dialed unexpected addr: %s", addr)
 				}
 				return first, nil
-			}, tc.allowRelease, tc.allowArchive, tc.allowLFS, tc.allowReleaseMetadata)
+			}, tc.allowRelease, tc.allowArchive, tc.allowRaw, tc.allowLFS, tc.allowReleaseMetadata)
 			for _, host := range tc.allowedHosts {
 				conn, err := featureDial(t.Context(), "tcp", host)
 				if err != nil || conn != first {
@@ -211,7 +230,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 				privateDial := guardedDial(staticLookup(netip.MustParseAddr("10.0.0.1")), func(context.Context, string, string) (net.Conn, error) {
 					t.Fatalf("unsafe private %s dial", tc.name)
 					return nil, nil
-				}, tc.allowRelease, tc.allowArchive, tc.allowLFS, tc.allowReleaseMetadata)
+				}, tc.allowRelease, tc.allowArchive, tc.allowRaw, tc.allowLFS, tc.allowReleaseMetadata)
 				if _, err := privateDial(t.Context(), "tcp", tc.privateHost); err == nil {
 					t.Fatalf("private IP for %s accepted", tc.privateHost)
 				}
@@ -221,7 +240,7 @@ func TestGuardedDialPinsDNS(t *testing.T) {
 }
 
 func TestNewUpstreamClient(t *testing.T) {
-	client := newUpstreamClient(4, false, false, false, false)
+	client := newUpstreamClient(4, false, false, false, false, false)
 	if err := client.CheckRedirect(nil, nil); err != http.ErrUseLastResponse {
 		t.Fatalf("CheckRedirect err=%v", err)
 	}
@@ -313,7 +332,7 @@ func TestGuardedDialStalledIPFailover(t *testing.T) {
 			t.Fatalf("second IP received expired context: %v", ctx.Err())
 		}
 		return first, nil
-	}, false, false, false, false)
+	}, false, false, false, false, false)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
@@ -357,7 +376,7 @@ func TestGuardedDialInterleavesFamiliesOnFailover(t *testing.T) {
 			return nil, ctx.Err()
 		}
 		return first, nil
-	}, false, false, false, false)
+	}, false, false, false, false, false)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
@@ -383,7 +402,7 @@ func TestGuardedDialStopsOnOuterContextCancel(t *testing.T) {
 			dialed = append(dialed, addr)
 			cancel()
 			return nil, context.Canceled
-		}, false, false, false, false)
+		}, false, false, false, false, false)
 
 		_, err := dial(ctx, "tcp", "github.com:443")
 		if err == nil || !strings.Contains(err.Error(), "connect upstream:") || !errors.Is(err, context.Canceled) {
@@ -401,7 +420,7 @@ func TestGuardedDialStopsOnOuterContextCancel(t *testing.T) {
 		dial := guardedDial(staticLookup(v4a, v4b), func(context.Context, string, string) (net.Conn, error) {
 			called++
 			return nil, errors.New("should not be called")
-		}, false, false, false, false)
+		}, false, false, false, false, false)
 
 		_, err := dial(ctx, "tcp", "github.com:443")
 		if called != 0 {
@@ -426,7 +445,7 @@ func TestGuardedDialAllFailWrapsError(t *testing.T) {
 			return nil, errFirst
 		}
 		return nil, errSecond
-	}, false, false, false, false)
+	}, false, false, false, false, false)
 
 	_, err := dial(t.Context(), "tcp", "github.com:443")
 	if err == nil || !strings.Contains(err.Error(), "connect upstream:") || !errors.Is(err, errSecond) {

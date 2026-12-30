@@ -51,6 +51,7 @@ type counters struct {
 	receivePack         atomic.Int64
 	releaseDownloads    atomic.Int64
 	archiveDownloads    atomic.Int64
+	rawDownloads        atomic.Int64
 	lfsBatch            atomic.Int64
 	lfsDownloads        atomic.Int64
 	releaseMetadata     atomic.Int64
@@ -446,7 +447,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, h.landingBody)
 		return
 	}
-	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableLFS, h.cfg.EnableReleaseMetadata)
+	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableRawDownload, h.cfg.EnableLFS, h.cfg.EnableReleaseMetadata)
 	if err != nil {
 		if errors.Is(err, errFeatureDisabled) {
 			errorKind = "feature_disabled"
@@ -482,6 +483,8 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.stats.releaseDownloads.Add(1)
 	case actionArchiveDownload:
 		h.stats.archiveDownloads.Add(1)
+	case actionRawDownload:
+		h.stats.rawDownloads.Add(1)
 	case actionLFSBatch:
 		h.stats.lfsBatch.Add(1)
 	case actionLFSObjectDownload:
@@ -847,6 +850,15 @@ func isLFSBatchRoute(r *http.Request) bool {
 		parts[5] == "batch"
 }
 
+func isRawDownloadRoute(escapedPath string) bool {
+	if isPublicDownloadRoute(escapedPath, "raw") {
+		return true
+	}
+	raw := normalizeUpstreamPrefix(escapedPath)
+	_, ok := cutPrefixFold(raw, "https://"+rawUpstreamHost+"/")
+	return ok
+}
+
 func isReleaseMetadataRoute(escapedPath string) bool {
 	raw := normalizeUpstreamPrefix(escapedPath)
 	rest, ok := cutPrefixFold(raw, "https://"+apiUpstreamHost+"/")
@@ -861,7 +873,7 @@ func (h *handler) checkMethod(r *http.Request) (string, bool) {
 	if r.Method == http.MethodGet || r.Method == http.MethodPost {
 		return "", false
 	}
-	if !h.cfg.EnableReleaseDownload && !h.cfg.EnableArchiveDownload && !h.cfg.EnableReleaseMetadata {
+	if !h.cfg.EnableReleaseDownload && !h.cfg.EnableArchiveDownload && !h.cfg.EnableRawDownload && !h.cfg.EnableReleaseMetadata {
 		return "GET, POST", true
 	}
 	if r.Method != http.MethodHead {
@@ -869,6 +881,7 @@ func (h *handler) checkMethod(r *http.Request) (string, bool) {
 	}
 	if (h.cfg.EnableReleaseDownload && isPublicDownloadRoute(r.URL.EscapedPath(), "releases")) ||
 		(h.cfg.EnableArchiveDownload && isPublicDownloadRoute(r.URL.EscapedPath(), "archive")) ||
+		(h.cfg.EnableRawDownload && isRawDownloadRoute(r.URL.EscapedPath())) ||
 		(h.cfg.EnableReleaseMetadata && isReleaseMetadataRoute(r.URL.EscapedPath())) {
 		return "", false
 	}
@@ -997,6 +1010,7 @@ func renderLandingPage(cfg config) string {
 	fmt.Fprintf(&b, "  push: %s\n", enabledState(cfg.EnablePush))
 	fmt.Fprintf(&b, "  release_download: %s\n", enabledState(cfg.EnableReleaseDownload))
 	fmt.Fprintf(&b, "  archive_download: %s\n", enabledState(cfg.EnableArchiveDownload))
+	fmt.Fprintf(&b, "  raw_download: %s\n", enabledState(cfg.EnableRawDownload))
 	fmt.Fprintf(&b, "  lfs: %s\n", enabledState(cfg.EnableLFS))
 	fmt.Fprintf(&b, "  release_metadata: %s\n", enabledState(cfg.EnableReleaseMetadata))
 	fmt.Fprintf(&b, "  repo_allowlist: %s\n", enabledState(cfg.RepoPolicy.hasAllowlist()))
@@ -1009,6 +1023,10 @@ func renderLandingPage(cfg config) string {
 	}
 	if cfg.EnableArchiveDownload {
 		b.WriteString("  archive_download: https://<relay>/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)\n")
+	}
+	if cfg.EnableRawDownload {
+		b.WriteString("  raw_download: https://<relay>/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>\n")
+		b.WriteString("  raw_github: https://<relay>/https://github.com/<owner>/<repo>/raw/<ref>/<path>\n")
 	}
 	if cfg.EnableLFS {
 		b.WriteString("  lfs_batch: POST https://<relay>/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)\n")
@@ -1025,9 +1043,11 @@ func renderLandingPage(cfg config) string {
 	b.WriteString("  git_instead_of: git config --global url.\"https://relay.example.com/https://github.com/\".insteadOf \"https://github.com/\"\n")
 	b.WriteString("\nunsupported:\n")
 	b.WriteString("  - GitHub web pages (HTML)\n")
-	b.WriteString("  - raw.githubusercontent.com\n")
+	if !cfg.EnableRawDownload {
+		b.WriteString("  - raw.githubusercontent.com\n")
+	}
 	b.WriteString("  - Git LFS uploads and non-GitHub LFS servers\n")
-	b.WriteString("  - Private repository release assets, archive downloads, and release/tag metadata\n")
+	b.WriteString("  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata\n")
 	b.WriteString("  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts\n")
 	return b.String()
 }
@@ -1046,6 +1066,7 @@ func (h *handler) metrics(w http.ResponseWriter) {
 		{"receive_pack_total", "counter", h.stats.receivePack.Load()},
 		{"release_downloads_total", "counter", h.stats.releaseDownloads.Load()},
 		{"archive_downloads_total", "counter", h.stats.archiveDownloads.Load()},
+		{"raw_downloads_total", "counter", h.stats.rawDownloads.Load()},
 		{"lfs_batch_total", "counter", h.stats.lfsBatch.Load()},
 		{"lfs_downloads_total", "counter", h.stats.lfsDownloads.Load()},
 		{"release_metadata_requests_total", "counter", h.stats.releaseMetadata.Load()},
