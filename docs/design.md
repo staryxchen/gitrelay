@@ -6,7 +6,7 @@
 
 ## ADR-1 仅做 Git Smart HTTP 中继，不做通用代理与文件镜像
 
-- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、Git LFS、`api.github.com`、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开；公开 GitHub Archive 源码包流式下载由 ADR-11 单独打开；只读 Git LFS 代理（batch 元数据与白名单对象存储流式下载）由 ADR-12 单独打开；公开只读 GitHub Release/Tag 元数据 API 代理（`ENABLE_RELEASE_METADATA`，`api.github.com` 严格白名单路径）由 ADR-13 单独打开。
+- **决策**：默认仅转发校验通过的 `https://github.com/<owner>/<repo>.git` Git Smart HTTP 端点，明确拒绝 HTTP `CONNECT`、Release 附件、Archive 源码包、Raw 文件、Git LFS、`api.github.com`、`raw.githubusercontent.com` 与网页浏览。默认只放行 `git-upload-pack`。`git-receive-pack` 由 ADR-9 单独打开，不扩大主机白名单；公开 GitHub Release 资产流式下载由 ADR-10 单独打开；公开 GitHub Archive 源码包流式下载由 ADR-11 单独打开；只读 Git LFS 代理（batch 元数据与白名单对象存储流式下载）由 ADR-12 单独打开；公开只读 GitHub Release/Tag 元数据 API 代理（`ENABLE_RELEASE_METADATA`，`api.github.com` 严格白名单路径）由 ADR-13 单独打开；公开 GitHub Raw 文件流式下载（`ENABLE_RAW_DOWNLOAD`，`raw.githubusercontent.com` 与 `github.com/<owner>/<repo>/raw/...`）由 ADR-15 单独打开。
 - **原因与取舍**：支持任意下载或 `CONNECT` 会立刻把个人小服务变成开放代理或高带宽大文件镜像，既放大 SSRF、滥用和滥发流量风险，也容易把低配 VPS 带宽和内存打满。把协议面收窄到 Git Smart HTTP，使目标解析、请求体校验和内容类型约束都可以精确白名单化。
 - **接受的代价**：无法直接用同一服务加速 `curl` 下载 GitHub Release 二进制或 Raw 脚本。
 - **重估条件**：已通过 ADR-12 完成只读 Git LFS 代理的域名白名单、大小上限与凭据隔离设计；若未来需要支持 Git LFS 上传（`PUT` 对象存储）或第三方自建 LFS 服务器，仍需单独评估上传限流、超时与主机边界。
@@ -119,6 +119,17 @@
 - **原因与取舍**：白名单客户端或自动化 Agent 首次访问根路径时，原本只能收到 `400 invalid upstream URL`，无法一次请求得知中继当前开启的能力与可用路由格式。采用零依赖、预渲染纯文本而非 HTML 页面，既满足 Agent 与人类可读性，又维持严格 CSP 沙箱与极低内存开销；跳过 `h.slots` 避免本地纯内存响应与上游网络请求互相挤占并发配额。
 - **接受的代价**：根路径仅提供纯文本说明，不提供交互式网页表单或动态输入拼接；若希望保持历史 `400` 行为，需显式设置 `ENABLE_LANDING_PAGE=false`。
 - **重估条件**：若未来需要在独立管理面板中提供交互式配置能力，应与无状态转发进程解耦并单独设计鉴权边界，不在 `gitrelay` 内引入 HTML 渲染或前端资源。
+
+## ADR-15 可选开启公开 GitHub Raw 文件流式下载加速
+
+- **决策**：默认关闭 `ENABLE_RAW_DOWNLOAD=false`（独立于 `ENABLE_RELEASE_DOWNLOAD`、`ENABLE_ARCHIVE_DOWNLOAD`、`ENABLE_LFS`、`ENABLE_RELEASE_METADATA` 与 `ENABLE_AUTH_PASSTHROUGH`）。关闭时，对 `raw.githubusercontent.com` 与 `github.com/<owner>/<repo>/raw/...` 的 `GET` 请求均返回 `400 Bad Request`，`HEAD` 请求仍在限流和并发槽之前返回 `405 Method Not Allowed`，且 `guardedDial` 继续阻断 `raw.githubusercontent.com:443`，保持默认部署的主机白名单、方法白名单与攻击面零变化。仅当显式开启 `ENABLE_RAW_DOWNLOAD=true` 时：
+  - **路径与方法白名单**：放行无查询字符串、无请求体的 `GET` 与 `HEAD` 请求访问两种公开 Raw URL 形式：`https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path...>`（至少 4 段）与 `https://github.com/<owner>/<repo>/raw/<ref>/<path...>`（至少 5 段），兼容 `/https://...`、`/https:/...` 与裸主机前缀。全部路径段均经 `decodePathSegment` 校验，拒绝 `<repo>` 带 `.git` 后缀、空段、`.`、`..`、控制字符、百分号编码斜杠、反斜杠、多重编码穿越、用户信息、片段与显式端口，并将路径严格限制在最多 32 段且规范化总长不超过 1024 字节。明确不放行 `github.com/.../blob/...` HTML 页面。开启后顶层方法白名单扩展为 `GET, HEAD, POST`，但仅对已开启的公开下载或元数据路由放行 `HEAD`，`/healthz`、`/metrics` 与所有 Git Smart HTTP 路径的 `HEAD` 仍在限流和并发槽之前返回 `405`。
+  - **拨号与重定向隔离**：`isAllowedDialHost` 与 `guardedDial` 仅在 `ENABLE_RAW_DOWNLOAD=true` 时额外允许 `raw.githubusercontent.com:443`，每跳均执行完整 DNS 解析与公网 IP 固定拨号（与 Release、Archive、LFS、Metadata 开关严格隔离）。复用 `doPublicDownloadRequest` 在服务端循环跟随最多 2 跳 `301`/`302`/`307`/`308` 重定向：每跳经 `parseDownloadRedirectTarget` 校验，主机白名单严格隔离为 `{github.com, raw.githubusercontent.com}`，要求 `https` 协议、空查询字符串、无用户信息与显式端口、且通过 `hasSafeAssetPath`（跳向 `github.com` 时还须通过 `actionRawDownload` 路径校验）；非白名单主机、带查询参数、自环或超过 2 跳均直接返回 `502 Bad Gateway`。
+  - **零凭据隔离与无状态流式转发（遵守 ADR-3、ADR-5）**：无论 `ENABLE_AUTH_PASSTHROUGH` 是否开启，首跳与后续跳转均以 `allowAuth=false` 严格剥离 `Authorization` 与 `Cookie`，响应省略 `WWW-Authenticate` 与 `Set-Cookie`，透传 `Range`/`If-Range` 请求头及 `Accept-Ranges`/`Content-Range`/`Content-Disposition`/`ETag`/`Last-Modified` 响应头，复用现有 32 KiB `copyBufPool` 零落盘流式写出，并共享现有 `MAX_CONCURRENT` 并发槽与全局令牌桶限流。
+  - **O(1) 轻量观测（遵守 ADR-7）**：启动日志记录 `raw_download_enabled`；`/metrics` 新增固定 `atomic.Int64` 标量 `gitrelay_raw_downloads_total`；请求日志仅记录 `action="raw_download"` 与 `repo`，严禁输出文件路径、`<ref>`、`Location` 或查询参数。
+- **原因与取舍**：在受限网络环境中，服务器初始化脚本与容器构建高频使用 `curl` 从 `raw.githubusercontent.com` 或 `github.com/<owner>/<repo>/raw/...` 拉取单个脚本或配置文件。通过默认关闭的独立开关、隔离的 2 跳服务端重定向跟随与零凭据流式转发，在不影响默认安全边界的前提下，避免客户端为了单个文件执行整库 `git clone` 或额外维护第二套代理。
+- **接受的代价**：不支持私有仓库 Raw 文件下载（不转发 `Authorization` 或带签名令牌的查询参数）；不支持 `github.com/.../blob/...` 网页路径自动改写；Raw 文件下载与 Git Smart HTTP 共享全局 `MAX_CONCURRENT` 与令牌桶配额。
+- **重估条件**：若未来确需支持私有仓库 Raw 文件拉取，需单独评估 `raw.githubusercontent.com` 短期签名令牌与凭据隔离模型，不复用公开零凭据通道。
 
 
 

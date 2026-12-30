@@ -295,7 +295,7 @@ func TestParseTargetBoundaries(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush, tt.allowRelease, false, false, false)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush, tt.allowRelease, false, false, false, false)
 			if (err == nil) != tt.ok {
 				t.Fatalf("push=%v release=%v target=%+v err=%v", tt.allowPush, tt.allowRelease, got, err)
 			}
@@ -308,11 +308,11 @@ func TestParseTargetBoundaries(t *testing.T) {
 			}
 		})
 	}
-	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false, false, false, false)
+	_, err := parseTarget(http.MethodGet, "/https://github.com/o/r.git/info/refs\n", "service=git-upload-pack", false, false, false, false, false, false)
 	if err == nil || err.Error() != "invalid upstream URL: expected an https://github.com URL" {
 		t.Fatalf("newline path err=%v", err)
 	}
-	_, err = parseTarget(http.MethodGet, "//github.com/o/r.git/info/refs", "service=git-upload-pack", false, false, false, false, false)
+	_, err = parseTarget(http.MethodGet, "//github.com/o/r.git/info/refs", "service=git-upload-pack", false, false, false, false, false, false)
 	if err == nil || err.Error() != "invalid upstream URL scheme: only https://github.com URLs are supported" {
 		t.Fatalf("double-slash path err=%v", err)
 	}
@@ -324,7 +324,7 @@ func TestParseTargetBoundaries(t *testing.T) {
 		Host:     "GitHub.com",
 		Path:     "/o/r.git/info/refs",
 		RawQuery: "service=git-upload-pack",
-	}, false, false, false, false, false)
+	}, false, false, false, false, false, false)
 	if err != nil || direct.UpstreamURL.Scheme != "https" || direct.UpstreamURL.Host != allowedUpstreamHost {
 		t.Fatalf("direct parseUpstreamURL got=%+v err=%v", direct, err)
 	}
@@ -446,7 +446,7 @@ func TestParseTargetErrorMessages(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, tt.allowLFS, false)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, tt.allowLFS, false)
 			if err == nil {
 				t.Fatalf("expected error %q, got nil", tt.wantErr)
 			}
@@ -468,7 +468,7 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			Path:     "/o/r.git/info/refs",
 			RawQuery: "service=git-upload-pack",
 			Fragment: "secret-frag",
-		}, false, false, false, false, false)
+		}, false, false, false, false, false, false)
 		want := "upstream URL must not include a fragment; only https://github.com URLs are supported"
 		if err == nil || err.Error() != want {
 			t.Fatalf("err=%v, want %q", err, want)
@@ -506,7 +506,7 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 	for _, tt := range disabledCases {
 		t.Run("disabled_"+tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, false)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, false, false)
 			if !errors.Is(err, errFeatureDisabled) {
 				t.Fatalf("err=%v, want errors.Is(err, errFeatureDisabled)", err)
 			}
@@ -549,7 +549,7 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 	for _, tt := range malformedCases {
 		t.Run("malformed_"+tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, false)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, false, false)
 			if err == nil {
 				t.Fatal("expected error, got nil")
 			}
@@ -611,7 +611,7 @@ func TestParseArchiveTargetBoundaries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, tt.allowArchive, false, false)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, tt.allowArchive, false, false, false)
 			if (err == nil) != tt.ok {
 				t.Fatalf("allowArchive=%v got=%+v err=%v", tt.allowArchive, got, err)
 			}
@@ -622,10 +622,106 @@ func TestParseArchiveTargetBoundaries(t *testing.T) {
 	}
 }
 
+func TestParseRawTargetBoundaries(t *testing.T) {
+	exactRawHostSegs := "/https://raw.githubusercontent.com/o/r/main" + strings.Repeat("/a", maxRawPathSegments-3)
+	tooManyRawHostSegs := exactRawHostSegs + "/b"
+	exactGitHubRawSegs := "/https://github.com/o/r/raw/main" + strings.Repeat("/a", maxRawPathSegments-4)
+	tooManyGitHubRawSegs := exactGitHubRawSegs + "/b"
+	tooLongRawHostPath := "/https://raw.githubusercontent.com/o/r/main/" +
+		strings.Repeat("a", 250) + "/" + strings.Repeat("b", 250) + "/" +
+		strings.Repeat("c", 250) + "/" + strings.Repeat("d", 250) + "/" + strings.Repeat("e", 50)
+	tooLongGitHubRawPath := "/https://github.com/o/r/raw/main/" +
+		strings.Repeat("a", 250) + "/" + strings.Repeat("b", 250) + "/" +
+		strings.Repeat("c", 250) + "/" + strings.Repeat("d", 250) + "/" + strings.Repeat("e", 50)
+
+	tests := []struct {
+		method, path string
+		allowRaw     bool
+		ok           bool
+		wantURL      string
+	}{
+		// Disabled rejects both URL forms with 400 (non-feature-disabled).
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md", false, false, ""},
+		{"HEAD", "/https://raw.githubusercontent.com/o/r/main/README.md", false, false, ""},
+		{"GET", "/raw.githubusercontent.com/o/r/main/README.md", false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/README.md", false, false, ""},
+		{"HEAD", "/https://github.com/o/r/raw/main/README.md", false, false, ""},
+
+		// Valid raw.githubusercontent.com forms.
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md", true, true, "https://raw.githubusercontent.com/o/r/main/README.md"},
+		{"HEAD", "/https:/raw.githubusercontent.com/o/r/refs/heads/main/scripts/install.sh", true, true, "https://raw.githubusercontent.com/o/r/refs/heads/main/scripts/install.sh"},
+		{"GET", "/raw.githubusercontent.com/o/r/v1.0.0/dir/file.txt", true, true, "https://raw.githubusercontent.com/o/r/v1.0.0/dir/file.txt"},
+		{"GET", "/HTTPS://RAW.GITHUBUSERCONTENT.COM/o/r/main/dir/my%20file.txt", true, true, "https://raw.githubusercontent.com/o/r/main/dir/my%20file.txt"},
+		{"GET", exactRawHostSegs, true, true, "https://raw.githubusercontent.com/o/r/main" + strings.Repeat("/a", maxRawPathSegments-3)},
+
+		// Valid github.com/<owner>/<repo>/raw/... forms.
+		{"GET", "/https://github.com/o/r/raw/main/README.md", true, true, "https://github.com/o/r/raw/main/README.md"},
+		{"HEAD", "/https:/github.com/o/r/raw/refs/tags/v1.0.0/scripts/install.sh", true, true, "https://github.com/o/r/raw/refs/tags/v1.0.0/scripts/install.sh"},
+		{"GET", "/github.com/o/r/raw/main/dir/file%2B1.txt", true, true, "https://github.com/o/r/raw/main/dir/file+1.txt"},
+		{"GET", "/HTTPS://GitHub.com/o/r/raw/main/README.md", true, true, "https://github.com/o/r/raw/main/README.md"},
+		{"GET", exactGitHubRawSegs, true, true, "https://github.com/o/r/raw/main" + strings.Repeat("/a", maxRawPathSegments-4)},
+
+		// Invalid methods, queries, ports, userinfo, schemes, and blob paths.
+		{"POST", "/https://raw.githubusercontent.com/o/r/main/README.md", true, false, ""},
+		{"POST", "/https://github.com/o/r/raw/main/README.md", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md?token=1", true, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/README.md?token=1", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com:443/o/r/main/README.md", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com:8443/o/r/main/README.md", true, false, ""},
+		{"GET", "/https://u:p@raw.githubusercontent.com/o/r/main/README.md", true, false, ""},
+		{"GET", "/http://raw.githubusercontent.com/o/r/main/README.md", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com.evil.test/o/r/main/README.md", true, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/README.md", true, false, ""},
+		{"GET", "/https://github.com/o/r/RAW/main/README.md", true, false, ""},
+
+		// Invalid segment counts, .git suffix, traversal, encoded slashes/backslashes, control chars, length limits.
+		{"GET", "/https://raw.githubusercontent.com/o/r/main", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/", true, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main", true, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r.git/main/README.md", true, false, ""},
+		{"GET", "/https://github.com/o/r.git/raw/main/README.md", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main//README.md", true, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main//README.md", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/./README.md", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/../README.md", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/%2e%2e/README.md", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/dir%2Ffile.txt", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/dir%252Ffile.txt", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/dir%5Cfile.txt", true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/bad%00file.txt", true, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/../README.md", true, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/%2e%2e/README.md", true, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/dir%2Ffile.txt", true, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/dir%252Ffile.txt", true, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/dir%5Cfile.txt", true, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/bad%1Ffile.txt", true, false, ""},
+		{"GET", tooManyRawHostSegs, true, false, ""},
+		{"GET", tooManyGitHubRawSegs, true, false, ""},
+		{"GET", tooLongRawHostPath, true, false, ""},
+		{"GET", tooLongGitHubRawPath, true, false, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
+			r := httptest.NewRequest(tt.method, tt.path, nil)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, tt.allowRaw, false, false)
+			if (err == nil) != tt.ok {
+				t.Fatalf("allowRaw=%v got=%+v err=%v", tt.allowRaw, got, err)
+			}
+			if !tt.allowRaw && errors.Is(err, errFeatureDisabled) {
+				t.Fatalf("disabled raw path returned errFeatureDisabled: %v", err)
+			}
+			if tt.ok && (got.Action != actionRawDownload || got.Owner != "o" || got.Repo != "r" || got.UpstreamURL.String() != tt.wantURL) {
+				t.Fatalf("got=%+v url=%q want owner=o repo=r action=%d url=%q", got, got.UpstreamURL.String(), actionRawDownload, tt.wantURL)
+			}
+		})
+	}
+}
+
 func mustTarget(t *testing.T, allowPush bool, method, path string) target {
 	t.Helper()
 	r := httptest.NewRequest(method, path, nil)
-	got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, allowPush, false, false, false, false)
+	got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, allowPush, false, false, false, false, false)
 	if err != nil {
 		t.Fatalf("parse %s %s: %v", method, path, err)
 	}
@@ -832,10 +928,56 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		codeloadURL + "?extra=1",
 		"https://codeload.github.com/o/r/%252e%252e/main",
 		"https://github.com/o/r/releases/download/v1/a.bin",
+		"https://raw.githubusercontent.com/o/r/main/a.txt",
 	} {
 		if got, err := parseDownloadRedirectTarget(actionArchiveDownload, archiveCur, http.StatusFound, []string{loc}); !errors.Is(err, errUnsupportedRedirect) {
 			t.Fatalf("archive loc=%q got=%v err=%v", loc, got, err)
 		}
+	}
+
+	rawGitHubCur, _ := url.Parse("https://github.com/o/r/raw/main/scripts/install.sh")
+	rawHostCur, _ := url.Parse("https://raw.githubusercontent.com/o/r/main/scripts/install.sh")
+	rawHostURL := "https://raw.githubusercontent.com/o/r/refs/heads/main/scripts/install.sh"
+	renamedRawURL := "https://github.com/new/r/raw/main/scripts/install.sh"
+	for _, tt := range []struct {
+		name string
+		cur  *url.URL
+		loc  string
+		want string
+	}{
+		{"raw_to_raw_host", rawGitHubCur, rawHostURL, rawHostURL},
+		{"raw_github_rename", rawGitHubCur, renamedRawURL, renamedRawURL},
+		{"raw_host_relative", rawHostCur, "/o/r/refs/heads/main/scripts/install.sh", rawHostURL},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseDownloadRedirectTarget(actionRawDownload, tt.cur, http.StatusFound, []string{tt.loc})
+			if err != nil || got.String() != tt.want {
+				t.Fatalf("loc=%q got=%v err=%v, want %q", tt.loc, got, err, tt.want)
+			}
+		})
+	}
+	if _, err := parseDownloadRedirectTarget(actionRawDownload, rawHostCur, http.StatusFound, []string{rawHostCur.String()}); !errors.Is(err, errRedirectLoop) {
+		t.Fatalf("raw self-loop err=%v, want errRedirectLoop", err)
+	}
+	for _, loc := range []string{
+		assetURL,
+		codeloadURL,
+		"https://evil.example/o/r/main/install.sh",
+		rawHostURL + "?token=secret",
+		"https://raw.githubusercontent.com:443/o/r/main/install.sh",
+		"https://u:p@raw.githubusercontent.com/o/r/main/install.sh",
+		"http://raw.githubusercontent.com/o/r/main/install.sh",
+		"https://raw.githubusercontent.com/o/r/%252e%252e/install.sh",
+		"https://github.com/o/r/blob/main/install.sh",
+		"https://github.com/o/r/releases/download/v1/a.bin",
+		"https://github.com/o/r/archive/refs/heads/main.tar.gz",
+	} {
+		if got, err := parseDownloadRedirectTarget(actionRawDownload, rawGitHubCur, http.StatusFound, []string{loc}); !errors.Is(err, errUnsupportedRedirect) {
+			t.Fatalf("raw loc=%q got=%v err=%v", loc, got, err)
+		}
+	}
+	if got, err := parseDownloadRedirectTarget(actionReleaseDownload, current, http.StatusFound, []string{rawHostURL}); !errors.Is(err, errUnsupportedRedirect) {
+		t.Fatalf("release redirect to raw host got=%v err=%v", got, err)
 	}
 }
 
@@ -1116,7 +1258,7 @@ func TestParseReleaseMetadataTargetBoundaries(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, tt.allowReleaseMetadata)
+			got, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, false, tt.allowReleaseMetadata)
 			if (err == nil) != tt.ok {
 				t.Fatalf("allowReleaseMetadata=%v got=%+v err=%v", tt.allowReleaseMetadata, got, err)
 			}
@@ -1136,7 +1278,7 @@ func TestParseReleaseMetadataTargetBoundaries(t *testing.T) {
 func BenchmarkParseTargetInfoRefs(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world.git/info/refs", "service=git-upload-pack", false, false, false, false, false)
+		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world.git/info/refs", "service=git-upload-pack", false, false, false, false, false, false)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -1147,7 +1289,7 @@ func BenchmarkParseTargetInfoRefs(b *testing.B) {
 func BenchmarkParseTargetUploadPack(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		got, err := parseTarget(http.MethodPost, "/https://github.com/octocat/hello-world.git/git-upload-pack", "", false, false, false, false, false)
+		got, err := parseTarget(http.MethodPost, "/https://github.com/octocat/hello-world.git/git-upload-pack", "", false, false, false, false, false, false)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -1158,7 +1300,7 @@ func BenchmarkParseTargetUploadPack(b *testing.B) {
 func BenchmarkParseTargetArchiveDisabled(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
-		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world/archive/refs/heads/main.tar.gz", "", false, false, false, false, false)
+		got, err := parseTarget(http.MethodGet, "/https://github.com/octocat/hello-world/archive/refs/heads/main.tar.gz", "", false, false, false, false, false, false)
 		if err == nil {
 			b.Fatalf("expected error, got %+v", got)
 		}
