@@ -490,8 +490,8 @@ test_raw_download_enabled_both_hosts() {
     E2E_RAW_URL="https://raw.githubusercontent.com/staryxchen/gitrelay/main/README.md" \
     run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
   )"
-  grep -q '^\[PASS\] raw HEAD (server-side redirect): HTTP 200 ' <<< "$out"
-  grep -q '^\[PASS\] raw GET (server-side redirect): HTTP 206, 16 bytes ' <<< "$out"
+  grep -q '^\[PASS\] raw HEAD: HTTP 200 ' <<< "$out"
+  grep -q '^\[PASS\] raw GET: HTTP 206, 16 bytes ' <<< "$out"
   grep -q '^\[PASS\] raw query parameter rejected (HTTP 400)$' <<< "$out"
   grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
   grep -q '^HEAD https://relay\.example\.com/https://raw\.githubusercontent\.com/staryxchen/gitrelay/main/README\.md$' "$curl_log"
@@ -504,11 +504,27 @@ test_raw_download_enabled_both_hosts() {
     E2E_RAW_URL="https://github.com/staryxchen/gitrelay/raw/main/scripts/verify-e2e.sh" \
     run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
   )"
-  grep -q '^\[PASS\] raw HEAD (server-side redirect): HTTP 200 ' <<< "$out"
-  grep -q '^\[PASS\] raw GET (server-side redirect): HTTP 200, 14 bytes ' <<< "$out"
+  grep -q '^\[PASS\] raw HEAD: HTTP 200 ' <<< "$out"
+  grep -q '^\[PASS\] raw GET: HTTP 200, 14 bytes ' <<< "$out"
   grep -q '^\[PASS\] raw query parameter rejected (HTTP 400)$' <<< "$out"
   grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
   grep -q '^HEAD https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/raw/main/scripts/verify-e2e\.sh$' "$curl_log"
+
+  local segs_29="a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/1/2/3"
+  local raw_repo_url
+  for raw_repo_url in \
+    "https://github.com/owner/raw/raw/main/a.txt" \
+    "https://github.com/owner/raw/raw/${segs_29}"; do
+    out="$(
+      STUB_RAW_HEAD_CODE=200 \
+      STUB_RAW_GET_CODE=200 \
+      E2E_RAW_URL="$raw_repo_url" \
+      run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+    )"
+    grep -q '^\[PASS\] raw HEAD: HTTP 200 ' <<< "$out"
+    grep -q '^\[PASS\] raw GET: HTTP 200, 14 bytes ' <<< "$out"
+    grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+  done
 }
 
 test_raw_url_validation_rejections() {
@@ -535,6 +551,7 @@ test_raw_url_validation_rejections() {
     "https://github.com/staryxchen/gitrelay/raw/main/a%2fb.txt" \
     "https://raw.githubusercontent.com/staryxchen/gitrelay/${segs_31}" \
     "https://github.com/staryxchen/gitrelay/raw/${segs_30}" \
+    "https://github.com/owner/raw/raw/${segs_30}" \
     "https://raw.githubusercontent.com/staryxchen/gitrelay/main/${seg256}" \
     "https://raw.githubusercontent.com/staryxchen/gitrelay/main/${seg200}/${seg200}/${seg200}/${seg200}/${seg200}/${seg200}"; do
     if E2E_RAW_URL="$bad_url" run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
@@ -586,6 +603,11 @@ test_landing_page_enabled_and_disabled() {
     run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
     return 1
   fi
+
+  if E2E_LANDING_PAGE="" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+    return 1
+  fi
 }
 
 test_slashed_and_encoded_release_tag_validation() {
@@ -597,7 +619,10 @@ test_slashed_and_encoded_release_tag_validation() {
   for valid_url in \
     "https://github.com/staryxchen/gitrelay/releases/download/v1/sub/v1.0.0/SHA256SUMS" \
     "https://github.com/staryxchen/gitrelay/releases/download/v1%2Fsub%2fv1.0.0/SHA256SUMS" \
-    "https://github.com/staryxchen/gitrelay/releases/download/t1/t2/t3/t4/t5/t6/t7/t8/t9/t10/t11/SHA256SUMS"; do
+    "https://github.com/staryxchen/gitrelay/releases/download/t1/t2/t3/t4/t5/t6/t7/t8/t9/t10/t11/SHA256SUMS" \
+    "https://github.com/owner/releases/releases/download/v1/a.bin" \
+    "https://github.com/owner/releases/releases/latest/download/a.bin" \
+    "https://github.com/owner/releases/releases/download/t1/t2/t3/t4/t5/t6/t7/t8/t9/t10/t11/a.bin"; do
     out="$(
       STUB_RELEASE_HEAD_CODE=200 \
       E2E_RELEASE_URL="$valid_url" \

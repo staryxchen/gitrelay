@@ -106,9 +106,13 @@ validate_release_url() {
     "https://github.com/OWNER/REPO/releases/(download/TAG|latest/download)/ASSET" \
     "true"
 
-  local path_part="${value#https://github.com}"
-  local prefix="${path_part%%/releases/*}/releases"
-  local tail="${path_part#*/releases/}"
+  local rest="${value#https://github.com/}"
+  local owner="${rest%%/*}"
+  rest="${rest#*/}"
+  local rel_repo="${rest%%/*}"
+  rest="${rest#*/}"
+  local tail="${rest#*/}"
+  local prefix="/${owner}/${rel_repo}/releases"
   local -a rel_parts=()
   IFS='/' read -r -a rel_parts <<<"$tail"
 
@@ -177,9 +181,13 @@ validate_archive_url() {
   validate_github_download_url "$var_name" "$value" "archive" \
     "(${github_url_seg}/)*${github_url_seg}\\.(tar\\.gz|zip)" \
     "https://github.com/OWNER/REPO/archive/...(.tar.gz|.zip)"
-  local path_part="${value#https://github.com}"
-  local prefix="${path_part%%/archive/*}/archive"
-  local tail="${path_part#*/archive/}"
+  local rest="${value#https://github.com/}"
+  local owner="${rest%%/*}"
+  rest="${rest#*/}"
+  local arc_repo="${rest%%/*}"
+  rest="${rest#*/}"
+  local tail="${rest#*/}"
+  local prefix="/${owner}/${arc_repo}/archive"
   local part dec_len
   local total_len=${#prefix}
   local -a arc_parts=()
@@ -226,9 +234,13 @@ validate_raw_url() {
     validate_github_download_url "$var_name" "$value" "raw" \
       "${github_url_seg}(/${github_url_seg})+" \
       "https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH"
-    local path_part="${value#https://github.com}"
-    prefix="${path_part%%/raw/*}/raw"
-    tail="${path_part#*/raw/}"
+    local rest="${value#https://github.com/}"
+    local owner="${rest%%/*}"
+    rest="${rest#*/}"
+    local raw_repo="${rest%%/*}"
+    rest="${rest#*/}"
+    tail="${rest#*/}"
+    prefix="/${owner}/${raw_repo}/raw"
     base_segs=3
   else
     echo "error: ${var_name} must be a public https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH URL without query" >&2
@@ -363,7 +375,7 @@ archive_url="${E2E_ARCHIVE_URL:-}"
 raw_url="${E2E_RAW_URL:-}"
 lfs_repo="${E2E_LFS_REPO:-}"
 release_metadata_repo="${E2E_RELEASE_METADATA_REPO:-}"
-landing_page="${E2E_LANDING_PAGE:-true}"
+landing_page="${E2E_LANDING_PAGE-true}"
 
 if [[ "$landing_page" != "true" && "$landing_page" != "false" ]]; then
   echo "error: E2E_LANDING_PAGE must be 'true' or 'false', got '${landing_page}'" >&2
@@ -1022,7 +1034,7 @@ if [[ -n "$release_metadata_repo" ]]; then
   fi
 fi
 
-# 14. Optional public raw file download check (server-side redirect, HEAD, GET/Range, query rejection)
+# 14. Optional public raw file download check (HEAD, GET/Range, query rejection)
 if [[ -n "$raw_url" ]]; then
   raw_target="${relay_url}/${raw_url}"
   raw_head_err="${tmp_dir}/raw-head.err"
@@ -1030,7 +1042,7 @@ if [[ -n "$raw_url" ]]; then
   http_probe /dev/null "$raw_head_err" "$raw_target" -I
   if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )); then
     dt=$(( $(now_ms) - t0 ))
-    pass "raw HEAD (server-side redirect): HTTP 200 (${dt}ms)"
+    pass "raw HEAD: HTTP 200 (${dt}ms)"
   else
     fail "raw HEAD failed: expected HTTP 200, got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$raw_head_err")"
   fi
@@ -1046,7 +1058,7 @@ if [[ -n "$raw_url" ]]; then
     || { [[ "$probe_code" == "200" ]] && (( raw_bytes > 0 )); }
   }; then
     dt=$(( $(now_ms) - t0 ))
-    pass "raw GET (server-side redirect): HTTP ${probe_code}, ${raw_bytes} bytes (${dt}ms)"
+    pass "raw GET: HTTP ${probe_code}, ${raw_bytes} bytes (${dt}ms)"
   else
     fail "raw GET failed: expected HTTP 200 (non-empty) or HTTP 206 (with Content-Range), got HTTP ${probe_code} (rc=${probe_rc}, bytes=${raw_bytes}) $(read_err "$raw_get_err")"
   fi
