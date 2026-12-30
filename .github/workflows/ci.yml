@@ -60,7 +60,7 @@ jobs:
       - uses: ./.github/actions/setup-go
       - name: Check shell syntax
         run: ./scripts/check.sh --shell-syntax
-      - run: shellcheck scripts/*.sh .githooks/*
+      - run: shellcheck -x scripts/*.sh .githooks/*
       - run: ./scripts/test-ops.sh
       - run: ./scripts/test-verify-e2e.sh
       - uses: ./.github/actions/actionlint
