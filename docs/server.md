@@ -344,6 +344,7 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 | `ENABLE_PUSH` | `false` | 布尔值，规则同上。为 `true` 时要求同时 `ENABLE_AUTH_PASSTHROUGH=true` 否则拒绝启动，打开后放行 `git-receive-pack` |
 | `ENABLE_RELEASE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Release 资产流式下载（`GET`/`HEAD`，最多 2 跳白名单域名重定向，零凭据透传） |
 | `ENABLE_ARCHIVE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Archive 源码包流式下载（`GET`/`HEAD`，`.tar.gz`/`.zip`，最多 2 跳至 `codeload.github.com`，零凭据透传） |
+| `ENABLE_RAW_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Raw 文件流式下载（`GET`/`HEAD`，`raw.githubusercontent.com` 与 `github.com/.../raw/...`，空查询参数，最多 2 跳隔离跟随，零凭据透传） |
 | `ENABLE_LFS` | `false` | 布尔值，规则同上。开启后放行只读 Git LFS 代理（`POST /info/lfs/objects/batch` 仅放行 `operation: "download"` 并改写 `href` 至中继，无条件对 `upload` 返回 `403`；流式代理白名单对象存储 `GET` 下载，对象存储跳零凭据透传；公开仓库无需开启 `ENABLE_AUTH_PASSTHROUGH`） |
 | `ENABLE_RELEASE_METADATA` | `false` | 布尔值，规则同上。开启后放行公开只读 `api.github.com` 5 个 Release/Tag 元数据端点（`GET`/`HEAD`，`4 MiB` 流式上限，除无 `Location` 的 `304` 外拒绝全部 `3xx`，零凭据透传，不改写上游 `401`） |
 | `ENABLE_LANDING_PAGE` | `true` | 布尔值，规则同上。开启后在 `GET /`（空查询字符串且无请求体）返回预渲染的 `text/plain; charset=utf-8` 能力与路由说明页，受令牌桶限流保护但不占用上游并发槽 `MAX_CONCURRENT`；关闭后 `GET /` 恢复返回 `400 invalid upstream URL` |
@@ -369,11 +370,11 @@ curl -s http://127.0.0.1:8080/metrics
 
 ### 6.3 日志字段
 
-服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled`、`archive_download_enabled`、`lfs_enabled`、`release_metadata_enabled` 和 `landing_page_enabled`。
+服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled`、`archive_download_enabled`、`raw_download_enabled`、`lfs_enabled`、`release_metadata_enabled` 和 `landing_page_enabled`。
 
-每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download`、`archive_download`、`lfs_batch`、`lfs_download` 或 `release_metadata`）、`repo`（校验后的 `owner/repo`；`lfs_download` 为对象存储 URL 时不记录 `repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
+每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download`、`archive_download`、`raw_download`、`lfs_batch`、`lfs_download` 或 `release_metadata`）、`repo`（校验后的 `owner/repo`；`lfs_download` 为对象存储 URL 时不记录 `repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
 
-发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release/Archive 文件名、LFS 对象路径/改写前后 `href`/预签名查询参数或重定向 `Location`。其中 `feature_disabled` 表示请求命中了结构合法但服务端未开启的可选能力路由（`git push`、公开 Release、公开 Archive 下载、未开启时的 Git LFS，或只读 LFS 下的 `operation: "upload"`，响应 `403`），`invalid_target` 表示 URL 格式错误或不支持的 GitHub 路径（响应 `400`），`upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 与 LFS 路径上的 `3xx` 或 Release/Archive 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release/Archive 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release/Archive 2 跳内跟随不设置 `error_kind`。
+发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release/Archive/Raw 文件名、LFS 对象路径/改写前后 `href`/预签名查询参数或重定向 `Location`。其中 `feature_disabled` 表示请求命中了结构合法但服务端未开启的可选能力路由（`git push`、公开 Release、公开 Archive、公开 Raw 下载、未开启时的 Git LFS、公开 Release/Tag 元数据 API，或只读 LFS 下的 `operation: "upload"`，响应 `403`），`invalid_target` 表示 URL 格式错误或不支持的 GitHub 路径（响应 `400`），`upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 与 LFS 路径上的 `3xx` 或 Release/Archive/Raw 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release/Archive/Raw 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release/Archive/Raw 2 跳内跟随不设置 `error_kind`。
 
 ### 6.4 `/metrics` 指标
 
@@ -387,6 +388,7 @@ curl -s http://127.0.0.1:8080/metrics
 | `gitrelay_receive_pack_total` | counter | `POST /git-receive-pack` 请求数。未开启推送时保持 `0` |
 | `gitrelay_release_downloads_total` | counter | 公开 Release 资产流式下载（`GET`/`HEAD`）请求数。未开启 `ENABLE_RELEASE_DOWNLOAD` 时保持 `0` |
 | `gitrelay_archive_downloads_total` | counter | 公开 Archive 源码包流式下载（`GET`/`HEAD`）请求数。未开启 `ENABLE_ARCHIVE_DOWNLOAD` 时保持 `0` |
+| `gitrelay_raw_downloads_total` | counter | 公开 Raw 文件流式下载（`GET`/`HEAD`）请求数。未开启 `ENABLE_RAW_DOWNLOAD` 时保持 `0` |
 | `gitrelay_lfs_batch_total` | counter | `POST /info/lfs/objects/batch` 请求数。未开启 `ENABLE_LFS` 时保持 `0` |
 | `gitrelay_lfs_downloads_total` | counter | Git LFS 白名单对象存储流式下载（`GET`）请求数。未开启 `ENABLE_LFS` 时保持 `0` |
 | `gitrelay_release_metadata_requests_total` | counter | 公开只读 Release/Tag 元数据 API（`GET`/`HEAD`）请求数。未开启 `ENABLE_RELEASE_METADATA` 时保持 `0` |

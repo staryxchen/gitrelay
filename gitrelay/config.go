@@ -23,6 +23,7 @@ type config struct {
 	EnablePush            bool
 	EnableReleaseDownload bool
 	EnableArchiveDownload bool
+	EnableRawDownload     bool
 	EnableLFS             bool
 	EnableReleaseMetadata bool
 	EnableLandingPage     bool
@@ -76,6 +77,7 @@ func loadConfig() (config, error) {
 		{"ENABLE_PUSH", &c.EnablePush},
 		{"ENABLE_RELEASE_DOWNLOAD", &c.EnableReleaseDownload},
 		{"ENABLE_ARCHIVE_DOWNLOAD", &c.EnableArchiveDownload},
+		{"ENABLE_RAW_DOWNLOAD", &c.EnableRawDownload},
 		{"ENABLE_LFS", &c.EnableLFS},
 		{"ENABLE_RELEASE_METADATA", &c.EnableReleaseMetadata},
 		{"ENABLE_LANDING_PAGE", &c.EnableLandingPage},

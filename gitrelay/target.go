@@ -18,6 +18,7 @@ const (
 	lfsS3UpstreamHost               = "github-cloud.s3.amazonaws.com"
 	lfsMediaUpstreamHost            = "media.githubusercontent.com"
 	codeloadUpstreamHost            = "codeload.github.com"
+	rawUpstreamHost                 = "raw.githubusercontent.com"
 	apiUpstreamHost                 = "api.github.com"
 	releaseMetadataMaxResponseBytes = 4 << 20
 	maxDownloadRedirects            = 2
@@ -25,6 +26,8 @@ const (
 	maxReleasePathBytes             = 512
 	maxArchivePathSegments          = 16
 	maxArchivePathBytes             = 512
+	maxRawPathSegments              = 32
+	maxRawPathBytes                 = 1024
 )
 
 type featureDisabledError string
@@ -42,6 +45,7 @@ var (
 	errPushDisabled            = featureDisabledError("git push is disabled on this relay")
 	errReleaseDisabled         = featureDisabledError("release downloads are disabled on this relay")
 	errArchiveDisabled         = featureDisabledError("archive downloads are disabled on this relay")
+	errRawDisabled             = featureDisabledError("raw downloads are disabled on this relay")
 	errLFSDisabled             = featureDisabledError("git lfs is disabled on this relay")
 	errReleaseMetadataDisabled = featureDisabledError("release metadata proxy is disabled on this relay")
 )
@@ -84,6 +88,7 @@ const (
 	actionReceivePack
 	actionReleaseDownload
 	actionArchiveDownload
+	actionRawDownload
 	actionLFSBatch
 	actionLFSObjectDownload
 	actionReleaseMetadata
@@ -115,7 +120,7 @@ func (a gitAction) maxRequestBytes(cfg config) int64 {
 }
 
 func (a gitAction) isPublicDownload() bool {
-	return a == actionReleaseDownload || a == actionArchiveDownload
+	return a == actionReleaseDownload || a == actionArchiveDownload || a == actionRawDownload
 }
 
 func (a gitAction) isObjectDownload() bool {
@@ -132,6 +137,8 @@ func (a gitAction) logName() string {
 		return "release_download"
 	case actionArchiveDownload:
 		return "archive_download"
+	case actionRawDownload:
+		return "raw_download"
 	case actionLFSBatch:
 		return "lfs_batch"
 	case actionLFSObjectDownload:
@@ -172,10 +179,13 @@ func normalizeUpstreamPrefix(escapedPath string) string {
 	if _, ok := cutPrefixFold(raw, apiUpstreamHost+"/"); ok {
 		return "https://" + raw
 	}
+	if _, ok := cutPrefixFold(raw, rawUpstreamHost+"/"); ok {
+		return "https://" + raw
+	}
 	return raw
 }
 
-func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive, allowLFS, allowReleaseMetadata bool) (target, error) {
+func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, allowArchive, allowRaw, allowLFS, allowReleaseMetadata bool) (target, error) {
 	raw := normalizeUpstreamPrefix(escapedPath)
 	if rawQuery != "" {
 		raw += "?" + rawQuery
@@ -184,7 +194,7 @@ func parseTarget(method, escapedPath, rawQuery string, allowPush, allowRelease, 
 	if err != nil {
 		return target{}, errors.New("invalid upstream URL: expected an https://github.com URL")
 	}
-	return parseUpstreamURL(method, u, allowPush, allowRelease, allowArchive, allowLFS, allowReleaseMetadata)
+	return parseUpstreamURL(method, u, allowPush, allowRelease, allowArchive, allowRaw, allowLFS, allowReleaseMetadata)
 }
 
 func decodePathSegment(escaped string) (string, bool) {
@@ -288,6 +298,52 @@ func parseArchivePath(owner, repo, rawRepo string, escapedParts []string) (strin
 	}
 	path := "/" + owner + "/" + repo + "/archive/" + strings.Join(segs, "/")
 	if len(path) > maxArchivePathBytes {
+		return "", false
+	}
+	return path, true
+}
+
+func parseRawHostPath(u *url.URL) (owner, repo, rawPath string, ok bool) {
+	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(escapedParts) != len(parts) || len(escapedParts) < 4 || len(escapedParts) > maxRawPathSegments {
+		return "", "", "", false
+	}
+	owner, okOwner := decodePathSegment(escapedParts[0])
+	repo, okRepo := decodePathSegment(escapedParts[1])
+	if !okOwner || !okRepo || !isValidOwner(owner) || !isValidRepo(repo) || strings.HasSuffix(repo, ".git") {
+		return "", "", "", false
+	}
+	segs := make([]string, 0, len(escapedParts)-2)
+	for _, raw := range escapedParts[2:] {
+		seg, ok := decodePathSegment(raw)
+		if !ok {
+			return "", "", "", false
+		}
+		segs = append(segs, seg)
+	}
+	path := "/" + owner + "/" + repo + "/" + strings.Join(segs, "/")
+	if len(path) > maxRawPathBytes {
+		return "", "", "", false
+	}
+	return owner, repo, path, true
+}
+
+func parseGitHubRawPath(owner, repo, rawRepo string, escapedParts []string) (string, bool) {
+	if len(escapedParts) < 5 || len(escapedParts) > maxRawPathSegments ||
+		strings.HasSuffix(rawRepo, ".git") || escapedParts[0] != owner || escapedParts[1] != repo || escapedParts[2] != "raw" {
+		return "", false
+	}
+	segs := make([]string, 0, len(escapedParts)-3)
+	for _, raw := range escapedParts[3:] {
+		seg, ok := decodePathSegment(raw)
+		if !ok {
+			return "", false
+		}
+		segs = append(segs, seg)
+	}
+	path := "/" + owner + "/" + repo + "/raw/" + strings.Join(segs, "/")
+	if len(path) > maxRawPathBytes {
 		return "", false
 	}
 	return path, true
@@ -412,7 +468,7 @@ func parseReleaseMetadataTarget(method string, u *url.URL, allowReleaseMetadata 
 	}, nil
 }
 
-func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive, allowLFS, allowReleaseMetadata bool) (target, error) {
+func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive, allowRaw, allowLFS, allowReleaseMetadata bool) (target, error) {
 	if u == nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" {
 		return target{}, errors.New("invalid upstream URL scheme: only https://github.com URLs are supported")
 	}
@@ -429,6 +485,31 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 		host := strings.ToLower(u.Host)
 		if host == apiUpstreamHost {
 			return parseReleaseMetadataTarget(method, u, allowReleaseMetadata)
+		}
+		if host == rawUpstreamHost {
+			if method != http.MethodGet && method != http.MethodHead {
+				return target{}, errors.New("unsupported HTTP method for raw file download")
+			}
+			if u.RawQuery != "" {
+				return target{}, errors.New("query parameters are not supported for raw file download")
+			}
+			owner, repo, rawPath, ok := parseRawHostPath(u)
+			if !ok {
+				return target{}, errors.New("invalid raw file download path")
+			}
+			if !allowRaw {
+				return target{}, errRawDisabled
+			}
+			return target{
+				Owner:  owner,
+				Repo:   repo,
+				Action: actionRawDownload,
+				UpstreamURL: &url.URL{
+					Scheme: "https",
+					Host:   rawUpstreamHost,
+					Path:   rawPath,
+				},
+			}, nil
 		}
 		if allowLFS && isLFSStorageHost(host) {
 			if method != http.MethodGet {
@@ -493,7 +574,7 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/info/lfs/objects/batch", "", actionLFSBatch), nil
 	}
 	downloadMethod := method == http.MethodGet || method == http.MethodHead
-	if downloadMethod && u.RawQuery == "" && (parts[2] == "releases" || parts[2] == "archive") {
+	if downloadMethod && u.RawQuery == "" && (parts[2] == "releases" || parts[2] == "archive" || parts[2] == "raw") {
 		escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
 		switch parts[2] {
 		case "releases":
@@ -509,6 +590,13 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 					return target{}, errArchiveDisabled
 				}
 				return smartTarget(owner, repo, archivePath, "", actionArchiveDownload), nil
+			}
+		case "raw":
+			if rawPath, ok := parseGitHubRawPath(owner, repo, parts[1], escapedParts); ok {
+				if !allowRaw {
+					return target{}, errRawDisabled
+				}
+				return smartTarget(owner, repo, rawPath, "", actionRawDownload), nil
 			}
 		}
 	}
@@ -563,7 +651,7 @@ func parseRedirectTarget(current target, statusCode int, locations []string) (ta
 	if err != nil {
 		return target{}, err
 	}
-	next, err := parseUpstreamURL(http.MethodGet, u, false, false, false, false, false)
+	next, err := parseUpstreamURL(http.MethodGet, u, false, false, false, false, false, false)
 	if err != nil {
 		return target{}, errUnsupportedRedirect
 	}
@@ -627,7 +715,7 @@ func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode 
 	var nextURL *url.URL
 	switch {
 	case u.Host == allowedUpstreamHost:
-		next, err := parseUpstreamURL(http.MethodGet, u, false, action == actionReleaseDownload, action == actionArchiveDownload, false, false)
+		next, err := parseUpstreamURL(http.MethodGet, u, false, action == actionReleaseDownload, action == actionArchiveDownload, action == actionRawDownload, false, false)
 		if err != nil || next.Action != action {
 			return nil, errUnsupportedRedirect
 		}
@@ -642,6 +730,19 @@ func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode 
 			return nil, errUnsupportedRedirect
 		}
 		nextURL = u
+	case action == actionRawDownload && u.Host == rawUpstreamHost:
+		if u.RawQuery != "" {
+			return nil, errUnsupportedRedirect
+		}
+		_, _, rawPath, ok := parseRawHostPath(u)
+		if !ok {
+			return nil, errUnsupportedRedirect
+		}
+		nextURL = &url.URL{
+			Scheme: "https",
+			Host:   rawUpstreamHost,
+			Path:   rawPath,
+		}
 	default:
 		return nil, errUnsupportedRedirect
 	}

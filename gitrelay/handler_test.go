@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1608,6 +1609,227 @@ func TestArchiveDownloadStreamingAndGuardrails(t *testing.T) {
 	}
 }
 
+func TestRawDownloadStreaming(t *testing.T) {
+	const (
+		secretPAT   = "ghp_raw_secret_token_999"
+		rawBody     = "#!/bin/sh\necho hello-raw\n"
+		partialBody = "#!/bin/sh"
+		rawHostPath = "/https://raw.githubusercontent.com/o/r/main/scripts/install.sh"
+		ghRawPath   = "/https://github.com/o/r/raw/main/scripts/install.sh"
+	)
+
+	upstream := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Header.Get("Authorization") != "" || req.Header.Get("Cookie") != "" {
+				t.Errorf("credentials leaked to %s: auth=%q cookie=%q", req.URL, req.Header.Get("Authorization"), req.Header.Get("Cookie"))
+			}
+			switch req.URL.String() {
+			case "https://raw.githubusercontent.com/o/r/main/scripts/install.sh":
+				hdr := http.Header{
+					"Content-Type":     {"text/plain; charset=utf-8"},
+					"Accept-Ranges":    {"bytes"},
+					"Etag":             {`"raw-etag"`},
+					"Set-Cookie":       {"raw_sess=secret"},
+					"WWW-Authenticate": {`Basic realm="github"`},
+				}
+				if req.Header.Get("Range") == "bytes=0-8" {
+					hdr.Set("Content-Range", "bytes 0-8/25")
+					hdr.Set("Content-Length", strconv.Itoa(len(partialBody)))
+					return &http.Response{
+						StatusCode:    http.StatusPartialContent,
+						Header:        hdr,
+						ContentLength: int64(len(partialBody)),
+						Body:          io.NopCloser(strings.NewReader(partialBody)),
+					}, nil
+				}
+				hdr.Set("Content-Length", strconv.Itoa(len(rawBody)))
+				var body io.ReadCloser = io.NopCloser(strings.NewReader(rawBody))
+				if req.Method == http.MethodHead {
+					body = http.NoBody
+				}
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        hdr,
+					ContentLength: int64(len(rawBody)),
+					Body:          body,
+				}, nil
+			case "https://github.com/o/r/raw/main/scripts/install.sh":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header: http.Header{
+						"Location": {"https://raw.githubusercontent.com/o/r/main/scripts/install.sh"},
+					},
+					Body: http.NoBody,
+				}, nil
+			case "https://github.com/o/r/raw/hop1/scripts/install.sh":
+				return &http.Response{
+					StatusCode: http.StatusMovedPermanently,
+					Header: http.Header{
+						"Location": {"https://github.com/o/r/raw/main/scripts/install.sh"},
+					},
+					Body: http.NoBody,
+				}, nil
+			case "https://github.com/o/r/raw/too-many/scripts/install.sh":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header: http.Header{
+						"Location": {"https://github.com/o/r/raw/hop1/scripts/install.sh"},
+					},
+					Body: http.NoBody,
+				}, nil
+			case "https://github.com/o/r/raw/loop/scripts/install.sh":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header: http.Header{
+						"Location": {"https://github.com/o/r/raw/loop/scripts/install.sh"},
+					},
+					Body: http.NoBody,
+				}, nil
+			case "https://github.com/o/r/raw/bad-host/scripts/install.sh":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header: http.Header{
+						"Location": {"https://codeload.github.com/o/r/tar.gz/main"},
+					},
+					Body: http.NoBody,
+				}, nil
+			case "https://github.com/o/r/raw/bad-query/scripts/install.sh":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header: http.Header{
+						"Location": {"https://raw.githubusercontent.com/o/r/main/scripts/install.sh?token=secret"},
+					},
+					Body: http.NoBody,
+				}, nil
+			default:
+				return nil, fmt.Errorf("unexpected upstream URL: %s", req.URL)
+			}
+		}),
+	}
+
+	// Disabled by default: valid GET returns 403 (feature_disabled), malformed GET returns 400, and HEAD returns 405 before rate limit/slots.
+	disabledCfg := testConfig()
+	disabledLogger, disabledLogs := newTestLogger()
+	disabled := newHandler(disabledCfg, handlerOptions{
+		Client: noUpstreamClient(t, nil),
+		Logger: disabledLogger,
+	})
+	for _, p := range []string{rawHostPath, ghRawPath} {
+		r := proxyRequest(t, disabled, http.MethodGet, p, nil, "")
+		if r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "raw downloads are disabled on this relay") {
+			t.Fatalf("disabled GET %s status=%d body=%q, want 403 feature_disabled", p, r.Code, r.Body.String())
+		}
+		if r := proxyRequest(t, disabled, http.MethodHead, p, nil, ""); r.Code != http.StatusMethodNotAllowed || r.Header().Get("Allow") != "GET, POST" {
+			t.Fatalf("disabled HEAD %s status=%d allow=%q", p, r.Code, r.Header().Get("Allow"))
+		}
+	}
+	if !strings.Contains(disabledLogs.String(), `"error_kind":"feature_disabled"`) {
+		t.Fatalf("disabled raw logs missing feature_disabled:\n%s", disabledLogs.String())
+	}
+	for _, p := range []string{rawHostPath + "?token=1", "/https://raw.githubusercontent.com/o/r/main", "/https://github.com/o/r/raw/main"} {
+		if r := proxyRequest(t, disabled, http.MethodGet, p, nil, ""); r.Code != http.StatusBadRequest {
+			t.Fatalf("disabled malformed GET %s status=%d, want 400", p, r.Code)
+		}
+	}
+
+	cfg := testConfig()
+	cfg.AuthPassthrough = true
+	cfg.EnableRawDownload = true
+	logger, logs := newTestLogger()
+	h := newHandler(cfg, handlerOptions{
+		Client: upstream,
+		Logger: logger,
+	})
+
+	// Direct raw.githubusercontent.com GET 200 with credentials stripped and sensitive response headers omitted.
+	rec := proxyRequest(t, h, http.MethodGet, rawHostPath, http.Header{
+		"Authorization": {"Bearer " + secretPAT},
+		"Cookie":        {"gh_sess=secret"},
+	}, "")
+	if rec.Code != http.StatusOK || rec.Body.String() != rawBody {
+		t.Fatalf("raw host GET status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("ETag") != `"raw-etag"` ||
+		rec.Header().Get("Accept-Ranges") != "bytes" ||
+		rec.Header().Get("Set-Cookie") != "" ||
+		rec.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("unexpected raw host headers: %+v", rec.Header())
+	}
+
+	// Range GET 206.
+	part := proxyRequest(t, h, http.MethodGet, rawHostPath, http.Header{
+		"Range":    {"bytes=0-8"},
+		"If-Range": {`"raw-etag"`},
+	}, "")
+	if part.Code != http.StatusPartialContent || part.Body.String() != partialBody || part.Header().Get("Content-Range") != "bytes 0-8/25" {
+		t.Fatalf("raw host Range status=%d body=%q cr=%q", part.Code, part.Body.String(), part.Header().Get("Content-Range"))
+	}
+
+	// HEAD on both raw.githubusercontent.com and github.com /raw/ (1-hop redirect).
+	for _, p := range []string{rawHostPath, ghRawPath} {
+		head := proxyRequest(t, h, http.MethodHead, p, nil, "")
+		if head.Code != http.StatusOK || head.Body.Len() != 0 {
+			t.Fatalf("raw HEAD %s status=%d len=%d", p, head.Code, head.Body.Len())
+		}
+	}
+
+	// 2-hop redirect: github.com /raw/hop1 -> github.com /raw/main -> raw.githubusercontent.com.
+	twoHop := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/raw/hop1/scripts/install.sh", http.Header{
+		"Authorization": {"Bearer " + secretPAT},
+	}, "")
+	if twoHop.Code != http.StatusOK || twoHop.Body.String() != rawBody {
+		t.Fatalf("raw 2-hop GET status=%d body=%q", twoHop.Code, twoHop.Body.String())
+	}
+
+	// Invalid redirects: >2 hops, self-loop, non-allowlisted host, query string -> 502.
+	for _, p := range []string{
+		"/https://github.com/o/r/raw/too-many/scripts/install.sh",
+		"/https://github.com/o/r/raw/loop/scripts/install.sh",
+		"/https://github.com/o/r/raw/bad-host/scripts/install.sh",
+		"/https://github.com/o/r/raw/bad-query/scripts/install.sh",
+	} {
+		bad := proxyRequest(t, h, http.MethodGet, p, nil, "")
+		if bad.Code != http.StatusBadGateway {
+			t.Fatalf("raw bad redirect %s status=%d, want 502", p, bad.Code)
+		}
+	}
+
+	// HEAD gating: disallowed methods return Allow: GET, HEAD, POST; HEAD on other routes returns 405.
+	if put := proxyRequest(t, h, http.MethodPut, rawHostPath, nil, ""); put.Code != http.StatusMethodNotAllowed || put.Header().Get("Allow") != "GET, HEAD, POST" {
+		t.Fatalf("PUT status=%d allow=%q", put.Code, put.Header().Get("Allow"))
+	}
+	for _, p := range []string{
+		"/healthz",
+		"/metrics",
+		"/https://github.com/o/r.git/info/refs?service=git-upload-pack",
+		"/https://github.com/o/r/releases/download/v1/a.bin",
+		"/https://github.com/o/r/archive/refs/heads/main.tar.gz",
+		"/https://github.com/o/r/blob/main/scripts/install.sh",
+	} {
+		if r := proxyRequest(t, h, http.MethodHead, p, nil, ""); r.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("HEAD %s when only raw enabled: status=%d, want 405", p, r.Code)
+		}
+	}
+
+	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+	if !strings.Contains(metrics.Body.String(), "gitrelay_raw_downloads_total 9\n") {
+		t.Fatalf("metrics missing raw_downloads_total 9:\n%s", metrics.Body.String())
+	}
+
+	logText := logs.String()
+	for _, secret := range []string{secretPAT, "gh_sess", "install.sh", "raw.githubusercontent.com", "codeload.github.com", "token=secret"} {
+		if strings.Contains(logText, secret) {
+			t.Fatalf("log leaked %q:\n%s", secret, logText)
+		}
+	}
+	if !strings.Contains(logText, `"action":"raw_download"`) || !strings.Contains(logText, `"repo":"o/r"`) {
+		t.Fatalf("missing raw log fields:\n%s", logText)
+	}
+}
+
 type chunkedReader struct {
 	remaining int
 	chunkSize int
@@ -3153,6 +3375,7 @@ func TestLandingPage(t *testing.T) {
 			"push: disabled",
 			"release_download: disabled",
 			"archive_download: disabled",
+			"raw_download: disabled",
 			"lfs: disabled",
 			"release_metadata: disabled",
 			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
@@ -3190,6 +3413,7 @@ func TestLandingPage(t *testing.T) {
 		cfg.EnablePush = true
 		cfg.EnableReleaseDownload = true
 		cfg.EnableArchiveDownload = true
+		cfg.EnableRawDownload = true
 		cfg.EnableLFS = true
 		cfg.EnableReleaseMetadata = true
 		h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
@@ -3205,12 +3429,15 @@ func TestLandingPage(t *testing.T) {
 			"push: enabled",
 			"release_download: enabled",
 			"archive_download: enabled",
+			"raw_download: enabled",
 			"lfs: enabled",
 			"release_metadata: enabled",
 			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
 			"release_download: https://<relay>/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
 			"release_latest: https://<relay>/https://github.com/<owner>/<repo>/releases/latest/download/<asset>",
 			"archive_download: https://<relay>/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)",
+			"raw_download: https://<relay>/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
+			"raw_github: https://<relay>/https://github.com/<owner>/<repo>/raw/<ref>/<path>",
 			"lfs_batch: POST https://<relay>/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)",
 			"release_metadata_list: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases[?per_page=<n>&page=<n>]",
 			"release_metadata_latest: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/latest",
@@ -3275,6 +3502,7 @@ func TestLandingPage(t *testing.T) {
 				cfg := testConfig()
 				cfg.EnableReleaseDownload = tc.enableDownloads
 				cfg.EnableArchiveDownload = tc.enableDownloads
+				cfg.EnableRawDownload = tc.enableDownloads
 				cfg.EnableReleaseMetadata = tc.enableDownloads
 				h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
 
