@@ -32,7 +32,8 @@ func (p repoPolicy) allow(owner, repo string) bool {
 		return true
 	}
 	lowerOwner := strings.ToLower(owner)
-	lowerRepo := lowerOwner + "/" + strings.ToLower(repo)
+	lowerRepoName := strings.TrimSuffix(strings.ToLower(repo), ".git")
+	lowerRepo := lowerOwner + "/" + lowerRepoName
 	if _, blocked := p.blockedOwners[lowerOwner]; blocked {
 		return false
 	}

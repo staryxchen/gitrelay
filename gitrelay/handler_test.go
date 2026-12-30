@@ -3733,11 +3733,20 @@ func TestRepoPolicyEnforcement(t *testing.T) {
 			if rec.Code != http.StatusForbidden {
 				t.Fatalf("%s %s status=%d body=%q, want 403", tc.method, tc.path, rec.Code, rec.Body.String())
 			}
-			if strings.TrimSpace(rec.Body.String()) != "repository not allowed" {
-				t.Fatalf("%s %s body=%q, want %q", tc.method, tc.path, rec.Body.String(), "repository not allowed")
-			}
-			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
-				t.Fatalf("%s %s Content-Type=%q, want text/plain", tc.method, tc.path, ct)
+			if strings.HasSuffix(tc.path, "/info/lfs/objects/batch") {
+				if ct := rec.Header().Get("Content-Type"); ct != lfsBatchMediaType {
+					t.Fatalf("%s %s Content-Type=%q, want %q", tc.method, tc.path, ct, lfsBatchMediaType)
+				}
+				if strings.TrimSpace(rec.Body.String()) != `{"message":"repository not allowed"}` {
+					t.Fatalf("%s %s body=%q, want %q", tc.method, tc.path, rec.Body.String(), `{"message":"repository not allowed"}`)
+				}
+			} else {
+				if strings.TrimSpace(rec.Body.String()) != "repository not allowed" {
+					t.Fatalf("%s %s body=%q, want %q", tc.method, tc.path, rec.Body.String(), "repository not allowed")
+				}
+				if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+					t.Fatalf("%s %s Content-Type=%q, want text/plain", tc.method, tc.path, ct)
+				}
 			}
 			logOut := logs.String()
 			if !strings.Contains(logOut, `"error_kind":"repo_not_allowed"`) {
@@ -3790,6 +3799,7 @@ func TestRepoPolicyEnforcement(t *testing.T) {
 		for _, path := range []string{
 			"/https://github.com/bad-org/any.git/info/refs?service=git-upload-pack",
 			"/https://github.com/good-org/secret.git/info/refs?service=git-upload-pack",
+			"/https://github.com/good-org/secret.GIT/info/refs?service=git-upload-pack",
 		} {
 			rec := proxyRequest(t, h, http.MethodGet, path, nil, "")
 			if rec.Code != http.StatusForbidden || strings.TrimSpace(rec.Body.String()) != "repository not allowed" {
@@ -3818,6 +3828,7 @@ func TestRepoPolicyEnforcement(t *testing.T) {
 		}
 		for _, path := range []string{
 			"/https://github.com/my-org/huge-assets.git/info/refs?service=git-upload-pack",
+			"/https://github.com/my-org/huge-assets.GIT/info/refs?service=git-upload-pack",
 			"/https://github.com/my-org/huge-assets/releases/download/v1/big.bin",
 			"/https://github.com/my-org/huge-assets/archive/refs/heads/main.zip",
 			"/https://github.com/other-org/app.git/info/refs?service=git-upload-pack",

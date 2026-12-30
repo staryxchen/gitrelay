@@ -468,7 +468,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	if target.Owner != "" && target.Repo != "" && !h.cfg.RepoPolicy.allow(target.Owner, target.Repo) {
 		h.stats.rejectedRepoPolicy.Add(1)
 		errorKind = "repo_not_allowed"
-		http.Error(w, "repository not allowed", http.StatusForbidden)
+		writeTargetError(w, target.Action, "repository not allowed", http.StatusForbidden)
 		return
 	}
 	switch target.Action {
