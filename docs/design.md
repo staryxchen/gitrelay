@@ -120,5 +120,15 @@
 - **接受的代价**：根路径仅提供纯文本说明，不提供交互式网页表单或动态输入拼接；若希望保持历史 `400` 行为，需显式设置 `ENABLE_LANDING_PAGE=false`。
 - **重估条件**：若未来需要在独立管理面板中提供交互式配置能力，应与无状态转发进程解耦并单独设计鉴权边界，不在 `gitrelay` 内引入 HTML 渲染或前端资源。
 
+## ADR-15 通过环境变量配置启动期仓库白名单与黑名单（`ALLOWED_REPOS` / `BLOCKED_REPOS`）
+
+- **决策**：新增可选环境变量 `ALLOWED_REPOS` 与 `BLOCKED_REPOS`（默认均为空，未配置时放行全部语法合法的 GitHub 仓库，保持零破坏性兼容）。规则以逗号分隔，忽略前后空白与空段，仅接受精确仓库规则（`owner/repo`）与组织通配规则（`owner/*`）：启动时统一规范化为小写并去除仓库名末尾可选的单个 `.git` 后缀，随后沿用 `isValidOwner` 与 `isValidRepo` 严格校验语法；任何畸形规则、非法字符、`*/*` 或部分通配（如 `org/app-*`）均在绑定回环监听端口前直接失败退出。解析后的规则编译为不可变的小写 O(1) 哈希表（`allowedOwners`、`allowedRepos`、`blockedOwners`、`blockedRepos`），并在 `ServeHTTP` 完成 `parseTarget` 后、递增各路由上游计数器及读取请求体前完成策略判定：
+  - **拒绝优先（deny-overrides-allow）**：命中 `BLOCKED_REPOS` 的仓库一律拒绝；当 `ALLOWED_REPOS` 非空时，未命中 `ALLOWED_REPOS` 的仓库一律拒绝。
+  - **统一拒绝响应与观测**：被策略拦截的请求在拨号上游前返回 HTTP `403 Forbidden` 与纯文本正文 `repository not allowed`，结构化日志记录 `error_kind="repo_not_allowed"`（不记录原始 URL、查询参数、`Authorization` 或 `Cookie`），`/metrics` 新增 O(1) 标量计数器 `gitrelay_rejected_repo_policy_total`（不引入按组织或仓库展开的高基数标签）。
+  - **重定向目标同源校验**：`parseRedirectTarget`（Git Smart HTTP `info/refs` 改写）与 `parseDownloadRedirectTarget`（Release / Archive 服务端跟随）在重定向目标指向 `github.com` 时执行相同的仓库策略校验；若上游仓库改名或转移至策略外的仓库，立即返回 `502 Bad Gateway`（`error_kind="upstream_redirect"`）且不泄露或跟随被禁止的目标。
+- **原因与取舍**：在多人共享或 CI 专用 VPS 中，前置反代仅能按源 IP/mTLS 限制接入方，无法把转发范围收敛到指定组织或仓库。通过无依赖的启动期环境变量与 O(1) 静态映射实现仓库级访问控制，既防止非预期仓库消耗出口带宽，又不引入正则 ReDoS 风险、外部状态或运行期锁竞争。
+- **接受的代价**：不支持正则表达式、部分前缀通配（如 `org/app-*`）与免重启热更新；调整策略需更新环境文件并重启 `gitrelay`（`systemctl restart gitrelay`）。
+- **重估条件**：若未来需要在超大规模多租户场景下支持动态策略热更新或按用户差异化配额，应单独评估外部控制面，而不在无状态转发路径中引入正则或动态高基数指标。
+
 
 

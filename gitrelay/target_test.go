@@ -659,7 +659,7 @@ func TestParseRedirectTargetBoundaries(t *testing.T) {
 		{"308_relative", 308, relLoc},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseRedirectTarget(current, tt.code, []string{tt.loc})
+			got, err := parseRedirectTarget(current, tt.code, []string{tt.loc}, repoPolicy{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -708,7 +708,7 @@ func TestParseRedirectTargetBoundaries(t *testing.T) {
 	}
 	for _, tt := range rejects {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseRedirectTarget(tt.cur, tt.code, tt.locs)
+			got, err := parseRedirectTarget(tt.cur, tt.code, tt.locs, repoPolicy{})
 			if tt.loop {
 				if !errors.Is(err, errRedirectLoop) {
 					t.Fatalf("got=%+v err=%v", got, err)
@@ -745,7 +745,7 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		{"308_release_assets", 308, assetURL, assetURL},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseDownloadRedirectTarget(actionReleaseDownload, current, tt.code, []string{tt.loc})
+			got, err := parseDownloadRedirectTarget(actionReleaseDownload, current, tt.code, []string{tt.loc}, repoPolicy{})
 			if err != nil || got.String() != tt.want {
 				t.Fatalf("loc=%q got=%v err=%v", tt.loc, got, err)
 			}
@@ -787,7 +787,7 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		{"self_loop", 302, []string{current.String()}, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseDownloadRedirectTarget(actionReleaseDownload, current, tt.code, tt.locs)
+			got, err := parseDownloadRedirectTarget(actionReleaseDownload, current, tt.code, tt.locs, repoPolicy{})
 			if tt.loop {
 				if !errors.Is(err, errRedirectLoop) {
 					t.Fatalf("got=%v err=%v", got, err)
@@ -802,7 +802,7 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 
 	t.Run("302_relative_release_assets_host", func(t *testing.T) {
 		assetCur, _ := url.Parse(assetURL)
-		got, err := parseDownloadRedirectTarget(actionReleaseDownload, assetCur, http.StatusFound, []string{"/github-production-release-asset/2/uuid?sig=def"})
+		got, err := parseDownloadRedirectTarget(actionReleaseDownload, assetCur, http.StatusFound, []string{"/github-production-release-asset/2/uuid?sig=def"}, repoPolicy{})
 		want := "https://release-assets.githubusercontent.com/github-production-release-asset/2/uuid?sig=def"
 		if err != nil || got.String() != want {
 			t.Fatalf("got=%v err=%v, want %q", got, err, want)
@@ -821,7 +821,7 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		{"archive_github_rename", renamedArchiveURL, renamedArchiveURL},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseDownloadRedirectTarget(actionArchiveDownload, archiveCur, http.StatusFound, []string{tt.loc})
+			got, err := parseDownloadRedirectTarget(actionArchiveDownload, archiveCur, http.StatusFound, []string{tt.loc}, repoPolicy{})
 			if err != nil || got.String() != tt.want {
 				t.Fatalf("loc=%q got=%v err=%v", tt.loc, got, err)
 			}
@@ -833,10 +833,72 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		"https://codeload.github.com/o/r/%252e%252e/main",
 		"https://github.com/o/r/releases/download/v1/a.bin",
 	} {
-		if got, err := parseDownloadRedirectTarget(actionArchiveDownload, archiveCur, http.StatusFound, []string{loc}); !errors.Is(err, errUnsupportedRedirect) {
+		if got, err := parseDownloadRedirectTarget(actionArchiveDownload, archiveCur, http.StatusFound, []string{loc}, repoPolicy{}); !errors.Is(err, errUnsupportedRedirect) {
 			t.Fatalf("archive loc=%q got=%v err=%v", loc, got, err)
 		}
 	}
+
+	t.Run("repo_policy_enforced_on_github_redirects", func(t *testing.T) {
+		allowedOwners, allowedRepos, err := parseRepoRules("ALLOWED_REPOS", "my-org/*,golang/go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		blockedOwners, blockedRepos, err := parseRepoRules("BLOCKED_REPOS", "my-org/blocked")
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy := repoPolicy{
+			allowedOwners: allowedOwners,
+			allowedRepos:  allowedRepos,
+			blockedOwners: blockedOwners,
+			blockedRepos:  blockedRepos,
+		}
+
+		gitCur := smartTarget("my-org", "old", "/my-org/old.git/info/refs", "service=git-upload-pack", actionUploadPackRefs)
+		if _, err := parseRedirectTarget(gitCur, http.StatusMovedPermanently, []string{"https://github.com/my-org/new.git/info/refs?service=git-upload-pack"}, policy); err != nil {
+			t.Fatalf("allowed git redirect rejected: %v", err)
+		}
+		for _, loc := range []string{
+			"https://github.com/my-org/blocked.git/info/refs?service=git-upload-pack",
+			"https://github.com/other-org/repo.git/info/refs?service=git-upload-pack",
+		} {
+			if _, err := parseRedirectTarget(gitCur, http.StatusMovedPermanently, []string{loc}, policy); !errors.Is(err, errUnsupportedRedirect) {
+				t.Fatalf("disallowed git redirect %q err=%v, want errUnsupportedRedirect", loc, err)
+			}
+		}
+
+		relCur, _ := url.Parse("https://github.com/my-org/old/releases/latest/download/a.tar.gz")
+		if _, err := parseDownloadRedirectTarget(actionReleaseDownload, relCur, http.StatusFound, []string{assetURL}, policy); err != nil {
+			t.Fatalf("release asset host redirect rejected: %v", err)
+		}
+		if _, err := parseDownloadRedirectTarget(actionReleaseDownload, relCur, http.StatusFound, []string{"https://github.com/my-org/new/releases/download/v1/a.tar.gz"}, policy); err != nil {
+			t.Fatalf("allowed release github redirect rejected: %v", err)
+		}
+		for _, loc := range []string{
+			"https://github.com/my-org/blocked/releases/download/v1/a.tar.gz",
+			"https://github.com/other-org/repo/releases/download/v1/a.tar.gz",
+		} {
+			if _, err := parseDownloadRedirectTarget(actionReleaseDownload, relCur, http.StatusFound, []string{loc}, policy); !errors.Is(err, errUnsupportedRedirect) {
+				t.Fatalf("disallowed release redirect %q err=%v, want errUnsupportedRedirect", loc, err)
+			}
+		}
+
+		archCur, _ := url.Parse("https://github.com/my-org/old/archive/refs/heads/main.tar.gz")
+		if _, err := parseDownloadRedirectTarget(actionArchiveDownload, archCur, http.StatusFound, []string{codeloadURL}, policy); err != nil {
+			t.Fatalf("archive codeload redirect rejected: %v", err)
+		}
+		if _, err := parseDownloadRedirectTarget(actionArchiveDownload, archCur, http.StatusFound, []string{"https://github.com/golang/go/archive/refs/heads/main.tar.gz"}, policy); err != nil {
+			t.Fatalf("allowed archive github redirect rejected: %v", err)
+		}
+		for _, loc := range []string{
+			"https://github.com/my-org/blocked/archive/refs/heads/main.tar.gz",
+			"https://github.com/other-org/repo/archive/refs/heads/main.tar.gz",
+		} {
+			if _, err := parseDownloadRedirectTarget(actionArchiveDownload, archCur, http.StatusFound, []string{loc}, policy); !errors.Is(err, errUnsupportedRedirect) {
+				t.Fatalf("disallowed archive redirect %q err=%v, want errUnsupportedRedirect", loc, err)
+			}
+		}
+	})
 }
 
 var benchTargetSink target

@@ -61,6 +61,7 @@ type counters struct {
 	rejectedRateLimit   atomic.Int64
 	rejectedConcurrency atomic.Int64
 	rejectedMethod      atomic.Int64
+	rejectedRepoPolicy  atomic.Int64
 }
 
 type handler struct {
@@ -464,6 +465,12 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		repo = target.Owner + "/" + target.Repo
 	}
 	action = target.Action.logName()
+	if target.Owner != "" && target.Repo != "" && !h.cfg.RepoPolicy.allow(target.Owner, target.Repo) {
+		h.stats.rejectedRepoPolicy.Add(1)
+		errorKind = "repo_not_allowed"
+		http.Error(w, "repository not allowed", http.StatusForbidden)
+		return
+	}
 	switch target.Action {
 	case actionUploadPackRefs, actionReceivePackRefs:
 		h.stats.infoRefs.Add(1)
@@ -605,7 +612,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 &&
 		!(target.Action == actionReleaseMetadata && resp.StatusCode == http.StatusNotModified && len(resp.Header.Values("Location")) == 0) {
-		next, redirErr := parseRedirectTarget(target, resp.StatusCode, resp.Header.Values("Location"))
+		next, redirErr := parseRedirectTarget(target, resp.StatusCode, resp.Header.Values("Location"), h.cfg.RepoPolicy)
 		if redirErr != nil {
 			h.stats.upstreamErrors.Add(1)
 			kind, msg, _ := redirectErrorDetails(redirErr)
@@ -890,7 +897,7 @@ func (h *handler) doPublicDownloadRequest(r *http.Request, t target, upstreamMS 
 		if hops >= maxDownloadRedirects {
 			return nil, errRedirectLimit
 		}
-		next, redirErr := parseDownloadRedirectTarget(t.Action, current, resp.StatusCode, resp.Header.Values("Location"))
+		next, redirErr := parseDownloadRedirectTarget(t.Action, current, resp.StatusCode, resp.Header.Values("Location"), h.cfg.RepoPolicy)
 		if redirErr != nil {
 			return nil, redirErr
 		}
@@ -1048,6 +1055,7 @@ func (h *handler) metrics(w http.ResponseWriter) {
 		{"rejected_rate_limit_total", "counter", h.stats.rejectedRateLimit.Load()},
 		{"rejected_concurrency_total", "counter", h.stats.rejectedConcurrency.Load()},
 		{"rejected_method_total", "counter", h.stats.rejectedMethod.Load()},
+		{"rejected_repo_policy_total", "counter", h.stats.rejectedRepoPolicy.Load()},
 		{"uptime_seconds", "gauge", uptime},
 	} {
 		fmt.Fprintf(w, "# TYPE gitrelay_%s %s\ngitrelay_%s %d\n", m.name, m.kind, m.name, m.n)
