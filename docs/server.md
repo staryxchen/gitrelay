@@ -26,7 +26,7 @@ apt-get install -y caddy
 ```sh
 (
   set -eu
-  VERSION="v0.2.0"
+  VERSION="v0.2.2"
   case "$(uname -m)" in
     x86_64) ARCH="amd64" ;;
     aarch64) ARCH="arm64" ;;
@@ -60,6 +60,8 @@ apt-get install -y caddy
 ```
 
 解压后 `/opt/gitrelay/scripts/ops.sh`（可执行）与 `/opt/gitrelay/deploy/` 下的四个配置模板（`gitrelay.service`、`gitrelay.env.example`、`gitrelay.caddy`、`gitrelay.nginx.conf`）即已就绪；后续步骤可在 `/opt/gitrelay` 目录中直接执行 `./scripts/ops.sh` 与引用 `deploy/*`。
+
+`gitrelay-ops.tar.gz` 仅随 `v0.2.2` 及更新正式版本（或 `nightly`）提供；部署前建议在 GitHub Releases 查看最新标签并按需替换示例中的 `VERSION`。
 
 - **本地源码编译**：先在本地按 [AGENTS.md](../AGENTS.md) 编译出 `bin/gitrelay`，上传到 Linux 服务器后执行：
 
@@ -186,12 +188,12 @@ journalctl --disk-usage
 ```sh
 # 默认仅升级二进制（保持向后兼容；若 Release 包含 gitrelay-ops.tar.gz 会提示 --with-ops）
 ./scripts/ops.sh upgrade latest
-./scripts/ops.sh upgrade v0.2.0
+./scripts/ops.sh upgrade v0.2.2
 ./scripts/ops.sh upgrade nightly
 
 # 升级二进制并同步更新 ops.sh（可选通过 --templates-dir 暂存新版 deploy/* 参考模板）
-./scripts/ops.sh upgrade --with-ops v0.2.0
-./scripts/ops.sh upgrade --with-ops --templates-dir /opt/gitrelay/deploy-latest v0.2.0
+./scripts/ops.sh upgrade --with-ops v0.2.2
+./scripts/ops.sh upgrade --with-ops --templates-dir /opt/gitrelay/deploy-latest v0.2.2
 
 # 如需回滚到升级前自动备份的 /usr/local/bin/gitrelay.bak
 ./scripts/ops.sh rollback
@@ -202,6 +204,7 @@ journalctl --disk-usage
 - 若重启或健康检查失败，默认自动原子回滚到 `/usr/local/bin/gitrelay.bak` 并重新拉起服务，随后以非 `0` 退出码返回（传入 `--no-rollback` 可关闭自动回滚）。路径与下载地址可通过 `--bin`、`--env-file`、`--base-url` 覆盖。
 - 传入 `--with-ops` 时，在二进制升级与健康检查成功后，继续下载并校验 `gitrelay-ops.tar.gz` 的单条 `SHA256SUMS` 摘要，拒绝含绝对路径或 `..` 路径穿越的归档条目，解压 `scripts/ops.sh` 到临时目录并用 `bash -n` 校验语法，将旧脚本备份为 `<ops_path>.bak` 后原子替换（目标路径默认取当前脚本真实路径，可通过 `--ops-path PATH` 或环境变量 `OPS_SCRIPT_PATH` 覆盖）。
 - `--with-ops` 绝不覆盖 `/etc/systemd/system/`、`/etc/gitrelay/`、`/etc/caddy/` 或 `/etc/nginx/` 中的线上配置；如需查看新版参考模板，可附加 `--templates-dir DIR` 将新版 `deploy/*` 暂存到独立目录手工比对。
+- `--with-ops` 依赖 `gitrelay-ops.tar.gz`，仅适用于 `v0.2.2` 及更新正式版本（或 `nightly`）；升级至 `v0.2.2` 之前的版本仅支持不带 `--with-ops` 的纯二进制升级。升级前建议在 GitHub Releases 查看最新标签并替换示例版本号。
 - `rollback` 从 `/usr/local/bin/gitrelay.bak` 原子恢复二进制，重启服务并校验 `healthcheck` 与 `systemctl is-active`。
 
 ### 4.1 手工步骤（无 ops.sh 或需 `gh attestation` 校验时）
@@ -211,7 +214,7 @@ journalctl --disk-usage
 ```sh
 (
   set -eu
-  VERSION="v0.2.0"
+  VERSION="v0.2.2"
   case "$(uname -m)" in
     x86_64) ARCH="amd64" ;;
     aarch64) ARCH="arm64" ;;
