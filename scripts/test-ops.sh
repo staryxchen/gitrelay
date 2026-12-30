@@ -96,12 +96,18 @@ EOF
 
   cat > "${stubs}/curl" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${STUB_CURL_LOG:-}" ]]; then
+  echo "$*" >> "$STUB_CURL_LOG"
+fi
 out=""
 url=""
 while (( $# > 0 )); do
   case "$1" in
     -o)
       out="$2"
+      shift 2
+      ;;
+    --connect-timeout|--max-time)
       shift 2
       ;;
     -*)
@@ -352,6 +358,9 @@ test_help_output() {
   grep -q 'ENABLE_LFS' <<< "$out"
   grep -q 'ENABLE_RELEASE_METADATA' <<< "$out"
   grep -q 'release-metadata' <<< "$out"
+  grep -q "latest" <<< "$out"
+  grep -q 'CURL_CONNECT_TIMEOUT' <<< "$out"
+  grep -q 'CURL_MAX_TIME' <<< "$out"
 }
 
 test_upgrade_success_amd64() {
@@ -2624,6 +2633,127 @@ EOF
   grep -q '^upgraded: .* (gitrelay v0\.2\.0 ' <<< "$ok_out"
 }
 
+test_upgrade_latest_alias_and_base_url() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local ops_target="${dir}/ops-installed.sh"
+  echo "LISTEN_ADDR=127.0.0.1:18080" > "$envf"
+  prepare_release_dir "${dir}/release" "amd64" "v0.3.0" "pass"
+  prepare_ops_bundle_in_release "${dir}/release" $'#!/usr/bin/env bash\necho "ops-latest"' 0
+
+  # 1. upgrade latest without --base-url resolves to /releases/latest/download for binary, SHA256SUMS, and ops bundle
+  local curl_log="${dir}/curl-latest.log"
+  local out
+  out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    STUB_CURL_LOG="$curl_log" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" --with-ops --ops-path "$ops_target" latest
+  )"
+  grep -q '^upgraded: ' <<< "$out"
+  grep -q '^upgraded ops script: ' <<< "$out"
+  "$bin" --version | grep -q 'v0.3.0'
+  grep -q 'https://github.com/staryxchen/gitrelay/releases/latest/download/gitrelay-linux-amd64$' "$curl_log"
+  grep -q 'https://github.com/staryxchen/gitrelay/releases/latest/download/SHA256SUMS$' "$curl_log"
+  grep -q 'https://github.com/staryxchen/gitrelay/releases/latest/download/gitrelay-ops.tar.gz$' "$curl_log"
+  if grep -q '/releases/download/latest/' "$curl_log"; then
+    echo "unexpected /releases/download/latest/ URL in curl log" >&2
+    return 1
+  fi
+
+  # 2. upgrade latest with explicit --base-url preserves --base-url unchanged
+  local curl_custom_log="${dir}/curl-custom-base.log"
+  prepare_release_dir "${dir}/release-custom" "amd64" "v0.4.0" "pass"
+  out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release-custom" \
+    STUB_CURL_LOG="$curl_custom_log" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" --base-url "https://relay.example.com/mirror/latest/" latest
+  )"
+  grep -q '^upgraded: ' <<< "$out"
+  "$bin" --version | grep -q 'v0.4.0'
+  grep -q 'https://relay.example.com/mirror/latest/gitrelay-linux-amd64$' "$curl_custom_log"
+  grep -q 'https://relay.example.com/mirror/latest/SHA256SUMS$' "$curl_custom_log"
+
+  # 3. explicit version tag still uses /releases/download/<version>
+  local curl_tag_log="${dir}/curl-tag.log"
+  prepare_release_dir "${dir}/release-tag" "amd64" "v0.5.0" "pass"
+  out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release-tag" \
+    STUB_CURL_LOG="$curl_tag_log" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" v0.5.0
+  )"
+  grep -q '^upgraded: ' <<< "$out"
+  grep -q 'https://github.com/staryxchen/gitrelay/releases/download/v0.5.0/gitrelay-linux-amd64$' "$curl_tag_log"
+  grep -q 'https://github.com/staryxchen/gitrelay/releases/download/v0.5.0/SHA256SUMS$' "$curl_tag_log"
+}
+
+test_upgrade_curl_timeouts_default_custom_and_validation() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local ops_target="${dir}/ops-installed.sh"
+  echo "LISTEN_ADDR=127.0.0.1:18080" > "$envf"
+  prepare_release_dir "${dir}/release" "amd64" "v0.2.0" "pass"
+  prepare_ops_bundle_in_release "${dir}/release" $'#!/usr/bin/env bash\necho "ops-v2"' 0
+
+  # 1. Default timeouts (15 / 300) passed to binary, SHA256SUMS, and ops bundle curl calls
+  local default_log="${dir}/curl-default-timeout.log"
+  STUB_ARCH=x86_64 \
+  STUB_RELEASE_DIR="${dir}/release" \
+  STUB_CURL_LOG="$default_log" \
+  run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" --with-ops --ops-path "$ops_target" v0.2.0 >/dev/null
+  [[ "$(wc -l < "$default_log" | tr -d ' ')" == "3" ]]
+  [[ "$(grep -c -- '--connect-timeout 15 --max-time 300' "$default_log")" == "3" ]]
+
+  # 2. Custom CURL_CONNECT_TIMEOUT and CURL_MAX_TIME passed to all upgrade curl calls
+  local custom_log="${dir}/curl-custom-timeout.log"
+  prepare_release_dir "${dir}/release-v3" "amd64" "v0.3.0" "pass"
+  prepare_ops_bundle_in_release "${dir}/release-v3" $'#!/usr/bin/env bash\necho "ops-v3"' 0
+  STUB_ARCH=x86_64 \
+  STUB_RELEASE_DIR="${dir}/release-v3" \
+  STUB_CURL_LOG="$custom_log" \
+  CURL_CONNECT_TIMEOUT=7 \
+  CURL_MAX_TIME=45 \
+  run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" --with-ops --ops-path "$ops_target" v0.3.0 >/dev/null
+  [[ "$(wc -l < "$custom_log" | tr -d ' ')" == "3" ]]
+  [[ "$(grep -c -- '--connect-timeout 7 --max-time 45' "$custom_log")" == "3" ]]
+
+  # 3. Invalid timeout values (zero, negative, non-numeric, float) are rejected before invoking curl
+  local bad_log="${dir}/curl-invalid-timeout.log"
+  local bad_val err_out
+  for bad_val in 0 00 -1 abc 1.5; do
+    if err_out="$(
+      STUB_ARCH=x86_64 \
+      STUB_RELEASE_DIR="${dir}/release" \
+      STUB_CURL_LOG="$bad_log" \
+      CURL_CONNECT_TIMEOUT="$bad_val" \
+      run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" v0.2.0 2>&1
+    )"; then
+      echo "expected invalid CURL_CONNECT_TIMEOUT=${bad_val} to fail" >&2
+      return 1
+    fi
+    grep -q 'invalid CURL_CONNECT_TIMEOUT' <<< "$err_out"
+
+    if err_out="$(
+      STUB_ARCH=x86_64 \
+      STUB_RELEASE_DIR="${dir}/release" \
+      STUB_CURL_LOG="$bad_log" \
+      CURL_MAX_TIME="$bad_val" \
+      run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" v0.2.0 2>&1
+    )"; then
+      echo "expected invalid CURL_MAX_TIME=${bad_val} to fail" >&2
+      return 1
+    fi
+    grep -q 'invalid CURL_MAX_TIME' <<< "$err_out"
+  done
+  [[ ! -e "$bad_log" ]]
+}
+
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
 run_test "help documents new commands and flags" test_help_output
 run_test "upgrade succeeds on x86_64/amd64 with backup and atomic swap" test_upgrade_success_amd64
@@ -2670,5 +2800,7 @@ run_test "status surfaces collapsed healthcheck stderr and preserves empty-stder
 run_test "wait_for_gitrelay_healthy surfaces stderr and bounded journalctl tail on exhaustion" test_wait_healthy_exhaustion_stderr_and_journal_tail
 run_test "wait_for_gitrelay_healthy breaks early on systemd failed state" test_wait_healthy_breaks_early_on_failed_state
 run_test "wait_for_gitrelay_healthy continues polling on systemd activating state" test_wait_healthy_continues_polling_on_activating_state
+run_test "upgrade latest resolves /releases/latest/download and preserves --base-url and explicit tags" test_upgrade_latest_alias_and_base_url
+run_test "upgrade applies default and custom curl timeouts and rejects invalid values before curl" test_upgrade_curl_timeouts_default_custom_and_validation
 
 finish_tests

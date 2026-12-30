@@ -16,6 +16,7 @@ usage:
 
 Manage Caddy allowlist IPs, inspect runtime health, upgrade/rollback gitrelay binaries,
 and toggle optional gitrelay features.
+Upgrade <VERSION> accepts a release tag (e.g. v0.2.0, nightly) or 'latest'.
 
 Feature names:
   auth-passthrough   ENABLE_AUTH_PASSTHROUGH (private repo credential passthrough)
@@ -36,6 +37,8 @@ Environment overrides:
   JOURNALCTL_BIN        journalctl binary (default: journalctl)
   SS_BIN                ss binary (default: ss)
   CURL_BIN              curl binary (default: curl)
+  CURL_CONNECT_TIMEOUT  curl connect timeout in seconds for upgrade downloads (default: 15)
+  CURL_MAX_TIME         curl max transfer time in seconds for upgrade downloads (default: 300)
   SHA256SUM_BIN         sha256sum binary (default: sha256sum)
   UNAME_BIN             uname binary (default: uname)
   INSTALL_BIN           install binary (default: install)
@@ -88,6 +91,16 @@ SYSTEMCTL_CMD="${SYSTEMCTL_BIN:-systemctl}"
 JOURNALCTL_CMD="${JOURNALCTL_BIN:-journalctl}"
 SS_CMD="${SS_BIN:-ss}"
 CURL_CMD="${CURL_BIN:-curl}"
+CURL_CONNECT_TIMEOUT_VAL="${CURL_CONNECT_TIMEOUT:-15}"
+CURL_MAX_TIME_VAL="${CURL_MAX_TIME:-300}"
+if [[ ! "$CURL_CONNECT_TIMEOUT_VAL" =~ ^[0-9]+$ ]] || (( 10#$CURL_CONNECT_TIMEOUT_VAL <= 0 )); then
+  echo "error: invalid CURL_CONNECT_TIMEOUT '${CURL_CONNECT_TIMEOUT_VAL}' (expected positive integer)" >&2
+  exit 1
+fi
+if [[ ! "$CURL_MAX_TIME_VAL" =~ ^[0-9]+$ ]] || (( 10#$CURL_MAX_TIME_VAL <= 0 )); then
+  echo "error: invalid CURL_MAX_TIME '${CURL_MAX_TIME_VAL}' (expected positive integer)" >&2
+  exit 1
+fi
 SHA256SUM_CMD="${SHA256SUM_BIN:-sha256sum}"
 UNAME_CMD="${UNAME_BIN:-uname}"
 INSTALL_CMD="${INSTALL_BIN:-install}"
@@ -1386,7 +1399,7 @@ upgrade_ops_bundle() {
     return 1
   fi
 
-  if ! "$CURL_CMD" -fsSL -o "${tmp_dir}/${ops_bundle}" "${base_url}/${ops_bundle}"; then
+  if ! "$CURL_CMD" -fsSL --connect-timeout "$CURL_CONNECT_TIMEOUT_VAL" --max-time "$CURL_MAX_TIME_VAL" -o "${tmp_dir}/${ops_bundle}" "${base_url}/${ops_bundle}"; then
     echo "error: failed to download ${base_url}/${ops_bundle}" >&2
     return 1
   fi
@@ -1564,7 +1577,11 @@ cmd_upgrade() {
 
   local bin_name="gitrelay-linux-${arch}"
   if [[ -z "$base_url" ]]; then
-    base_url="https://github.com/staryxchen/gitrelay/releases/download/${version}"
+    if [[ "$version" == "latest" ]]; then
+      base_url="https://github.com/staryxchen/gitrelay/releases/latest/download"
+    else
+      base_url="https://github.com/staryxchen/gitrelay/releases/download/${version}"
+    fi
   else
     base_url="${base_url%/}"
   fi
@@ -1581,11 +1598,11 @@ cmd_upgrade() {
 
   tmp_dir="$(mktemp -d)"
 
-  if ! "$CURL_CMD" -fsSL -o "${tmp_dir}/${bin_name}" "${base_url}/${bin_name}"; then
+  if ! "$CURL_CMD" -fsSL --connect-timeout "$CURL_CONNECT_TIMEOUT_VAL" --max-time "$CURL_MAX_TIME_VAL" -o "${tmp_dir}/${bin_name}" "${base_url}/${bin_name}"; then
     echo "error: failed to download ${base_url}/${bin_name}" >&2
     return 1
   fi
-  if ! "$CURL_CMD" -fsSL -o "${tmp_dir}/SHA256SUMS" "${base_url}/SHA256SUMS"; then
+  if ! "$CURL_CMD" -fsSL --connect-timeout "$CURL_CONNECT_TIMEOUT_VAL" --max-time "$CURL_MAX_TIME_VAL" -o "${tmp_dir}/SHA256SUMS" "${base_url}/SHA256SUMS"; then
     echo "error: failed to download ${base_url}/SHA256SUMS" >&2
     return 1
   fi
