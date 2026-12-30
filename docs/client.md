@@ -127,7 +127,7 @@ curl -fsS https://relay.example.com/https://api.github.com/repos/OWNER/REPO/rele
 curl -fsS "https://relay.example.com/api.github.com/repos/OWNER/REPO/tags?per_page=10&page=1"
 ```
 
-- **边界提醒**：`gitrelay` 默认仅代理 Git Smart HTTP；公开 Release 资产下载、公开 Archive 源码包下载、公开 Raw 文件下载、只读 Git LFS 代理与公开 Release/Tag 元数据 API 需服务端分别显式开启 `ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true`、`ENABLE_RAW_DOWNLOAD=true`、`ENABLE_LFS=true` 与 `ENABLE_RELEASE_METADATA=true`。默认未开启 `ENABLE_RAW_DOWNLOAD` 时，`raw.githubusercontent.com` 与 `/raw/` 路径返回 `400`（`HEAD` 返回 `405`）；默认未开启 `ENABLE_LFS` 时，克隆含 LFS 资产的仓库会返回 `403`。
+- **边界提醒**：`gitrelay` 默认仅代理 Git Smart HTTP；公开 Release 资产下载、公开 Archive 源码包下载、公开 Raw 文件下载、只读 Git LFS 代理与公开 Release/Tag 元数据 API 需服务端分别显式开启 `ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true`、`ENABLE_RAW_DOWNLOAD=true`、`ENABLE_LFS=true` 与 `ENABLE_RELEASE_METADATA=true`。未开启对应开关时，上述合法路径的请求统一返回 `403`（`HEAD` 在未开启对应能力时返回 `405`）。
 
 ## 5. 端到端自检与常见报错排查
 
@@ -168,10 +168,10 @@ E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUM
 | `401` 且报 `terminal prompts disabled` | 服务端已开启认证透传，但本地未给 `relay.example.com` 配置 `credential.helper` 或凭据无效 | 按第 3 节配置辅助器，用 `git config --show-origin --get-all credential.https://relay.example.com.helper` 核对首条为空值重置，再用 `printf "protocol=https\nhost=relay.example.com\n\n" \| git credential fill` 自检 |
 | 访问私有仓库或 LFS batch 返回 `403`（`authentication passthrough is disabled on this relay`） | 服务端未开启 `ENABLE_AUTH_PASSTHROUGH=true`，上游返回 `401` 后由中继直接以 `403` 拒绝 | 联系服务端开启 `ENABLE_AUTH_PASSTHROUGH=true`，或改用直连访问私有仓库 |
 | `git push` 返回 `403`（`git push is disabled on this relay`） | 服务端处于默认只读模式（未开启 `ENABLE_PUSH`） | 如需直推，按第 2 节配置 `pushInsteadOf` 或请服务端开启 `ENABLE_PUSH` |
-| 下载公开 Release / Archive 返回 `403`（`release downloads are disabled on this relay` / `archive downloads are disabled on this relay`） | 路径格式合法，但服务端未开启对应可选下载开关 | 联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true` 或 `ENABLE_ARCHIVE_DOWNLOAD=true` |
+| 下载公开 Release / Archive / Raw 返回 `403`（`release downloads are disabled on this relay` / `archive downloads are disabled on this relay` / `raw downloads are disabled on this relay`） | 路径格式合法，但服务端未开启对应可选下载开关 | 联系服务端开启 `ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true` 或 `ENABLE_RAW_DOWNLOAD=true` |
 | Git LFS 拉取或推送返回 `403`（`git lfs is disabled on this relay` / `git lfs upload is disabled on this relay`） | 服务端未开启 `ENABLE_LFS=true`，或触发了 LFS 上传（只读 LFS 代理无条件拒绝 `operation: "upload"`，与 `ENABLE_PUSH` 无关） | 联系服务端开启 `ENABLE_LFS=true`；只读中继不支持 LFS 上传，推送请直连上游 |
 | 查询 Release/Tag 元数据 API 返回 `403`（`release metadata proxy is disabled on this relay`） | 路径格式合法，但服务端未开启 `ENABLE_RELEASE_METADATA=true` | 联系服务端开启 `ENABLE_RELEASE_METADATA=true` |
-| 请求返回 `400`（如 `missing GitHub path suffix`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（缺少 Git Smart HTTP 或下载后缀）、使用了非 `https://github.com` 协议/主机、携带非法查询参数，或访问了未开启 `ENABLE_RAW_DOWNLOAD` 的 Raw 路径及不支持的 GitHub 路径（如 `/blob/`） | 核对目标地址格式并使用 `git clone` / `curl` 请求受支持端点；如需拉取公开 Raw 文件请联系服务端开启 `ENABLE_RAW_DOWNLOAD=true` |
+| 请求返回 `400`（如 `missing GitHub path suffix`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（缺少 Git Smart HTTP 或下载后缀）、使用了非 `https://github.com` 协议/主机、携带非法查询参数，或访问了不支持的 GitHub 路径（如 `/blob/`） | 核对目标地址格式并使用 `git clone` / `curl` 请求受支持端点 |
 | 请求返回 `413`（响应体包含当前生效的 MiB 与字节上限） | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB、LFS batch 固定 1 MiB） | 拆分提交历史后再推送，或按需由服务端调整 `GIT_REQUEST_MAX_BYTES` / `GIT_PUSH_MAX_BYTES` |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
 | 请求返回 `502`（`upstream redirect loop` / `upstream redirect limit exceeded` / `unsupported upstream redirect`） | 上游重定向发生自环、下载跳转超过 2 跳上限，或重定向未通过校验（如 `POST` 重定向、跨主机跳转、非法目标） | 用 `git ls-remote` 或 `curl -I` 检查上游真实地址与跳转链，或联系服务端查日志 |

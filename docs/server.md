@@ -374,7 +374,7 @@ curl -s http://127.0.0.1:8080/metrics
 
 每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download`、`archive_download`、`raw_download`、`lfs_batch`、`lfs_download` 或 `release_metadata`）、`repo`（校验后的 `owner/repo`；`lfs_download` 为对象存储 URL 时不记录 `repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
 
-发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release/Archive 文件名、LFS 对象路径/改写前后 `href`/预签名查询参数或重定向 `Location`。其中 `feature_disabled` 表示请求命中了结构合法但服务端未开启的可选能力路由（`git push`、公开 Release、公开 Archive 下载、未开启时的 Git LFS，或只读 LFS 下的 `operation: "upload"`，响应 `403`），`invalid_target` 表示 URL 格式错误或不支持的 GitHub 路径（响应 `400`），`upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 与 LFS 路径上的 `3xx` 或 Release/Archive 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release/Archive 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release/Archive 2 跳内跟随不设置 `error_kind`。
+发生拒绝或失败时附加 `error_kind`。所有日志均不记录 `Authorization`、`Cookie`、原始 URL、查询参数、请求头、Release/Archive/Raw 文件名、LFS 对象路径/改写前后 `href`/预签名查询参数或重定向 `Location`。其中 `feature_disabled` 表示请求命中了结构合法但服务端未开启的可选能力路由（`git push`、公开 Release、公开 Archive、公开 Raw 下载、未开启时的 Git LFS、公开 Release/Tag 元数据 API，或只读 LFS 下的 `operation: "upload"`，响应 `403`），`invalid_target` 表示 URL 格式错误或不支持的 GitHub 路径（响应 `400`），`upstream_redirect` 表示未通过重定向校验（响应 `502`，含 `git-receive-pack` 与 LFS 路径上的 `3xx` 或 Release/Archive/Raw 非白名单跳转），`upstream_redirect_loop` 表示重定向自环（响应 `502`），`upstream_redirect_limit` 表示 Release/Archive/Raw 跳转超过 2 跳上限（响应 `502`）；校验通过的 `info/refs` 改写或 Release/Archive/Raw 2 跳内跟随不设置 `error_kind`。
 
 ### 6.4 `/metrics` 指标
 

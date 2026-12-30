@@ -406,9 +406,9 @@ func TestParseTargetErrorMessages(t *testing.T) {
 		{
 			name:    "disallowed_host_lfs_off",
 			method:  http.MethodGet,
-			path:    "/https://raw.githubusercontent.com/o/r/main/a.txt",
+			path:    "/https://evil.example/o/r/main/a.txt",
 			wantErr: "disallowed upstream host: only https://github.com URLs are supported",
-			forbid:  []string{"raw.githubusercontent.com"},
+			forbid:  []string{"evil.example"},
 		},
 		{
 			name:     "disallowed_host_lfs_on",
@@ -494,6 +494,10 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodGet, "/https://github.com/o/r/releases/latest/download/a.zip", "release downloads are disabled on this relay"},
 		{http.MethodGet, "/https://github.com/o/r/archive/refs/heads/main.tar.gz", "archive downloads are disabled on this relay"},
 		{http.MethodGet, "/https://github.com/o/r/archive/a52073a.zip", "archive downloads are disabled on this relay"},
+		{http.MethodGet, "/https://raw.githubusercontent.com/o/r/main/a.txt", "raw downloads are disabled on this relay"},
+		{http.MethodGet, "/raw.githubusercontent.com/o/r/main/a.txt", "raw downloads are disabled on this relay"},
+		{http.MethodGet, "/https://github.com/o/r/raw/main/a.txt", "raw downloads are disabled on this relay"},
+		{http.MethodGet, "/github.com/o/r/raw/refs/heads/main/dir/a.txt", "raw downloads are disabled on this relay"},
 		{http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch", "git lfs is disabled on this relay"},
 		{http.MethodPost, "/https://github.com/o/r/info/lfs/objects/batch", "git lfs is disabled on this relay"},
 		{http.MethodGet, "/https://api.github.com/repos/o/r/releases", "release metadata proxy is disabled on this relay"},
@@ -536,7 +540,15 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodGet, "/https://github.com/o/r.git/info/refs?service=git-receive-pack&extra=1"},
 		{http.MethodPost, "/https://github.com/o/r.git/git-receive-pack?extra=1"},
 		{http.MethodGet, "/https://github.com/o/r/blob/main/README.md"},
-		{http.MethodGet, "/https://raw.githubusercontent.com/o/r/main/a.txt"},
+		{http.MethodGet, "/https://raw.githubusercontent.com/o/r/main/a.txt?token=1"},
+		{http.MethodGet, "/https://raw.githubusercontent.com/o/r.git/main/a.txt"},
+		{http.MethodGet, "/https://raw.githubusercontent.com/o/r/main"},
+		{http.MethodPost, "/https://raw.githubusercontent.com/o/r/main/a.txt"},
+		{http.MethodGet, "/https://github.com/o/r/raw/main/a.txt?token=1"},
+		{http.MethodGet, "/https://github.com/o/r.git/raw/main/a.txt"},
+		{http.MethodGet, "/https://github.com/o/r/raw/main"},
+		{http.MethodGet, "/https://github.com/o/r/raw/main/../a.txt"},
+		{http.MethodPost, "/https://github.com/o/r/raw/main/a.txt"},
 		{http.MethodGet, "/https://github.com/o/r.git/info/lfs/objects/batch"},
 		{http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch?extra=1"},
 		{http.MethodGet, "/https://objects.githubusercontent.com/github-production-lfs-object-1/abc"},
@@ -638,68 +650,75 @@ func TestParseRawTargetBoundaries(t *testing.T) {
 		method, path string
 		allowRaw     bool
 		ok           bool
+		wantDisabled bool
 		wantURL      string
 	}{
-		// Disabled rejects both URL forms with 400 (non-feature-disabled).
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md", false, false, ""},
-		{"HEAD", "/https://raw.githubusercontent.com/o/r/main/README.md", false, false, ""},
-		{"GET", "/raw.githubusercontent.com/o/r/main/README.md", false, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main/README.md", false, false, ""},
-		{"HEAD", "/https://github.com/o/r/raw/main/README.md", false, false, ""},
+		// Disabled rejects valid raw paths with errRawDisabled (403) and malformed paths with 400.
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md", false, false, true, ""},
+		{"HEAD", "/https://raw.githubusercontent.com/o/r/main/README.md", false, false, true, ""},
+		{"GET", "/raw.githubusercontent.com/o/r/main/README.md", false, false, true, ""},
+		{"GET", "/https://github.com/o/r/raw/main/README.md", false, false, true, ""},
+		{"HEAD", "/https://github.com/o/r/raw/main/README.md", false, false, true, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md?token=1", false, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r.git/main/README.md", false, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main", false, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/README.md?token=1", false, false, false, ""},
+		{"GET", "/https://github.com/o/r.git/raw/main/README.md", false, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main", false, false, false, ""},
 
 		// Valid raw.githubusercontent.com forms.
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md", true, true, "https://raw.githubusercontent.com/o/r/main/README.md"},
-		{"HEAD", "/https:/raw.githubusercontent.com/o/r/refs/heads/main/scripts/install.sh", true, true, "https://raw.githubusercontent.com/o/r/refs/heads/main/scripts/install.sh"},
-		{"GET", "/raw.githubusercontent.com/o/r/v1.0.0/dir/file.txt", true, true, "https://raw.githubusercontent.com/o/r/v1.0.0/dir/file.txt"},
-		{"GET", "/HTTPS://RAW.GITHUBUSERCONTENT.COM/o/r/main/dir/my%20file.txt", true, true, "https://raw.githubusercontent.com/o/r/main/dir/my%20file.txt"},
-		{"GET", exactRawHostSegs, true, true, "https://raw.githubusercontent.com/o/r/main" + strings.Repeat("/a", maxRawPathSegments-3)},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md", true, true, false, "https://raw.githubusercontent.com/o/r/main/README.md"},
+		{"HEAD", "/https:/raw.githubusercontent.com/o/r/refs/heads/main/scripts/install.sh", true, true, false, "https://raw.githubusercontent.com/o/r/refs/heads/main/scripts/install.sh"},
+		{"GET", "/raw.githubusercontent.com/o/r/v1.0.0/dir/file.txt", true, true, false, "https://raw.githubusercontent.com/o/r/v1.0.0/dir/file.txt"},
+		{"GET", "/HTTPS://RAW.GITHUBUSERCONTENT.COM/o/r/main/dir/my%20file.txt", true, true, false, "https://raw.githubusercontent.com/o/r/main/dir/my%20file.txt"},
+		{"GET", exactRawHostSegs, true, true, false, "https://raw.githubusercontent.com/o/r/main" + strings.Repeat("/a", maxRawPathSegments-3)},
 
 		// Valid github.com/<owner>/<repo>/raw/... forms.
-		{"GET", "/https://github.com/o/r/raw/main/README.md", true, true, "https://github.com/o/r/raw/main/README.md"},
-		{"HEAD", "/https:/github.com/o/r/raw/refs/tags/v1.0.0/scripts/install.sh", true, true, "https://github.com/o/r/raw/refs/tags/v1.0.0/scripts/install.sh"},
-		{"GET", "/github.com/o/r/raw/main/dir/file%2B1.txt", true, true, "https://github.com/o/r/raw/main/dir/file+1.txt"},
-		{"GET", "/HTTPS://GitHub.com/o/r/raw/main/README.md", true, true, "https://github.com/o/r/raw/main/README.md"},
-		{"GET", exactGitHubRawSegs, true, true, "https://github.com/o/r/raw/main" + strings.Repeat("/a", maxRawPathSegments-4)},
+		{"GET", "/https://github.com/o/r/raw/main/README.md", true, true, false, "https://github.com/o/r/raw/main/README.md"},
+		{"HEAD", "/https:/github.com/o/r/raw/refs/tags/v1.0.0/scripts/install.sh", true, true, false, "https://github.com/o/r/raw/refs/tags/v1.0.0/scripts/install.sh"},
+		{"GET", "/github.com/o/r/raw/main/dir/file%2B1.txt", true, true, false, "https://github.com/o/r/raw/main/dir/file+1.txt"},
+		{"GET", "/HTTPS://GitHub.com/o/r/raw/main/README.md", true, true, false, "https://github.com/o/r/raw/main/README.md"},
+		{"GET", exactGitHubRawSegs, true, true, false, "https://github.com/o/r/raw/main" + strings.Repeat("/a", maxRawPathSegments-4)},
 
 		// Invalid methods, queries, ports, userinfo, schemes, and blob paths.
-		{"POST", "/https://raw.githubusercontent.com/o/r/main/README.md", true, false, ""},
-		{"POST", "/https://github.com/o/r/raw/main/README.md", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md?token=1", true, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main/README.md?token=1", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com:443/o/r/main/README.md", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com:8443/o/r/main/README.md", true, false, ""},
-		{"GET", "/https://u:p@raw.githubusercontent.com/o/r/main/README.md", true, false, ""},
-		{"GET", "/http://raw.githubusercontent.com/o/r/main/README.md", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com.evil.test/o/r/main/README.md", true, false, ""},
-		{"GET", "/https://github.com/o/r/blob/main/README.md", true, false, ""},
-		{"GET", "/https://github.com/o/r/RAW/main/README.md", true, false, ""},
+		{"POST", "/https://raw.githubusercontent.com/o/r/main/README.md", true, false, false, ""},
+		{"POST", "/https://github.com/o/r/raw/main/README.md", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md?token=1", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/README.md?token=1", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com:443/o/r/main/README.md", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com:8443/o/r/main/README.md", true, false, false, ""},
+		{"GET", "/https://u:p@raw.githubusercontent.com/o/r/main/README.md", true, false, false, ""},
+		{"GET", "/http://raw.githubusercontent.com/o/r/main/README.md", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com.evil.test/o/r/main/README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/RAW/main/README.md", true, false, false, ""},
 
 		// Invalid segment counts, .git suffix, traversal, encoded slashes/backslashes, control chars, length limits.
-		{"GET", "/https://raw.githubusercontent.com/o/r/main", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/", true, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main", true, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main/", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r.git/main/README.md", true, false, ""},
-		{"GET", "/https://github.com/o/r.git/raw/main/README.md", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main//README.md", true, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main//README.md", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/./README.md", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/../README.md", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/%2e%2e/README.md", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/dir%2Ffile.txt", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/dir%252Ffile.txt", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/dir%5Cfile.txt", true, false, ""},
-		{"GET", "/https://raw.githubusercontent.com/o/r/main/bad%00file.txt", true, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main/../README.md", true, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main/%2e%2e/README.md", true, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main/dir%2Ffile.txt", true, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main/dir%252Ffile.txt", true, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main/dir%5Cfile.txt", true, false, ""},
-		{"GET", "/https://github.com/o/r/raw/main/bad%1Ffile.txt", true, false, ""},
-		{"GET", tooManyRawHostSegs, true, false, ""},
-		{"GET", tooManyGitHubRawSegs, true, false, ""},
-		{"GET", tooLongRawHostPath, true, false, ""},
-		{"GET", tooLongGitHubRawPath, true, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r.git/main/README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r.git/raw/main/README.md", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main//README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main//README.md", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/./README.md", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/../README.md", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/%2e%2e/README.md", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/dir%2Ffile.txt", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/dir%252Ffile.txt", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/dir%5Cfile.txt", true, false, false, ""},
+		{"GET", "/https://raw.githubusercontent.com/o/r/main/bad%00file.txt", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/../README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/%2e%2e/README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/dir%2Ffile.txt", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/dir%252Ffile.txt", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/dir%5Cfile.txt", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/raw/main/bad%1Ffile.txt", true, false, false, ""},
+		{"GET", tooManyRawHostSegs, true, false, false, ""},
+		{"GET", tooManyGitHubRawSegs, true, false, false, ""},
+		{"GET", tooLongRawHostPath, true, false, false, ""},
+		{"GET", tooLongGitHubRawPath, true, false, false, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {
@@ -708,8 +727,11 @@ func TestParseRawTargetBoundaries(t *testing.T) {
 			if (err == nil) != tt.ok {
 				t.Fatalf("allowRaw=%v got=%+v err=%v", tt.allowRaw, got, err)
 			}
-			if !tt.allowRaw && errors.Is(err, errFeatureDisabled) {
-				t.Fatalf("disabled raw path returned errFeatureDisabled: %v", err)
+			if tt.wantDisabled && !errors.Is(err, errRawDisabled) {
+				t.Fatalf("err=%v, want errRawDisabled", err)
+			}
+			if !tt.ok && !tt.wantDisabled && errors.Is(err, errFeatureDisabled) {
+				t.Fatalf("invalid raw path returned errFeatureDisabled: %v", err)
 			}
 			if tt.ok && (got.Action != actionRawDownload || got.Owner != "o" || got.Repo != "r" || got.UpstreamURL.String() != tt.wantURL) {
 				t.Fatalf("got=%+v url=%q want owner=o repo=r action=%d url=%q", got, got.UpstreamURL.String(), actionRawDownload, tt.wantURL)
@@ -793,6 +815,7 @@ func TestParseRedirectTargetBoundaries(t *testing.T) {
 		{"receive_pack_query", current, 302, []string{"https://github.com/new/repo.git/info/refs?service=git-receive-pack"}, false},
 		{"disabled_release_target", current, 302, []string{"https://github.com/new/repo/releases/download/v1/a.zip"}, false},
 		{"disabled_archive_target", current, 302, []string{"https://github.com/new/repo/archive/refs/heads/main.tar.gz"}, false},
+		{"disabled_raw_target", current, 302, []string{"https://github.com/new/repo/raw/main/a.txt"}, false},
 		{"receive_refs_301", receiveRefs, 301, []string{want}, false},
 		{"receive_post_301", receivePost, 301, []string{want}, false},
 		{"receive_post_307", receivePost, 307, []string{"https://github.com/new/repo.git/git-receive-pack"}, false},
@@ -939,6 +962,11 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 	rawHostCur, _ := url.Parse("https://raw.githubusercontent.com/o/r/main/scripts/install.sh")
 	rawHostURL := "https://raw.githubusercontent.com/o/r/refs/heads/main/scripts/install.sh"
 	renamedRawURL := "https://github.com/new/r/raw/main/scripts/install.sh"
+	exactRawRedirectURL := "https://raw.githubusercontent.com/o/r/main" + strings.Repeat("/a", maxRawPathSegments-3)
+	tooManyRawRedirectURL := exactRawRedirectURL + "/b"
+	tooLongRawRedirectURL := "https://raw.githubusercontent.com/o/r/main/" +
+		strings.Repeat("a", 250) + "/" + strings.Repeat("b", 250) + "/" +
+		strings.Repeat("c", 250) + "/" + strings.Repeat("d", 250) + "/" + strings.Repeat("e", 50)
 	for _, tt := range []struct {
 		name string
 		cur  *url.URL
@@ -948,6 +976,8 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		{"raw_to_raw_host", rawGitHubCur, rawHostURL, rawHostURL},
 		{"raw_github_rename", rawGitHubCur, renamedRawURL, renamedRawURL},
 		{"raw_host_relative", rawHostCur, "/o/r/refs/heads/main/scripts/install.sh", rawHostURL},
+		{"raw_host_canonicalized", rawGitHubCur, "https://raw.githubusercontent.com/o/r/main/dir/file%2B1.txt", "https://raw.githubusercontent.com/o/r/main/dir/file+1.txt"},
+		{"raw_host_exact_max_segments", rawGitHubCur, exactRawRedirectURL, exactRawRedirectURL},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := parseDownloadRedirectTarget(actionRawDownload, tt.cur, http.StatusFound, []string{tt.loc})
@@ -968,6 +998,13 @@ func TestParseReleaseRedirectTargetBoundaries(t *testing.T) {
 		"https://u:p@raw.githubusercontent.com/o/r/main/install.sh",
 		"http://raw.githubusercontent.com/o/r/main/install.sh",
 		"https://raw.githubusercontent.com/o/r/%252e%252e/install.sh",
+		"https://raw.githubusercontent.com/o/r/main",
+		"https://raw.githubusercontent.com/o/r/main/",
+		"https://raw.githubusercontent.com/-bad/r/main/install.sh",
+		"https://raw.githubusercontent.com/o/bad@repo/main/install.sh",
+		"https://raw.githubusercontent.com/o/r.git/main/install.sh",
+		tooManyRawRedirectURL,
+		tooLongRawRedirectURL,
 		"https://github.com/o/r/blob/main/install.sh",
 		"https://github.com/o/r/releases/download/v1/a.bin",
 		"https://github.com/o/r/archive/refs/heads/main.tar.gz",

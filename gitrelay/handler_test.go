@@ -1710,17 +1710,28 @@ func TestRawDownloadStreaming(t *testing.T) {
 		}),
 	}
 
-	// Disabled by default: GET returns 400 and HEAD returns 405 before rate limit/slots.
+	// Disabled by default: valid GET returns 403 (feature_disabled), malformed GET returns 400, and HEAD returns 405 before rate limit/slots.
 	disabledCfg := testConfig()
+	disabledLogger, disabledLogs := newTestLogger()
 	disabled := newHandler(disabledCfg, handlerOptions{
 		Client: noUpstreamClient(t, nil),
+		Logger: disabledLogger,
 	})
 	for _, p := range []string{rawHostPath, ghRawPath} {
-		if r := proxyRequest(t, disabled, http.MethodGet, p, nil, ""); r.Code != http.StatusBadRequest {
-			t.Fatalf("disabled GET %s status=%d, want 400", p, r.Code)
+		r := proxyRequest(t, disabled, http.MethodGet, p, nil, "")
+		if r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "raw downloads are disabled on this relay") {
+			t.Fatalf("disabled GET %s status=%d body=%q, want 403 feature_disabled", p, r.Code, r.Body.String())
 		}
 		if r := proxyRequest(t, disabled, http.MethodHead, p, nil, ""); r.Code != http.StatusMethodNotAllowed || r.Header().Get("Allow") != "GET, POST" {
 			t.Fatalf("disabled HEAD %s status=%d allow=%q", p, r.Code, r.Header().Get("Allow"))
+		}
+	}
+	if !strings.Contains(disabledLogs.String(), `"error_kind":"feature_disabled"`) {
+		t.Fatalf("disabled raw logs missing feature_disabled:\n%s", disabledLogs.String())
+	}
+	for _, p := range []string{rawHostPath + "?token=1", "/https://raw.githubusercontent.com/o/r/main", "/https://github.com/o/r/raw/main"} {
+		if r := proxyRequest(t, disabled, http.MethodGet, p, nil, ""); r.Code != http.StatusBadRequest {
+			t.Fatalf("disabled malformed GET %s status=%d, want 400", p, r.Code)
 		}
 	}
 
