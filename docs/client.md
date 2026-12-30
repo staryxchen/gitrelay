@@ -92,11 +92,15 @@ GIT_TERMINAL_PROMPT=0 git \
 
 - **Git 子模块（`git submodule`）**：`.gitmodules` 中使用 `https://github.com/...` 的子模块会自动继承全局 `url.<relay>.insteadOf` 配置。
 - **Go 模块拉取（`go get`）**：当为私有仓库设置了 `GOPRIVATE=github.com/ORG/*` 时，`go` 会直接调用本机 `git` 拉取代码，自动复用上述 `insteadOf` 与 `credential.helper`。
-- **公开 GitHub Release 资产流式下载（需服务端开启 `ENABLE_RELEASE_DOWNLOAD=true`）**：直接在中继域名后拼接原始公开 Release 资产地址（支持 `/releases/download/<tag>/<asset>`、`/releases/latest/download/<asset>`、`HEAD` 探测与 `Range` 断点续传；仅限公开资产，不支持私有 Release）：
+- **公开 GitHub Release 资产流式下载（需服务端开启 `ENABLE_RELEASE_DOWNLOAD=true`）**：直接在中继域名后拼接原始公开 Release 资产地址（支持 `/releases/download/<tag>/<asset>`、`/releases/latest/download/<asset>`、`HEAD` 探测与 `Range` 断点续传；仅限公开资产，不支持私有 Release）。其中 `/releases/download/<tag>/<asset>` 支持含 `/` 的多段标签与 `%2F` 编码标签（如 `pkg/v1.0.0` 或 `pkg%2Fv1.0.0`，服务端会将 `%2F` 规范化为 `/`），展开后路径总段数不超过 16 段且规范化路径不超过 512 字节，`<asset>` 不允许包含 `%2F`；`/releases/latest/download/<asset>` 仍严格限定为 6 段：
 
 ```sh
 curl -f -C - -o asset.tar.xz \
   https://relay.example.com/https://github.com/OWNER/REPO/releases/download/TAG/asset.tar.xz
+curl -f -C - -o asset.tar.xz \
+  https://relay.example.com/https://github.com/OWNER/REPO/releases/download/pkg/v1.0.0/asset.tar.xz
+curl -f -C - -o asset.tar.xz \
+  https://relay.example.com/https://github.com/OWNER/REPO/releases/download/pkg%2Fv1.0.0/asset.tar.xz
 curl -fI \
   https://relay.example.com/https://github.com/OWNER/REPO/releases/latest/download/asset.tar.xz
 ```
@@ -173,6 +177,8 @@ E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUM
 | 查询 Release/Tag 元数据 API 返回 `403`（`release metadata proxy is disabled on this relay`） | 路径格式合法，但服务端未开启 `ENABLE_RELEASE_METADATA=true` | 联系服务端开启 `ENABLE_RELEASE_METADATA=true` |
 | 请求返回 `403`（`repository not allowed`） | 服务端配置了 `ALLOWED_REPOS` / `BLOCKED_REPOS` 仓库访问策略，目标仓库不在允许范围或位于黑名单 | 确认目标仓库是否应被放行，联系服务端调整 `ALLOWED_REPOS` / `BLOCKED_REPOS` 后重启，或改用直连访问 |
 | 请求返回 `400`（如 `missing GitHub path suffix`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（缺少 Git Smart HTTP 或下载后缀）、使用了非 `https://github.com` 协议/主机、携带非法查询参数，或访问了不支持的 GitHub 路径（如 `/blob/`） | 核对目标地址格式并使用 `git clone` / `curl` 请求受支持端点 |
+| 请求返回 `405`（`method not allowed`，响应含 `Allow` 头） | 发送了 `CONNECT` 或其他非允许 HTTP 方法（如 `PUT` / `DELETE` / `PATCH`），或对未开启的可选下载/元数据路由、`/healthz`、`/metrics` 或 Git Smart HTTP 路径发起了 `HEAD` 探测（未开启对应可选路由时，`HEAD` 会在限流与并发槽之前直接返回 `405`，而 `GET` 会返回 `403`） | 核对响应 `Allow` 头并改用 `GET` / `POST`；若需对公开下载或 Release/Tag 元数据端点使用 `HEAD`，请先联系服务端开启对应可选开关 |
+| 请求返回 `408`（`git request body read timed out` / `git lfs batch request body read timed out`，响应含 `Connection: close`） | Git `POST` 或 LFS batch 请求体读取触发 10 秒空闲超时（客户端上传停滞或慢速连接中断） | 检查客户端上传网络稳定性与本地代理缓冲配置后重试 |
 | 请求返回 `413`（响应体包含当前生效的 MiB 与字节上限） | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB、LFS batch 固定 1 MiB） | 拆分提交历史后再推送，或按需由服务端调整 `GIT_REQUEST_MAX_BYTES` / `GIT_PUSH_MAX_BYTES` |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
 | 请求返回 `502`（`upstream redirect loop` / `upstream redirect limit exceeded` / `unsupported upstream redirect`） | 上游重定向发生自环、下载跳转超过 2 跳上限，或重定向未通过校验（如 `POST` 重定向、跨主机跳转、非法目标） | 用 `git ls-remote` 或 `curl -I` 检查上游真实地址与跳转链，或联系服务端查日志 |
