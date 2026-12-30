@@ -2723,10 +2723,10 @@ test_upgrade_curl_timeouts_default_custom_and_validation() {
   [[ "$(wc -l < "$custom_log" | tr -d ' ')" == "3" ]]
   [[ "$(grep -c -- '--connect-timeout 7 --max-time 45' "$custom_log")" == "3" ]]
 
-  # 3. Invalid timeout values (zero, negative, non-numeric, float) are rejected before invoking curl
+  # 3. Invalid timeout values (empty string, zero, leading zero, negative, non-numeric, float) are rejected before invoking curl
   local bad_log="${dir}/curl-invalid-timeout.log"
   local bad_val err_out
-  for bad_val in 0 00 -1 abc 1.5; do
+  for bad_val in "" 0 00 07 -1 abc 1.5; do
     if err_out="$(
       STUB_ARCH=x86_64 \
       STUB_RELEASE_DIR="${dir}/release" \
@@ -2751,7 +2751,59 @@ test_upgrade_curl_timeouts_default_custom_and_validation() {
     fi
     grep -q 'invalid CURL_MAX_TIME' <<< "$err_out"
   done
+
+  # 4. CURL_CONNECT_TIMEOUT > CURL_MAX_TIME (including 64-bit arithmetic overflow values) is rejected before invoking curl
+  if err_out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    STUB_CURL_LOG="$bad_log" \
+    CURL_CONNECT_TIMEOUT=60 \
+    CURL_MAX_TIME=10 \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" v0.2.0 2>&1
+  )"; then
+    echo "expected CURL_CONNECT_TIMEOUT=60 CURL_MAX_TIME=10 to fail" >&2
+    return 1
+  fi
+  grep -q 'CURL_CONNECT_TIMEOUT (60) must not exceed CURL_MAX_TIME (10)' <<< "$err_out"
+
+  if err_out="$(
+    STUB_ARCH=x86_64 \
+    STUB_RELEASE_DIR="${dir}/release" \
+    STUB_CURL_LOG="$bad_log" \
+    CURL_CONNECT_TIMEOUT=18446744073709551617 \
+    CURL_MAX_TIME=300 \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" v0.2.0 2>&1
+  )"; then
+    echo "expected 64-bit overflow CURL_CONNECT_TIMEOUT > CURL_MAX_TIME to fail" >&2
+    return 1
+  fi
+  grep -q 'must not exceed CURL_MAX_TIME' <<< "$err_out"
   [[ ! -e "$bad_log" ]]
+
+  # 5. Non-upgrade commands (--help, feature list, allow-list) are unaffected by invalid curl timeout env vars
+  local non_upgrade_out
+  non_upgrade_out="$(CURL_CONNECT_TIMEOUT="" CURL_MAX_TIME="07" "$OPS_SH" --help 2>&1)"
+  grep -q 'CURL_CONNECT_TIMEOUT' <<< "$non_upgrade_out"
+
+  non_upgrade_out="$(
+    CURL_CONNECT_TIMEOUT="abc" \
+    CURL_MAX_TIME="" \
+    run_ops "$dir" feature list --env-file "$envf" --skip-caddy-check
+  )"
+  grep -q '^ENABLE_AUTH_PASSTHROUGH=' <<< "$non_upgrade_out"
+
+  local caddy="${dir}/Caddyfile"
+  cat > "$caddy" <<'EOF'
+relay.example.com {
+  @allowed remote_ip 198.51.100.10
+}
+EOF
+  non_upgrade_out="$(
+    CURL_CONNECT_TIMEOUT="0" \
+    CURL_MAX_TIME="-1" \
+    run_ops "$dir" allow-list --caddyfile "$caddy"
+  )"
+  grep -q '198\.51\.100\.10' <<< "$non_upgrade_out"
 }
 
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell

@@ -197,7 +197,7 @@ journalctl --disk-usage
 ./scripts/ops.sh rollback
 ```
 
-- `upgrade` 支持传入具体 Release 标签（如 `v0.2.0`、`nightly`）或 `latest`（未指定 `--base-url` 时自动映射到 GitHub 的 `/releases/latest/download`）。所有升级下载默认对 `curl` 施加连接超时 `15` 秒与总超时 `300` 秒，可通过环境变量 `CURL_CONNECT_TIMEOUT` 与 `CURL_MAX_TIME`（正整数秒）覆盖。
+- `upgrade` 支持传入具体 Release 标签（如 `v0.2.2`、`nightly`）或 `latest`（未指定 `--base-url` 时自动映射到 GitHub 的 `/releases/latest/download`）。所有升级下载默认对 `curl` 施加连接超时 `15` 秒与总超时 `300` 秒，可通过环境变量 `CURL_CONNECT_TIMEOUT` 与 `CURL_MAX_TIME`（正整数秒，且 `CURL_CONNECT_TIMEOUT` 不得大于 `CURL_MAX_TIME`）覆盖。
 - `upgrade` 默认只下载 `gitrelay-linux-<arch>` 与 `SHA256SUMS` 并校验单条匹配摘要，对新二进制预检 `--version`，将旧二进制备份为 `/usr/local/bin/gitrelay.bak`，通过同文件系统 `install` + `mv -f` 原子替换（避免运行中进程触发 `ETXTBSY`），重启 `gitrelay` 并按 `/etc/gitrelay/gitrelay.env` 中的回环 `LISTEN_ADDR` 最多轮询 20 次 `healthcheck` 与 `systemctl is-active`。
 - 若重启或健康检查失败，默认自动原子回滚到 `/usr/local/bin/gitrelay.bak` 并重新拉起服务，随后以非 `0` 退出码返回（传入 `--no-rollback` 可关闭自动回滚）。路径与下载地址可通过 `--bin`、`--env-file`、`--base-url` 覆盖。
 - 传入 `--with-ops` 时，在二进制升级与健康检查成功后，继续下载并校验 `gitrelay-ops.tar.gz` 的单条 `SHA256SUMS` 摘要，拒绝含绝对路径或 `..` 路径穿越的归档条目，解压 `scripts/ops.sh` 到临时目录并用 `bash -n` 校验语法，将旧脚本备份为 `<ops_path>.bak` 后原子替换（目标路径默认取当前脚本真实路径，可通过 `--ops-path PATH` 或环境变量 `OPS_SCRIPT_PATH` 覆盖）。

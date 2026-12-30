@@ -16,7 +16,7 @@ usage:
 
 Manage Caddy allowlist IPs, inspect runtime health, upgrade/rollback gitrelay binaries,
 and toggle optional gitrelay features.
-Upgrade <VERSION> accepts a release tag (e.g. v0.2.0, nightly) or 'latest'.
+Upgrade <VERSION> accepts a release tag (e.g. v0.2.2, nightly) or 'latest'.
 
 Feature names:
   auth-passthrough   ENABLE_AUTH_PASSTHROUGH (private repo credential passthrough)
@@ -91,16 +91,8 @@ SYSTEMCTL_CMD="${SYSTEMCTL_BIN:-systemctl}"
 JOURNALCTL_CMD="${JOURNALCTL_BIN:-journalctl}"
 SS_CMD="${SS_BIN:-ss}"
 CURL_CMD="${CURL_BIN:-curl}"
-CURL_CONNECT_TIMEOUT_VAL="${CURL_CONNECT_TIMEOUT:-15}"
-CURL_MAX_TIME_VAL="${CURL_MAX_TIME:-300}"
-if [[ ! "$CURL_CONNECT_TIMEOUT_VAL" =~ ^[0-9]+$ ]] || (( 10#$CURL_CONNECT_TIMEOUT_VAL <= 0 )); then
-  echo "error: invalid CURL_CONNECT_TIMEOUT '${CURL_CONNECT_TIMEOUT_VAL}' (expected positive integer)" >&2
-  exit 1
-fi
-if [[ ! "$CURL_MAX_TIME_VAL" =~ ^[0-9]+$ ]] || (( 10#$CURL_MAX_TIME_VAL <= 0 )); then
-  echo "error: invalid CURL_MAX_TIME '${CURL_MAX_TIME_VAL}' (expected positive integer)" >&2
-  exit 1
-fi
+CURL_CONNECT_TIMEOUT_VAL="${CURL_CONNECT_TIMEOUT-15}"
+CURL_MAX_TIME_VAL="${CURL_MAX_TIME-300}"
 SHA256SUM_CMD="${SHA256SUM_BIN:-sha256sum}"
 UNAME_CMD="${UNAME_BIN:-uname}"
 INSTALL_CMD="${INSTALL_BIN:-install}"
@@ -1535,6 +1527,33 @@ upgrade_ops_bundle() {
   return 0
 }
 
+is_positive_int_gt() {
+  local a="$1"
+  local b="$2"
+  if (( ${#a} != ${#b} )); then
+    (( ${#a} > ${#b} ))
+    return
+  fi
+  local LC_ALL=C
+  [[ "$a" > "$b" ]]
+}
+
+validate_curl_timeouts() {
+  if [[ ! "$CURL_CONNECT_TIMEOUT_VAL" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: invalid CURL_CONNECT_TIMEOUT '${CURL_CONNECT_TIMEOUT_VAL}' (expected positive integer)" >&2
+    return 1
+  fi
+  if [[ ! "$CURL_MAX_TIME_VAL" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: invalid CURL_MAX_TIME '${CURL_MAX_TIME_VAL}' (expected positive integer)" >&2
+    return 1
+  fi
+  if is_positive_int_gt "$CURL_CONNECT_TIMEOUT_VAL" "$CURL_MAX_TIME_VAL"; then
+    echo "error: CURL_CONNECT_TIMEOUT (${CURL_CONNECT_TIMEOUT_VAL}) must not exceed CURL_MAX_TIME (${CURL_MAX_TIME_VAL})" >&2
+    return 1
+  fi
+  return 0
+}
+
 cmd_upgrade() {
   local version="$1"
   local base_url="$2"
@@ -1545,6 +1564,10 @@ cmd_upgrade() {
 
   if [[ -z "$version" ]] || [[ "$version" =~ [[:space:]/\\] ]] || [[ "$version" == *".."* ]]; then
     echo "error: invalid version '${version}'" >&2
+    return 1
+  fi
+
+  if ! validate_curl_timeouts; then
     return 1
   fi
 
