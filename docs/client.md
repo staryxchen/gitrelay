@@ -178,7 +178,7 @@ E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUM
 | 请求返回 `403`（`repository not allowed`） | 服务端配置了 `ALLOWED_REPOS` / `BLOCKED_REPOS` 仓库访问策略，目标仓库不在允许范围或位于黑名单 | 确认目标仓库是否应被放行，联系服务端调整 `ALLOWED_REPOS` / `BLOCKED_REPOS` 后重启，或改用直连访问 |
 | 请求返回 `400`（如 `missing GitHub path suffix`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（缺少 Git Smart HTTP 或下载后缀）、使用了非 `https://github.com` 协议/主机、携带非法查询参数，或访问了不支持的 GitHub 路径（如 `/blob/`） | 核对目标地址格式并使用 `git clone` / `curl` 请求受支持端点 |
 | 请求返回 `405`（`method not allowed`，响应含 `Allow` 头） | 发送了 `CONNECT` 或其他非允许 HTTP 方法（如 `PUT` / `DELETE` / `PATCH`），或对未开启的可选下载/元数据路由、`/healthz`、`/metrics` 或 Git Smart HTTP 路径发起了 `HEAD` 探测（未开启对应可选路由时，`HEAD` 会在限流与并发槽之前直接返回 `405`，而 `GET` 会返回 `403`） | 核对响应 `Allow` 头并改用 `GET` / `POST`；若需对公开下载或 Release/Tag 元数据端点使用 `HEAD`，请先联系服务端开启对应可选开关 |
-| 请求返回 `408`（`git request body read timed out` / `git lfs batch request body read timed out`，响应含 `Connection: close`） | Git `POST` 或 LFS batch 请求体读取触发 10 秒空闲超时（客户端上传停滞或慢速连接中断） | 检查客户端上传网络稳定性与本地代理缓冲配置后重试 |
+| 请求返回 `408`（`git request body read timed out` / `git lfs batch request body read timed out`，响应含 `Connection: close`） | Git `POST` 请求体单次读取触发 10 秒空闲超时，或 LFS batch 请求体整体读取超过 10 秒总超时（客户端上传停滞或慢速连接超时） | 检查客户端上传网络稳定性与本地代理缓冲配置后重试 |
 | 请求返回 `413`（响应体包含当前生效的 MiB 与字节上限） | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB、LFS batch 固定 1 MiB） | 拆分提交历史后再推送，或按需由服务端调整 `GIT_REQUEST_MAX_BYTES` / `GIT_PUSH_MAX_BYTES` |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
 | 请求返回 `502`（`upstream redirect loop` / `upstream redirect limit exceeded` / `unsupported upstream redirect`） | 上游重定向发生自环、下载跳转超过 2 跳上限，或重定向未通过校验（如 `POST` 重定向、跨主机跳转、非法目标） | 用 `git ls-remote` 或 `curl -I` 检查上游真实地址与跳转链，或联系服务端查日志 |
