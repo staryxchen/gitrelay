@@ -80,7 +80,7 @@ jobs:
             echo "error: no shell scripts or git hooks found" >&2
             exit 1
           fi
-      - run: shellcheck scripts/*.sh .githooks/*
+      - run: shellcheck -x scripts/*.sh .githooks/*
       - run: ./scripts/test-ops.sh
       - run: ./scripts/test-verify-e2e.sh
       - uses: ./.github/actions/actionlint
