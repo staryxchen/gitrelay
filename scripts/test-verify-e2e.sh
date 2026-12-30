@@ -131,6 +131,18 @@ emit_code() {
 }
 
 case "$url" in
+  https://relay.example.com/)
+    code="${STUB_LANDING_CODE:-200}"
+    ct="${STUB_LANDING_CT:-text/plain; charset=utf-8}"
+    if [[ -n "$dump_hdr" ]]; then
+      printf 'HTTP/1.1 %s OK\r\nContent-Type: %s\r\n\r\n' "$code" "$ct" > "$dump_hdr"
+    fi
+    if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      printf '%b' "${STUB_LANDING_BODY:-service: gitrelay\ncapabilities:\n  clone_fetch: enabled\n}" > "$out_file"
+    fi
+    emit_code "$code"
+    exit 0
+    ;;
   */healthz)
     emit_code "404"
     exit 0
@@ -141,6 +153,32 @@ case "$url" in
     ;;
   */github.com:443)
     emit_code "405"
+    exit 0
+    ;;
+  */raw.githubusercontent.com/*\?*|*/github.com/*/*/raw/*\?*)
+    emit_code "400"
+    exit 0
+    ;;
+  */raw.githubusercontent.com/*|*/github.com/*/*/raw/*)
+    if [[ "$method" == "HEAD" ]]; then
+      emit_code "${STUB_RAW_HEAD_CODE:-405}"
+      exit 0
+    fi
+    if [[ "$has_range" == "true" && "${STUB_RAW_RANGE_CODE:-}" == "206" ]]; then
+      if [[ -n "$dump_hdr" ]]; then
+        printf 'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/128\r\n\r\n' > "$dump_hdr"
+      fi
+      if [[ -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+        printf '0123456789abcdef' > "$out_file"
+      fi
+      emit_code "206"
+      exit 0
+    fi
+    code="${STUB_RAW_GET_CODE:-403}"
+    if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      printf 'raw file body\n' > "$out_file"
+    fi
+    emit_code "$code"
     exit 0
     ;;
   */archive/*)
@@ -238,6 +276,9 @@ test_help_documents_skip_disabled_checks() {
   grep -q -- '--skip-large' <<< "$out"
   grep -q -- '--public' <<< "$out"
   grep -q -- '--loopback' <<< "$out"
+  grep -q -- '--landing-page-disabled' <<< "$out"
+  grep -q 'E2E_RAW_URL' <<< "$out"
+  grep -q 'E2E_LANDING_PAGE' <<< "$out"
   grep -q 'E2E_RELEASE_METADATA_REPO' <<< "$out"
 }
 
@@ -253,22 +294,29 @@ test_default_readonly_relay_head_405_then_get_403() {
     STUB_ARCHIVE_GET_CODE=403 \
     STUB_RELEASE_HEAD_CODE=405 \
     STUB_RELEASE_GET_CODE=403 \
+    STUB_RAW_HEAD_CODE=405 \
+    STUB_RAW_GET_CODE=403 \
     STUB_LFS_BATCH_CODE=403 \
     STUB_GIT_PUSH_MODE=reject_403 \
     run_verify "$dir" --skip-large https://relay.example.com 2>&1
   )"
 
+  grep -q '^\[PASS\] landing page (GET /): HTTP 200, text/plain capability summary$' <<< "$out"
   grep -q '^\[PASS\] archive download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] release download disabled by default (HTTP 403)$' <<< "$out"
+  grep -q '^\[PASS\] raw download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] git lfs disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] release metadata download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] read-only boundary enforced (git push rejected)$' <<< "$out"
-  grep -q '^Summary: 9/9 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 11/11 passed, 0 failed$' <<< "$out"
 
+  grep -q '^GET https://relay\.example\.com/$' "$curl_log"
   grep -q '^HEAD https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/archive/refs/heads/main\.tar\.gz$' "$curl_log"
   grep -q '^GET https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/archive/refs/heads/main\.tar\.gz$' "$curl_log"
   grep -q '^HEAD https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/releases/latest/download/SHA256SUMS$' "$curl_log"
   grep -q '^GET https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/releases/latest/download/SHA256SUMS$' "$curl_log"
+  grep -q '^HEAD https://relay\.example\.com/https://raw\.githubusercontent\.com/staryxchen/gitrelay/main/README\.md$' "$curl_log"
+  grep -q '^GET https://relay\.example\.com/https://raw\.githubusercontent\.com/staryxchen/gitrelay/main/README\.md$' "$curl_log"
 }
 
 test_direct_head_403_skips_extra_get() {
@@ -281,6 +329,7 @@ test_direct_head_403_skips_extra_get() {
     STUB_CURL_LOG="$curl_log" \
     STUB_ARCHIVE_HEAD_CODE=403 \
     STUB_RELEASE_HEAD_CODE=403 \
+    STUB_RAW_HEAD_CODE=403 \
     STUB_RMETA_HEAD_CODE=403 \
     STUB_LFS_BATCH_CODE=403 \
     STUB_GIT_PUSH_MODE=reject_403 \
@@ -289,14 +338,19 @@ test_direct_head_403_skips_extra_get() {
 
   grep -q '^\[PASS\] archive download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] release download disabled by default (HTTP 403)$' <<< "$out"
-  grep -q '^Summary: 9/9 passed, 0 failed$' <<< "$out"
+  grep -q '^\[PASS\] raw download disabled by default (HTTP 403)$' <<< "$out"
+  grep -q '^Summary: 11/11 passed, 0 failed$' <<< "$out"
 
   grep -q '^HEAD .*/archive/refs/heads/main\.tar\.gz$' "$curl_log"
   grep -q '^HEAD .*/releases/latest/download/SHA256SUMS$' "$curl_log"
+  grep -q '^HEAD .*/raw\.githubusercontent\.com/staryxchen/gitrelay/main/README\.md$' "$curl_log"
   if grep -q '^GET .*/archive/' "$curl_log"; then
     return 1
   fi
   if grep -q '^GET .*/releases/' "$curl_log"; then
+    return 1
+  fi
+  if grep -q '^GET .*/raw\.githubusercontent\.com/' "$curl_log"; then
     return 1
   fi
 }
@@ -311,6 +365,7 @@ test_multi_feature_hints_and_no_archive_get_download() {
     STUB_CURL_LOG="$curl_log" \
     STUB_ARCHIVE_HEAD_CODE=200 \
     STUB_RELEASE_HEAD_CODE=200 \
+    STUB_RAW_HEAD_CODE=200 \
     STUB_RMETA_HEAD_CODE=200 \
     STUB_LFS_BATCH_CODE=200 \
     STUB_GIT_PUSH_MODE=auth_fail \
@@ -321,6 +376,7 @@ test_multi_feature_hints_and_no_archive_get_download() {
 
   grep -q 'expected HTTP 403 for archive path when E2E_ARCHIVE_URL is unset, got HEAD 200 .*E2E_ARCHIVE_URL.*--skip-disabled-checks' <<< "$out"
   grep -q 'expected HTTP 403 for release path when E2E_RELEASE_URL is unset, got HEAD 200 .*E2E_RELEASE_URL.*--skip-disabled-checks' <<< "$out"
+  grep -q 'expected HTTP 403 for raw path when E2E_RAW_URL is unset, got HEAD 200 .*E2E_RAW_URL.*--skip-disabled-checks' <<< "$out"
   grep -q 'expected HTTP 403 for lfs batch path when E2E_LFS_REPO is unset, got 200 .*E2E_LFS_REPO.*--skip-disabled-checks' <<< "$out"
   grep -q 'git push failed with unexpected reason: .*E2E_PUSH_REPO.*--skip-disabled-checks' <<< "$out"
 
@@ -328,6 +384,9 @@ test_multi_feature_hints_and_no_archive_get_download() {
     return 1
   fi
   if grep -q '^GET .*/releases/' "$curl_log"; then
+    return 1
+  fi
+  if grep -q '^GET .*/raw\.githubusercontent\.com/' "$curl_log"; then
     return 1
   fi
 }
@@ -344,6 +403,7 @@ test_skip_disabled_checks_single_feature_release_run() {
     STUB_GIT_LOG="$git_log" \
     STUB_ARCHIVE_HEAD_CODE=200 \
     STUB_RELEASE_HEAD_CODE=200 \
+    STUB_RAW_HEAD_CODE=200 \
     STUB_LFS_BATCH_CODE=200 \
     STUB_GIT_PUSH_MODE=auth_fail \
     E2E_RELEASE_URL="https://github.com/staryxchen/gitrelay/releases/latest/download/SHA256SUMS" \
@@ -353,9 +413,12 @@ test_skip_disabled_checks_single_feature_release_run() {
   grep -q '^\[PASS\] release HEAD (server-side redirect): HTTP 200, Content-Length=128 ' <<< "$out"
   grep -q '^\[PASS\] release Range GET: HTTP 206, 16 bytes ' <<< "$out"
   grep -q '^\[PASS\] release query parameter rejected (HTTP 400)$' <<< "$out"
-  grep -q '^Summary: 7/7 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
 
   if grep -q '/archive/' "$curl_log"; then
+    return 1
+  fi
+  if grep -q '/raw\.githubusercontent\.com/' "$curl_log"; then
     return 1
   fi
   if grep -q '/info/lfs/objects/batch' "$curl_log"; then
@@ -381,7 +444,7 @@ test_skip_disabled_checks_skips_private_repo_push_rejection() {
 
   grep -q '^\[PASS\] private repo unauthenticated probe (acme/private-demo): HTTP 401 with WWW-Authenticate$' <<< "$out"
   grep -q '^\[PASS\] private repo clone (--depth=1) + fetch --prune (acme/private-demo): ' <<< "$out"
-  grep -q '^Summary: 6/6 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 7/7 passed, 0 failed$' <<< "$out"
 
   if grep -q 'push' "$git_log"; then
     return 1
@@ -408,19 +471,183 @@ test_release_metadata_enabled_checks() {
   grep -q '^\[PASS\] release metadata GET tags (staryxchen/gitrelay): HTTP 200, ' <<< "$out"
   grep -q '^\[PASS\] release metadata disallowed API path rejected (HTTP 400)$' <<< "$out"
   grep -q '^\[PASS\] release metadata disallowed query parameter rejected (HTTP 400)$' <<< "$out"
-  grep -q '^Summary: 9/9 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 10/10 passed, 0 failed$' <<< "$out"
 
   grep -q '^HEAD https://relay\.example\.com/https://api\.github\.com/repos/staryxchen/gitrelay/releases/latest$' "$curl_log"
   grep -q '^GET https://relay\.example\.com/https://api\.github\.com/repos/staryxchen/gitrelay/tags?per_page=1&page=1$' "$curl_log"
 }
 
+test_raw_download_enabled_both_hosts() {
+  local dir="$1"
+  make_stubs "$dir"
+  local curl_log="${dir}/curl.log"
+
+  local out
+  out="$(
+    STUB_CURL_LOG="$curl_log" \
+    STUB_RAW_HEAD_CODE=200 \
+    STUB_RAW_RANGE_CODE=206 \
+    E2E_RAW_URL="https://raw.githubusercontent.com/staryxchen/gitrelay/main/README.md" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+  grep -q '^\[PASS\] raw HEAD (server-side redirect): HTTP 200 ' <<< "$out"
+  grep -q '^\[PASS\] raw GET (server-side redirect): HTTP 206, 16 bytes ' <<< "$out"
+  grep -q '^\[PASS\] raw query parameter rejected (HTTP 400)$' <<< "$out"
+  grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+  grep -q '^HEAD https://relay\.example\.com/https://raw\.githubusercontent\.com/staryxchen/gitrelay/main/README\.md$' "$curl_log"
+
+  : > "$curl_log"
+  out="$(
+    STUB_CURL_LOG="$curl_log" \
+    STUB_RAW_HEAD_CODE=200 \
+    STUB_RAW_GET_CODE=200 \
+    E2E_RAW_URL="https://github.com/staryxchen/gitrelay/raw/main/scripts/verify-e2e.sh" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+  grep -q '^\[PASS\] raw HEAD (server-side redirect): HTTP 200 ' <<< "$out"
+  grep -q '^\[PASS\] raw GET (server-side redirect): HTTP 200, 14 bytes ' <<< "$out"
+  grep -q '^\[PASS\] raw query parameter rejected (HTTP 400)$' <<< "$out"
+  grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+  grep -q '^HEAD https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/raw/main/scripts/verify-e2e\.sh$' "$curl_log"
+}
+
+test_raw_url_validation_rejections() {
+  local dir="$1"
+  make_stubs "$dir"
+
+  local segs_31="a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/1/2/3/4/5"
+  local segs_30="a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/1/2/3/4"
+  local seg200
+  seg200="$(printf 'a%.0s' {1..200})"
+  local seg256
+  seg256="$(printf 'b%.0s' {1..256})"
+
+  local bad_url
+  for bad_url in \
+    "https://raw.githubusercontent.com/staryxchen/gitrelay/main" \
+    "https://github.com/staryxchen/gitrelay/raw/main" \
+    "https://raw.githubusercontent.com/staryxchen/gitrelay.git/main/README.md" \
+    "https://github.com/staryxchen/gitrelay.git/raw/main/README.md" \
+    "https://raw.githubusercontent.com/staryxchen/gitrelay/main/README.md?token=1" \
+    "https://raw.githubusercontent.com/staryxchen/gitrelay/main/../README.md" \
+    "https://github.com/staryxchen/gitrelay/raw/main/%2e%2e/README.md" \
+    "https://raw.githubusercontent.com/staryxchen/gitrelay/main/a%2Fb.txt" \
+    "https://github.com/staryxchen/gitrelay/raw/main/a%2fb.txt" \
+    "https://raw.githubusercontent.com/staryxchen/gitrelay/${segs_31}" \
+    "https://github.com/staryxchen/gitrelay/raw/${segs_30}" \
+    "https://raw.githubusercontent.com/staryxchen/gitrelay/main/${seg256}" \
+    "https://raw.githubusercontent.com/staryxchen/gitrelay/main/${seg200}/${seg200}/${seg200}/${seg200}/${seg200}/${seg200}"; do
+    if E2E_RAW_URL="$bad_url" run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+      echo "expected validation failure for E2E_RAW_URL=${bad_url}" >&2
+      return 1
+    fi
+  done
+}
+
+test_landing_page_enabled_and_disabled() {
+  local dir="$1"
+  make_stubs "$dir"
+
+  local out
+  out="$(
+    STUB_LANDING_CODE=400 \
+    E2E_LANDING_PAGE=false \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+  grep -q '^\[PASS\] landing page disabled (GET /): HTTP 400$' <<< "$out"
+  grep -q '^Summary: 5/5 passed, 0 failed$' <<< "$out"
+
+  out="$(
+    STUB_LANDING_CODE=400 \
+    run_verify "$dir" --skip-large --skip-disabled-checks --landing-page-disabled https://relay.example.com 2>&1
+  )"
+  grep -q '^\[PASS\] landing page disabled (GET /): HTTP 400$' <<< "$out"
+  grep -q '^Summary: 5/5 passed, 0 failed$' <<< "$out"
+
+  if out="$(
+    STUB_LANDING_CODE=400 \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'landing page (GET /) failed: .*E2E_LANDING_PAGE=false.*--landing-page-disabled' <<< "$out"
+
+  if STUB_LANDING_CT="text/html; charset=utf-8" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+    return 1
+  fi
+
+  if STUB_LANDING_BODY="service: gitrelay\n" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+    return 1
+  fi
+
+  if E2E_LANDING_PAGE=maybe \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+    return 1
+  fi
+}
+
+test_slashed_and_encoded_release_tag_validation() {
+  local dir="$1"
+  make_stubs "$dir"
+
+  local out
+  local valid_url
+  for valid_url in \
+    "https://github.com/staryxchen/gitrelay/releases/download/v1/sub/v1.0.0/SHA256SUMS" \
+    "https://github.com/staryxchen/gitrelay/releases/download/v1%2Fsub%2fv1.0.0/SHA256SUMS" \
+    "https://github.com/staryxchen/gitrelay/releases/download/t1/t2/t3/t4/t5/t6/t7/t8/t9/t10/t11/SHA256SUMS"; do
+    out="$(
+      STUB_RELEASE_HEAD_CODE=200 \
+      E2E_RELEASE_URL="$valid_url" \
+      run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+    )"
+    grep -q '^\[PASS\] release HEAD (server-side redirect): HTTP 200, Content-Length=128 ' <<< "$out"
+    grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+  done
+
+  local seg200
+  seg200="$(printf 'a%.0s' {1..200})"
+  local seg256
+  seg256="$(printf 'b%.0s' {1..256})"
+
+  local bad_url
+  for bad_url in \
+    "https://github.com/staryxchen/gitrelay/releases/download/t1/t2/t3/t4/t5/t6/t7/t8/t9/t10/t11/t12/SHA256SUMS" \
+    "https://github.com/staryxchen/gitrelay/releases/download/t1%2Ft2%2Ft3%2Ft4%2Ft5%2Ft6%2Ft7%2Ft8%2Ft9%2Ft10%2Ft11%2Ft12/SHA256SUMS" \
+    "https://github.com/staryxchen/gitrelay/releases/download/${seg200}/${seg200}/${seg200}/SHA256SUMS" \
+    "https://github.com/staryxchen/gitrelay/releases/download/${seg256}/SHA256SUMS" \
+    "https://github.com/staryxchen/gitrelay/releases/download/v1%2F..%2Fv2/SHA256SUMS" \
+    "https://github.com/staryxchen/gitrelay/releases/download/v1%2F%2e%2e%2Fv2/SHA256SUMS" \
+    "https://github.com/staryxchen/gitrelay/releases/download/%2Fv1/SHA256SUMS" \
+    "https://github.com/staryxchen/gitrelay/releases/download/v1%2F%2Fv2/SHA256SUMS" \
+    "https://github.com/staryxchen/gitrelay/releases/download/v1/bad%2Fasset.tar.gz" \
+    "https://github.com/staryxchen/gitrelay/releases/latest/download/bad%2Fasset.tar.gz"; do
+    if E2E_RELEASE_URL="$bad_url" run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+      echo "expected validation failure for E2E_RELEASE_URL=${bad_url}" >&2
+      return 1
+    fi
+  done
+
+  if E2E_ARCHIVE_URL="https://github.com/staryxchen/gitrelay/archive/refs/heads/a%2Fb.tar.gz" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+    echo "expected validation failure for %2F in E2E_ARCHIVE_URL" >&2
+    return 1
+  fi
+}
+
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
-run_test "help documents --skip-disabled-checks and existing flags" test_help_documents_skip_disabled_checks
-run_test "default read-only relay checks HEAD 405 then GET 403 and passes" test_default_readonly_relay_head_405_then_get_403
+run_test "help documents --skip-disabled-checks, --landing-page-disabled, and overrides" test_help_documents_skip_disabled_checks
+run_test "default read-only relay checks landing page and HEAD 405 then GET 403 and passes" test_default_readonly_relay_head_405_then_get_403
 run_test "direct HEAD 403 passes without issuing an extra GET" test_direct_head_403_skips_extra_get
-run_test "multi-feature failures emit actionable hints without archive or release GET downloads" test_multi_feature_hints_and_no_archive_get_download
+run_test "multi-feature failures emit actionable hints without archive, release, or raw GET downloads" test_multi_feature_hints_and_no_archive_get_download
 run_test "--skip-disabled-checks runs targeted release check without default-disabled failures" test_skip_disabled_checks_single_feature_release_run
 run_test "--skip-disabled-checks skips private-repo push rejection check when E2E_PUSH_REPO is unset" test_skip_disabled_checks_skips_private_repo_push_rejection
 run_test "--skip-disabled-checks runs targeted release metadata checks via E2E_RELEASE_METADATA_REPO" test_release_metadata_enabled_checks
+run_test "--skip-disabled-checks runs enabled raw checks for both raw.githubusercontent.com and github.com/raw" test_raw_download_enabled_both_hosts
+run_test "E2E_RAW_URL validation rejects malformed, over-limit, dot-traversal, and %2F paths" test_raw_url_validation_rejections
+run_test "landing page check validates GET / enabled and disabled modes" test_landing_page_enabled_and_disabled
+run_test "E2E_RELEASE_URL accepts bounded slashed and %2F tags while rejecting over-limit and traversal paths" test_slashed_and_encoded_release_tag_validation
 
 finish_tests

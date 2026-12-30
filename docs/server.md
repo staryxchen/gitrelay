@@ -407,4 +407,17 @@ curl -s http://127.0.0.1:8080/metrics
 
 ## 7. 上线验收
 
-在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若服务端同时开启多项可选能力，需一并传入全部已开启能力对应的 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL`、`E2E_ARCHIVE_URL` 与 `E2E_LFS_REPO`，或仅做单项校验时附带 `--skip-disabled-checks`），确认全部用例通过。同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
+在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若服务端同时开启多项可选能力，需一并传入全部已开启能力对应的 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL`、`E2E_ARCHIVE_URL`、`E2E_RAW_URL`、`E2E_LFS_REPO` 与 `E2E_RELEASE_METADATA_REPO`，或仅做单项校验时附带 `--skip-disabled-checks`；若服务端设置了 `ENABLE_LANDING_PAGE=false`，需同时传入 `E2E_LANDING_PAGE=false` 或 `--landing-page-disabled`），确认全部用例通过：
+
+```sh
+E2E_PRIVATE_REPO=OWNER/PRIVATE_REPO \
+E2E_PUSH_REPO=OWNER/PUSH_REPO \
+E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUMS \
+E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz \
+E2E_RAW_URL=https://raw.githubusercontent.com/OWNER/REPO/main/README.md \
+E2E_LFS_REPO=OWNER/LFS_REPO \
+E2E_RELEASE_METADATA_REPO=OWNER/REPO \
+  ./scripts/verify-e2e.sh https://relay.example.com
+```
+
+同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
