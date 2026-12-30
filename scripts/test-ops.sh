@@ -510,6 +510,7 @@ EOF
   grep -q '^ENABLE_ARCHIVE_DOWNLOAD=false (default)$' <<< "$out"
   grep -q '^ENABLE_RAW_DOWNLOAD=true$' <<< "$out"
   grep -q '^ENABLE_LFS=true$' <<< "$out"
+  grep -q '^ENABLE_RELEASE_METADATA=false (default)$' <<< "$out"
   grep -q '^ENABLE_LANDING_PAGE=false$' <<< "$out"
 }
 

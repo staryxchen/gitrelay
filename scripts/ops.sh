@@ -829,6 +829,12 @@ read_env_feature_state() {
   ' "$file"
 }
 
+# Populated by load_env_feature_state (indexed parallel to FEATURE_ENV_KEYS).
+ENV_FEAT_VALS=()
+ENV_FEAT_SEENS=()
+ENV_PMAX_SEEN="0"
+ENV_PMAX_VAL="134217728"
+
 load_env_feature_state() {
   local file="$1"
   local state_lines
@@ -848,6 +854,10 @@ load_env_feature_state() {
       ENV_FEAT_VALS+=("$val")
     fi
   done <<< "$state_lines"
+  if [[ ${#ENV_FEAT_VALS[@]} -ne ${#FEATURE_ENV_KEYS[@]} ]]; then
+    echo "error: internal feature state mismatch (parsed ${#ENV_FEAT_VALS[@]} values, expected ${#FEATURE_ENV_KEYS[@]})" >&2
+    return 1
+  fi
 }
 
 resolve_feature_flags() {
