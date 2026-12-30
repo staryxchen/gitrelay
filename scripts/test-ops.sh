@@ -199,18 +199,22 @@ if [[ -n "${STUB_ENV_FILE:-}" ]]; then
   push="false"
   rel="false"
   arc="false"
+  raw="false"
   lfs="false"
   rmeta="false"
+  landing="true"
   if [[ -f "$STUB_ENV_FILE" ]]; then
     grep -Eq '^[[:space:]]*ENABLE_AUTH_PASSTHROUGH=(true|1)$' "$STUB_ENV_FILE" && auth="true"
     grep -Eq '^[[:space:]]*ENABLE_PUSH=(true|1)$' "$STUB_ENV_FILE" && push="true"
     grep -Eq '^[[:space:]]*ENABLE_RELEASE_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && rel="true"
     grep -Eq '^[[:space:]]*ENABLE_ARCHIVE_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && arc="true"
+    grep -Eq '^[[:space:]]*ENABLE_RAW_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && raw="true"
     grep -Eq '^[[:space:]]*ENABLE_LFS=(true|1)$' "$STUB_ENV_FILE" && lfs="true"
     grep -Eq '^[[:space:]]*ENABLE_RELEASE_METADATA=(true|1)$' "$STUB_ENV_FILE" && rmeta="true"
+    grep -Eq '^[[:space:]]*ENABLE_LANDING_PAGE=(false|0)$' "$STUB_ENV_FILE" && landing="false"
   fi
-  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","version":"v0.2.0","auth_passthrough":%s,"push_enabled":%s,"release_download_enabled":%s,"archive_download_enabled":%s,"lfs_enabled":%s,"release_metadata_enabled":%s}\n' \
-    "$auth" "$push" "$rel" "$arc" "$lfs" "$rmeta"
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","version":"v0.2.0","auth_passthrough":%s,"push_enabled":%s,"release_download_enabled":%s,"archive_download_enabled":%s,"raw_download_enabled":%s,"lfs_enabled":%s,"release_metadata_enabled":%s,"landing_page_enabled":%s}\n' \
+    "$auth" "$push" "$rel" "$arc" "$raw" "$lfs" "$rmeta" "$landing"
 fi
 EOF
   chmod 0755 "${stubs}/journalctl"
@@ -349,9 +353,13 @@ test_help_output() {
   grep -q 'TAR_BIN' <<< "$out"
   grep -q 'SKIP_CADDY_CHECK' <<< "$out"
   grep -q 'SHA256SUM_BIN' <<< "$out"
+  grep -q 'ENABLE_RAW_DOWNLOAD' <<< "$out"
+  grep -q 'raw-download' <<< "$out"
   grep -q 'ENABLE_LFS' <<< "$out"
   grep -q 'ENABLE_RELEASE_METADATA' <<< "$out"
   grep -q 'release-metadata' <<< "$out"
+  grep -q 'ENABLE_LANDING_PAGE' <<< "$out"
+  grep -q 'landing-page' <<< "$out"
 }
 
 test_upgrade_success_amd64() {
@@ -480,15 +488,19 @@ test_feature_list_defaults_and_values() {
   grep -q '^GIT_PUSH_MAX_BYTES=134217728 (default)$' <<< "$out"
   grep -q '^ENABLE_RELEASE_DOWNLOAD=false (default)$' <<< "$out"
   grep -q '^ENABLE_ARCHIVE_DOWNLOAD=false (default)$' <<< "$out"
+  grep -q '^ENABLE_RAW_DOWNLOAD=false (default)$' <<< "$out"
   grep -q '^ENABLE_LFS=false (default)$' <<< "$out"
   grep -q '^ENABLE_RELEASE_METADATA=false (default)$' <<< "$out"
+  grep -q '^ENABLE_LANDING_PAGE=true (default)$' <<< "$out"
 
   local envf="${dir}/gitrelay.env"
   cat > "$envf" <<'EOF'
 ENABLE_AUTH_PASSTHROUGH=true
 GIT_PUSH_MAX_BYTES=67108864
 ENABLE_RELEASE_DOWNLOAD=1
+ENABLE_RAW_DOWNLOAD=true
 ENABLE_LFS=true
+ENABLE_LANDING_PAGE=false
 EOF
   out="$("$OPS_SH" feature list --env-file "$envf")"
   grep -q '^ENABLE_AUTH_PASSTHROUGH=true$' <<< "$out"
@@ -496,7 +508,9 @@ EOF
   grep -q '^GIT_PUSH_MAX_BYTES=67108864$' <<< "$out"
   grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' <<< "$out"
   grep -q '^ENABLE_ARCHIVE_DOWNLOAD=false (default)$' <<< "$out"
+  grep -q '^ENABLE_RAW_DOWNLOAD=true$' <<< "$out"
   grep -q '^ENABLE_LFS=true$' <<< "$out"
+  grep -q '^ENABLE_LANDING_PAGE=false$' <<< "$out"
 }
 
 test_feature_enable_disable_preserves_env_and_perms() {
@@ -1379,7 +1393,7 @@ gitrelay_active_requests 0
 gitrelay_upstream_errors_total 0
 # TYPE gitrelay_uptime_seconds gauge
 gitrelay_uptime_seconds 300' \
-    "[OK] features: auth_passthrough=false push=false release_download=false archive_download=false lfs=true release_metadata=false" \
+    "[OK] features: auth_passthrough=false push=false release_download=false archive_download=false raw_download=false lfs=true release_metadata=false landing_page=true" \
     "[OK] metrics (http://127.0.0.1:8080/metrics): requests=42 active=0 upstream_errors=0 uptime_s=300 receive_pack=0 release_downloads=3 archive_downloads=1 lfs_batch=7 lfs_downloads=12"
 }
 
@@ -1413,8 +1427,200 @@ gitrelay_active_requests 0
 gitrelay_upstream_errors_total 0
 # TYPE gitrelay_uptime_seconds gauge
 gitrelay_uptime_seconds 300' \
-    "[OK] features: auth_passthrough=false push=false release_download=false archive_download=false lfs=false release_metadata=true" \
+    "[OK] features: auth_passthrough=false push=false release_download=false archive_download=false raw_download=false lfs=false release_metadata=true landing_page=true" \
     "[OK] metrics (http://127.0.0.1:8080/metrics): requests=50 active=0 upstream_errors=0 uptime_s=300 receive_pack=0 release_downloads=3 archive_downloads=1 lfs_batch=0 lfs_downloads=0 release_metadata=9"
+}
+
+test_feature_raw_download_enable_disable_and_rollback() {
+  assert_feature_enable_disable_and_rollback "$1" "raw-download" "ENABLE_RAW_DOWNLOAD" "raw_download_enabled" 0
+}
+
+test_feature_raw_download_startup_log_mismatch_detected() {
+  assert_feature_startup_log_mismatch_rollback "$1" "raw-download" "ENABLE_RAW_DOWNLOAD" "raw_download_enabled" 0
+}
+
+test_status_reports_raw_download_feature_and_metrics() {
+  assert_status_feature_and_metrics "$1" "ENABLE_RAW_DOWNLOAD" "raw_download" \
+'# TYPE gitrelay_requests_total counter
+gitrelay_requests_total 64
+# TYPE gitrelay_receive_pack_total counter
+gitrelay_receive_pack_total 0
+# TYPE gitrelay_release_downloads_total counter
+gitrelay_release_downloads_total 3
+# TYPE gitrelay_archive_downloads_total counter
+gitrelay_archive_downloads_total 1
+# TYPE gitrelay_raw_downloads_total counter
+gitrelay_raw_downloads_total 14
+# TYPE gitrelay_lfs_batch_total counter
+gitrelay_lfs_batch_total 0
+# TYPE gitrelay_lfs_downloads_total counter
+gitrelay_lfs_downloads_total 0
+# TYPE gitrelay_release_metadata_requests_total counter
+gitrelay_release_metadata_requests_total 2
+# TYPE gitrelay_active_requests gauge
+gitrelay_active_requests 0
+# TYPE gitrelay_upstream_errors_total counter
+gitrelay_upstream_errors_total 0
+# TYPE gitrelay_uptime_seconds gauge
+gitrelay_uptime_seconds 300' \
+    "[OK] features: auth_passthrough=false push=false release_download=false archive_download=false raw_download=true lfs=false release_metadata=false landing_page=true" \
+    "[OK] metrics (http://127.0.0.1:8080/metrics): requests=64 active=0 upstream_errors=0 uptime_s=300 receive_pack=0 release_downloads=3 archive_downloads=1 raw_downloads=14 lfs_batch=0 lfs_downloads=0 release_metadata=2"
+}
+
+test_feature_landing_page_default_true_lifecycle_and_rollback() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local sc_log="${dir}/systemctl.log"
+  local out=""
+
+  # 1. Default is true: enabling when unset is a no-op (exits 0 with unchanged, no file created, no restart)
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" landing-page
+  )"
+  grep -q '^unchanged: landing-page already enabled ' <<< "$out"
+  [[ ! -e "$envf" ]]
+  [[ ! -e "$sc_log" ]]
+
+  # 2. Disabling when unset transitions true -> false, writes ENABLE_LANDING_PAGE=false, verifies startup log
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" landing-page
+  )"
+  grep -Eq '^\[OK\] startup log verified: (.* )?landing_page_enabled=false( |$)' <<< "$out"
+  grep -q '^disabled: landing-page ' <<< "$out"
+  grep -q '^ENABLE_LANDING_PAGE=false$' "$envf"
+
+  # 3. Disabling again is idempotent (unchanged)
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" landing-page
+  )"
+  grep -q '^unchanged: landing-page already disabled ' <<< "$out"
+
+  # 4. Re-enabling transitions false -> true and verifies startup log
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" --caddyfile "${dir}/missing.caddy" landing-page
+  )"
+  grep -Eq '^\[OK\] startup log verified: (.* )?landing_page_enabled=true( |$)' <<< "$out"
+  grep -q '^enabled: landing-page ' <<< "$out"
+  grep -q '^ENABLE_LANDING_PAGE=true$' "$envf"
+
+  # 5. Disabling rolls back when startup log still reports landing_page_enabled=true
+  local jfile="${dir}/journal_mismatch.log"
+  echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true}' > "$jfile"
+  local err_out=""
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" landing-page 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'landing_page_enabled(expected=false)' <<< "$err_out"
+  grep -q "warn: rolled back ${envf} and gitrelay is healthy" <<< "$err_out"
+  grep -q '^ENABLE_LANDING_PAGE=true$' "$envf"
+
+  # 6. Status reports landing_page=false when disabled and warns on invalid boolean
+  local caddyfile="${dir}/Caddyfile"
+  sed 's/<ALLOWED_CLIENT_IP>/203.0.113.10/' "${repo_root}/deploy/gitrelay.caddy" > "$caddyfile"
+  mkdir -p "${dir}/metrics_dir"
+  cat > "${dir}/metrics_dir/metrics" <<'EOF'
+gitrelay_requests_total 10
+gitrelay_active_requests 0
+gitrelay_upstream_errors_total 0
+gitrelay_uptime_seconds 60
+EOF
+  local ss_stub="${dir}/stubs/ss"
+  make_stub_ss_listen "$ss_stub" 'LISTEN 0 4096 *:443 *:* users:(("caddy",pid=1234,fd=7))'
+
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_LANDING_PAGE=false
+EOF
+  out="$(
+    STUB_RELEASE_DIR="${dir}/metrics_dir" \
+    STUB_ENV_FILE="$envf" \
+    SS_BIN="$ss_stub" \
+    run_ops "$dir" status --caddyfile "$caddyfile" --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fqx -- "[OK] features: auth_passthrough=false push=false release_download=false archive_download=false raw_download=false lfs=false release_metadata=false landing_page=false" <<< "$out"
+
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_LANDING_PAGE=notabool
+EOF
+  out="$(
+    STUB_RELEASE_DIR="${dir}/metrics_dir" \
+    STUB_ENV_FILE="$envf" \
+    SS_BIN="$ss_stub" \
+    run_ops "$dir" status --caddyfile "$caddyfile" --env-file "$envf" --bin "$bin"
+  )"
+  grep -Eq '^\[WARN\] features: (.* )?landing_page=invalid( .*)? \(invalid boolean for ENABLE_LANDING_PAGE\)$' <<< "$out"
+}
+
+test_feature_startup_log_older_binary_compatibility() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local jfile="${dir}/journal_old.log"
+
+  # Older binary emits only the 6 pre-existing flags (omits raw_download_enabled and landing_page_enabled)
+  echo '{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":true,"archive_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false}' > "$jfile"
+
+  # 1. Toggling release-download succeeds when unmodified newer flags stay at defaults
+  local out=""
+  out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download
+  )"
+  grep -q '^enabled: release-download ' <<< "$out"
+  grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' "$envf"
+
+  # 2. Explicitly toggling raw-download on older binary must fail verification and roll back
+  local err_out=""
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" raw-download 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'raw_download_enabled(expected=true)' <<< "$err_out"
+  grep -q "warn: rolled back ${envf} and gitrelay is healthy" <<< "$err_out"
+  if grep -q '^ENABLE_RAW_DOWNLOAD=true$' "$envf"; then
+    return 1
+  fi
+
+  # 3. Explicitly toggling landing-page on older binary must fail verification and roll back
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" landing-page 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'landing_page_enabled(expected=false)' <<< "$err_out"
+  grep -q "warn: rolled back ${envf} and gitrelay is healthy" <<< "$err_out"
+  if grep -q '^ENABLE_LANDING_PAGE=false$' "$envf"; then
+    return 1
+  fi
+
+  # 4. Unmodified newer flag at non-default value must NOT be tolerated when absent from startup log
+  cat > "$envf" <<'EOF'
+ENABLE_RELEASE_DOWNLOAD=false
+ENABLE_LANDING_PAGE=false
+EOF
+  if err_out="$(
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q 'landing_page_enabled(expected=false)' <<< "$err_out"
+  grep -q '^ENABLE_RELEASE_DOWNLOAD=false$' "$envf"
 }
 
 test_existing_allow_list_regression() {
@@ -2646,6 +2852,11 @@ run_test "status reports lfs feature state and lfs metrics counters" test_status
 run_test "feature release-metadata enables/disables independently and rolls back on failure" test_feature_release_metadata_enable_disable_and_rollback
 run_test "feature enable release-metadata detects release_metadata_enabled startup log mismatch" test_feature_release_metadata_startup_log_mismatch_detected
 run_test "status reports release-metadata feature state and metrics counter" test_status_reports_release_metadata_feature_and_metrics
+run_test "feature raw-download enables/disables independently and rolls back on failure" test_feature_raw_download_enable_disable_and_rollback
+run_test "feature enable raw-download detects raw_download_enabled startup log mismatch" test_feature_raw_download_startup_log_mismatch_detected
+run_test "status reports raw-download feature state and raw_downloads metrics counter" test_status_reports_raw_download_feature_and_metrics
+run_test "feature landing-page handles default-true lifecycle, rollback, and status warnings" test_feature_landing_page_default_true_lifecycle_and_rollback
+run_test "startup log verification tolerates absent newer default flags on older binaries" test_feature_startup_log_older_binary_compatibility
 run_test "existing allow-list command continues to work" test_existing_allow_list_regression
 run_test "allow-add/remove honors FLOCK_BIN and handles lock timeout" test_allow_modify_honors_flock_bin
 run_test "feature env update handles export prefix and CRLF lines via AWK_ENV_HELPERS" test_feature_env_update_handles_export_and_crlf
