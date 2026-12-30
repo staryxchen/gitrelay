@@ -18,7 +18,7 @@ git -C REPO fetch --prune
 git -C REPO remote set-url origin https://relay.example.com/https://github.com/OWNER/REPO
 ```
 
-白名单客户端可通过 `GET /` 直接查看当前中继实例已开启的能力清单（`clone_fetch`、`auth_passthrough`、`push`、`release_download`、`archive_download`、`lfs`、`release_metadata`）与常用命令模板，也可用于快速验证出口 IP 白名单是否已生效（浏览器打开根地址同样可读；若服务端显式设置了 `ENABLE_LANDING_PAGE=false`，则根路径返回 `400`）：
+白名单客户端可通过 `GET /` 直接查看当前中继实例已开启的能力清单（`clone_fetch`、`auth_passthrough`、`push`、`release_download`、`archive_download`、`lfs`、`release_metadata`、`repo_allowlist`、`repo_blocklist`，其中仓库策略仅展示 `enabled`/`disabled` 开关状态而不泄露具体规则）与常用命令模板，也可用于快速验证出口 IP 白名单是否已生效（浏览器打开根地址同样可读；若服务端显式设置了 `ENABLE_LANDING_PAGE=false`，则根路径返回 `400`）：
 
 ```sh
 curl -fsS https://relay.example.com/

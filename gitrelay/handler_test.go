@@ -3155,6 +3155,8 @@ func TestLandingPage(t *testing.T) {
 			"archive_download: disabled",
 			"lfs: disabled",
 			"release_metadata: disabled",
+			"repo_allowlist: disabled",
+			"repo_blocklist: disabled",
 			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
 			"git_clone: git clone https://relay.example.com/https://github.com/OWNER/REPO.git",
 			`git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
@@ -3192,6 +3194,20 @@ func TestLandingPage(t *testing.T) {
 		cfg.EnableArchiveDownload = true
 		cfg.EnableLFS = true
 		cfg.EnableReleaseMetadata = true
+		allowedOwners, allowedRepos, err := parseRepoRules("ALLOWED_REPOS", "secret-org/*,other-org/private-repo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		blockedOwners, blockedRepos, err := parseRepoRules("BLOCKED_REPOS", "blocked-org/*,secret-org/blocked-repo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.RepoPolicy = repoPolicy{
+			allowedOwners: allowedOwners,
+			allowedRepos:  allowedRepos,
+			blockedOwners: blockedOwners,
+			blockedRepos:  blockedRepos,
+		}
 		h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
 
 		rec := proxyRequest(t, h, http.MethodGet, "/", nil, "")
@@ -3207,6 +3223,8 @@ func TestLandingPage(t *testing.T) {
 			"archive_download: enabled",
 			"lfs: enabled",
 			"release_metadata: enabled",
+			"repo_allowlist: enabled",
+			"repo_blocklist: enabled",
 			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
 			"release_download: https://<relay>/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
 			"release_latest: https://<relay>/https://github.com/<owner>/<repo>/releases/latest/download/<asset>",
@@ -3224,6 +3242,75 @@ func TestLandingPage(t *testing.T) {
 		}
 		if strings.Contains(body, "curl ") {
 			t.Errorf("landing page body unexpectedly contains curl example:\n%s", body)
+		}
+		for _, forbidden := range []string{
+			"secret-org",
+			"other-org",
+			"private-repo",
+			"blocked-org",
+			"blocked-repo",
+		} {
+			if strings.Contains(strings.ToLower(body), forbidden) {
+				t.Errorf("landing page body unexpectedly leaked repo policy rule %q:\n%s", forbidden, body)
+			}
+		}
+	})
+
+	t.Run("repo_policy_flags_toggle_independently_without_leaking_rules", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			allowedRepos  string
+			blockedRepos  string
+			wantAllowlist string
+			wantBlocklist string
+			forbidden     []string
+		}{
+			{
+				name:          "allowlist_only",
+				allowedRepos:  "corp-allow/*,team-a/service-x",
+				wantAllowlist: "repo_allowlist: enabled",
+				wantBlocklist: "repo_blocklist: disabled",
+				forbidden:     []string{"corp-allow", "team-a", "service-x"},
+			},
+			{
+				name:          "blocklist_only",
+				blockedRepos:  "corp-deny/*,team-b/secret-y",
+				wantAllowlist: "repo_allowlist: disabled",
+				wantBlocklist: "repo_blocklist: enabled",
+				forbidden:     []string{"corp-deny", "team-b", "secret-y"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cleanConfigEnv(t)
+				if tc.allowedRepos != "" {
+					t.Setenv("ALLOWED_REPOS", tc.allowedRepos)
+				}
+				if tc.blockedRepos != "" {
+					t.Setenv("BLOCKED_REPOS", tc.blockedRepos)
+				}
+				cfg, err := loadConfig()
+				if err != nil {
+					t.Fatal(err)
+				}
+				h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
+
+				rec := proxyRequest(t, h, http.MethodGet, "/", nil, "")
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status=%d, want 200", rec.Code)
+				}
+				body := rec.Body.String()
+				if !strings.Contains(body, tc.wantAllowlist) {
+					t.Errorf("landing page body missing %q:\n%s", tc.wantAllowlist, body)
+				}
+				if !strings.Contains(body, tc.wantBlocklist) {
+					t.Errorf("landing page body missing %q:\n%s", tc.wantBlocklist, body)
+				}
+				for _, secret := range tc.forbidden {
+					if strings.Contains(strings.ToLower(body), secret) {
+						t.Errorf("landing page body unexpectedly leaked repo policy rule %q:\n%s", secret, body)
+					}
+				}
+			})
 		}
 	})
 

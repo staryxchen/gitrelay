@@ -999,6 +999,8 @@ func renderLandingPage(cfg config) string {
 	fmt.Fprintf(&b, "  archive_download: %s\n", enabledState(cfg.EnableArchiveDownload))
 	fmt.Fprintf(&b, "  lfs: %s\n", enabledState(cfg.EnableLFS))
 	fmt.Fprintf(&b, "  release_metadata: %s\n", enabledState(cfg.EnableReleaseMetadata))
+	fmt.Fprintf(&b, "  repo_allowlist: %s\n", enabledState(cfg.RepoPolicy.hasAllowlist()))
+	fmt.Fprintf(&b, "  repo_blocklist: %s\n", enabledState(cfg.RepoPolicy.hasBlocklist()))
 	b.WriteString("\nroutes:\n")
 	b.WriteString("  git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git\n")
 	if cfg.EnableReleaseDownload {
