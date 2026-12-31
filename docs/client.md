@@ -124,10 +124,12 @@ curl -fsS \
 ```
 
 - **Git LFS 只读拉取（需服务端开启 `ENABLE_LFS=true`）**：当服务端开启 `ENABLE_LFS=true` 后，客户端按常规方式通过中继克隆或拉取包含 Git LFS 资产的公开仓库即可；服务端会自动代理 `POST /info/lfs/objects/batch`、将响应中的 `actions.download.href` 改写为中继地址，并流式转发白名单对象存储（`objects.githubusercontent.com`、`github-cloud.githubusercontent.com`、`github-cloud.s3.amazonaws.com`、`media.githubusercontent.com`）的下载流量（支持 `Range` 断点续传）。克隆私密 LFS 仓库需服务端同时开启 `ENABLE_AUTH_PASSTHROUGH=true`，客户端沿用第 3 节的本地 `credential.helper`，凭据仅在 batch 请求阶段发往 `github.com`，对象存储下载跳会自动剥离 `Authorization` 与 `Cookie`。本功能为只读模式，不支持 LFS 上传推送。
-- **公开 Release/Tag 元数据 API 查询（需服务端开启 `ENABLE_RELEASE_METADATA=true`）**：仅限公开仓库，支持无请求体的 `GET`/`HEAD` 访问 `api.github.com/repos/OWNER/REPO` 下的 `/releases`、`/releases/latest`、`/releases/tags/TAG`、`/releases/ID` 与 `/tags`（仅 `/releases` 与 `/tags` 支持正整数 `per_page` 与 `page`）。无论是否开启 `ENABLE_AUTH_PASSTHROUGH`，该路径均绝不转发 `Authorization` 或 `Cookie`；响应体上限 `4 MiB` 且不改写 JSON 中的 `browser_download_url`。建议配合 `If-None-Match` / `ETag`（支持 `304 Not Modified`）节省未认证 API 配额（共享 VPS 出口 IP 每小时 60 次）：
+- **公开 Release/Tag 元数据 API 查询（需服务端开启 `ENABLE_RELEASE_METADATA=true`）**：仅限公开仓库，支持无请求体的 `GET`/`HEAD` 访问 `api.github.com/repos/OWNER/REPO` 下的 `/releases`、`/releases/latest`、`/releases/tags/<tag>`、`/releases/ID` 与 `/tags`（仅 `/releases` 与 `/tags` 支持正整数 `per_page` 与 `page`）。其中 `/releases/tags/<tag>` 支持含 `/` 的多段标签与 `%2F` 编码标签（如 `pkg/v1.0.0` 或 `pkg%2Fv1.0.0`，服务端会将 `%2F` 规范化为 `/`），展开后路径总段数不超过 16 段且规范化路径不超过 512 字节。无论是否开启 `ENABLE_AUTH_PASSTHROUGH`，该路径均绝不转发 `Authorization` 或 `Cookie`；响应体上限 `4 MiB` 且不改写 JSON 中的 `browser_download_url`。建议配合 `If-None-Match` / `ETag`（支持 `304 Not Modified`）节省未认证 API 配额（共享 VPS 出口 IP 每小时 60 次）：
 
 ```sh
 curl -fsS https://relay.example.com/https://api.github.com/repos/OWNER/REPO/releases/latest
+curl -fsS https://relay.example.com/https://api.github.com/repos/OWNER/REPO/releases/tags/pkg/v1.0.0
+curl -fsS https://relay.example.com/https://api.github.com/repos/OWNER/REPO/releases/tags/pkg%2Fv1.0.0
 curl -fsS "https://relay.example.com/api.github.com/repos/OWNER/REPO/tags?per_page=10&page=1"
 ```
 

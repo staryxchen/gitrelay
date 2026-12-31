@@ -271,9 +271,9 @@ systemctl restart gitrelay
 ) && systemctl is-active --quiet gitrelay
 ```
 
-## 5. 开启可选能力（私密仓库、git push、Release、Archive、Raw、Git LFS、Release 元数据与说明页）
+## 5. 开启可选能力与仓库策略（私密仓库、git push、Release、Archive、Raw、Git LFS、Release 元数据、说明页与仓库黑白名单）
 
-`gitrelay` 默认剥离所有认证头、拒绝 `git-receive-pack` 且拒绝 Release、Archive、Raw、Git LFS 与 Release/Tag 元数据路径，默认开启 `GET /` 纯文本说明页（`ENABLE_LANDING_PAGE=true`），且不在服务端保存任何 GitHub PAT（决策取舍见 [ADR-5](design.md#adr-5-零服务端凭据原则与标准-http-认证透传)、[ADR-9](design.md#adr-9-可选打开-git-push-且重定向保持只读)、[ADR-10](design.md#adr-10-可选开启公开-github-release-资产流式下载加速)、[ADR-11](design.md#adr-11-可选开启公开-github-archive-源码包流式下载加速)、[ADR-12](design.md#adr-12-可选开启只读-git-lfs-代理batch-改写与白名单对象流式下载)、[ADR-13](design.md#adr-13-可选开启公开只读-github-release-与-tag-元数据-api-代理)、[ADR-14](design.md#adr-14-在根路径-get--提供纯文本能力与路由说明页) 与 [ADR-15](design.md#adr-15-可选开启公开-github-raw-文件流式下载加速)）。客户端配置见 [客户端使用指南](client.md)。
+`gitrelay` 默认剥离所有认证头、拒绝 `git-receive-pack` 且拒绝 Release、Archive、Raw、Git LFS 与 Release/Tag 元数据路径，默认开启 `GET /` 纯文本说明页（`ENABLE_LANDING_PAGE=true`），默认放行全部语法合法的 GitHub 仓库（`ALLOWED_REPOS` 与 `BLOCKED_REPOS` 为空），且不在服务端保存任何 GitHub PAT（决策取舍见 [ADR-5](design.md#adr-5-零服务端凭据原则与标准-http-认证透传)、[ADR-9](design.md#adr-9-可选打开-git-push-且重定向保持只读)、[ADR-10](design.md#adr-10-可选开启公开-github-release-资产流式下载加速)、[ADR-11](design.md#adr-11-可选开启公开-github-archive-源码包流式下载加速)、[ADR-12](design.md#adr-12-可选开启只读-git-lfs-代理batch-改写与白名单对象流式下载)、[ADR-13](design.md#adr-13-可选开启公开只读-github-release-与-tag-元数据-api-代理)、[ADR-14](design.md#adr-14-在根路径-get--提供纯文本能力与路由说明页)、[ADR-15](design.md#adr-15-可选开启公开-github-raw-文件流式下载加速) 与 [ADR-16](design.md#adr-16-通过环境变量配置启动期仓库白名单与黑名单allowed_repos--blocked_repos)）。客户端配置见 [客户端使用指南](client.md)。
 
 ### 5.1 用 ops.sh 管理可选能力（推荐）
 
@@ -338,6 +338,28 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 - 目标站点通过 `apps.http.servers.<server>.logs.logger_names`（或未显式映射时的 `default_logger_name`）关联的全部日志器均使用 `format: "filter"`（包含 `wrap: json`），且将 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization`、`resp_headers>Set-Cookie`（开启 `auth-passthrough` / `push` 时必需）以及 `request>uri`（开启 `lfs` 时必需，用于避免上游 5xx 错误日志记录 LFS 对象路径或预签名查询参数；JSON 输出中 `>` 转义为 `\u003e`）全部设为 `delete`。
 
 校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true`、`ENABLE_RAW_DOWNLOAD=true`、`ENABLE_LFS=true`、`ENABLE_RELEASE_METADATA=true` 或 `ENABLE_LANDING_PAGE=false`），执行 `systemctl restart gitrelay && ./scripts/ops.sh status` 确认 `[OK] features:` 与预期一致（若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`）。
+
+### 5.3 配置仓库白名单与黑名单（`ALLOWED_REPOS` / `BLOCKED_REPOS`）
+
+如需将中继转发范围收敛到指定组织或仓库，或屏蔽个别大流量仓库，可直接在 `/etc/gitrelay/gitrelay.env` 中配置 `ALLOWED_REPOS` 与 `BLOCKED_REPOS` 并重启 `gitrelay`（`scripts/ops.sh feature` 仅管理布尔开关，不维护仓库策略变量）。参考 `deploy/gitrelay.env.example`：
+
+```sh
+# /etc/gitrelay/gitrelay.env
+ALLOWED_REPOS=my-org/*,golang/go
+BLOCKED_REPOS=my-org/huge-assets
+```
+
+- **规则语法与匹配行为**：使用逗号分隔，支持精确仓库（`owner/repo`）与组织通配（`owner/*`），忽略前后空白与空段；匹配大小写不敏感，并自动去除仓库名末尾可选的单个 `.git` 后缀。拒绝 `*/*`、部分通配（如 `my-org/app-*`）或非法字符，格式不合法时服务会在绑定监听端口前直接启动失败。
+- **拒绝优先（deny-overrides-allow）**：命中 `BLOCKED_REPOS` 的仓库一律拒绝，即使它同时匹配 `ALLOWED_REPOS`（例如上例中 `my-org/huge-assets` 会被拒绝，而 `my-org/*` 下其余仓库与 `golang/go` 允许访问）。`ALLOWED_REPOS` 为空时默认放行所有未被 `BLOCKED_REPOS` 命中的合法仓库。
+- **生效与启动核验**：修改 `/etc/gitrelay/gitrelay.env` 后执行 `systemctl restart gitrelay` 使策略生效，随后核对启动日志中的 `repo_allowlist_enabled`、`repo_blocklist_enabled` 布尔字段与根路径 `GET /` 能力摘要：
+
+```sh
+systemctl restart gitrelay
+journalctl -u gitrelay -n 20 --no-pager | grep 'service started'
+curl -fsS https://relay.example.com/
+```
+
+注意 `GET /` 仅展示 `repo_allowlist: enabled|disabled` 与 `repo_blocklist: enabled|disabled` 开关状态，不会对外暴露已配置的具体规则。
 
 ## 6. 配置、日志与 `/metrics` 参考
 
@@ -434,3 +456,23 @@ E2E_RELEASE_METADATA_REPO=OWNER/REPO \
 ```
 
 同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
+
+若服务端配置了 `ALLOWED_REPOS` 或 `BLOCKED_REPOS`，额外完成以下仓库策略验收：
+
+1. **允许仓库放行校验**：当 `ALLOWED_REPOS` 不包含默认测试仓库（`staryxchen/gitrelay` 或 `golang/example`）时，通过 `E2E_REPO` 指定白名单内公开仓库（必要时同步指定 `E2E_LARGE_REPO` 或传入 `--skip-large`）执行 `verify-e2e.sh`：
+
+```sh
+E2E_REPO=OWNER/ALLOWED_REPO \
+  ./scripts/verify-e2e.sh --skip-large https://relay.example.com
+```
+
+2. **拒绝仓库拦截校验**：在白名单客户端请求一个命中 `BLOCKED_REPOS` 或不在 `ALLOWED_REPOS` 内的仓库，确认返回 HTTP `403` 与 `repository not allowed`，并在服务端核对 `journalctl` 记录 `error_kind="repo_not_allowed"` 以及回环 `/metrics` 中 `gitrelay_rejected_repo_policy_total` 递增：
+
+```sh
+# 白名单客户端：预期返回 HTTP 403 且正文为 repository not allowed
+curl -i "https://relay.example.com/https://github.com/my-org/huge-assets.git/info/refs?service=git-upload-pack"
+
+# 服务端宿主机：核对日志 error_kind 与回环指标计数
+journalctl -u gitrelay -n 20 --no-pager | grep 'repo_not_allowed'
+curl -s http://127.0.0.1:8080/metrics | grep gitrelay_rejected_repo_policy_total
+```
