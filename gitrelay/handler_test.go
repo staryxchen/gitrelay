@@ -4856,6 +4856,302 @@ func TestRepoPolicyBlocksDisallowedRedirects(t *testing.T) {
 	})
 }
 
+func TestObjectDownloadConditionalHeadersAnd304(t *testing.T) {
+	const (
+		reqETag    = `"obj-etag-1"`
+		reqModTime = "Mon, 01 Jan 2026 00:00:00 GMT"
+		respETag   = `"obj-etag-1"`
+		respMod    = "Tue, 02 Jan 2026 00:00:00 GMT"
+		secretPAT  = "ghp_CONDITIONAL_SECRET_TOKEN"
+	)
+
+	t.Run("release_304_across_redirects", func(t *testing.T) {
+		var hops int
+		upstream := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hops++
+				if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+					t.Errorf("credentials leaked on hop %d to %s", hops, r.URL.Host)
+				}
+				if r.Header.Get("If-None-Match") != reqETag || r.Header.Get("If-Modified-Since") != reqModTime {
+					t.Errorf("hop %d (%s) missing conditional headers: If-None-Match=%q If-Modified-Since=%q",
+						hops, r.URL.Host, r.Header.Get("If-None-Match"), r.Header.Get("If-Modified-Since"))
+				}
+				switch r.URL.String() {
+				case "https://github.com/o/r/releases/latest/download/app.tar.gz":
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {"/o/r/releases/download/v1.0.0/app.tar.gz"}},
+						Body:       http.NoBody,
+						Request:    r,
+					}, nil
+				case "https://github.com/o/r/releases/download/v1.0.0/app.tar.gz":
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {"https://release-assets.githubusercontent.com/github-production-release-asset/1/app.tar.gz?sig=secret"}},
+						Body:       http.NoBody,
+						Request:    r,
+					}, nil
+				case "https://release-assets.githubusercontent.com/github-production-release-asset/1/app.tar.gz?sig=secret":
+					return &http.Response{
+						StatusCode: http.StatusNotModified,
+						Header: http.Header{
+							"Etag":          {respETag},
+							"Last-Modified": {respMod},
+							"Set-Cookie":    {"gh_sess=secret"},
+						},
+						Body:    http.NoBody,
+						Request: r,
+					}, nil
+				default:
+					t.Fatalf("unexpected upstream URL: %s", r.URL.String())
+					return nil, nil
+				}
+			}),
+		}
+
+		cfg := testConfig()
+		cfg.AuthPassthrough = true
+		cfg.EnableReleaseDownload = true
+		h := newHandler(cfg, handlerOptions{Client: upstream})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/releases/latest/download/app.tar.gz", http.Header{
+			"If-None-Match":     {reqETag},
+			"If-Modified-Since": {reqModTime},
+			"Authorization":     {"Bearer " + secretPAT},
+			"Cookie":            {"session=secret"},
+		}, "")
+		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+			t.Fatalf("status=%d bodyLen=%d, want 304 empty", rec.Code, rec.Body.Len())
+		}
+		if hops != 3 {
+			t.Fatalf("hops=%d, want 3", hops)
+		}
+		if rec.Header().Get("ETag") != respETag || rec.Header().Get("Last-Modified") != respMod {
+			t.Fatalf("missing validator headers: ETag=%q Last-Modified=%q", rec.Header().Get("ETag"), rec.Header().Get("Last-Modified"))
+		}
+		if rec.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("Set-Cookie leaked: %q", rec.Header().Get("Set-Cookie"))
+		}
+	})
+
+	t.Run("archive_304_across_redirect", func(t *testing.T) {
+		var hops int
+		upstream := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hops++
+				if r.Header.Get("If-None-Match") != reqETag || r.Header.Get("If-Modified-Since") != reqModTime {
+					t.Errorf("hop %d (%s) missing conditional headers: If-None-Match=%q If-Modified-Since=%q",
+						hops, r.URL.Host, r.Header.Get("If-None-Match"), r.Header.Get("If-Modified-Since"))
+				}
+				switch r.URL.String() {
+				case "https://github.com/o/r/archive/refs/tags/v1.0.0.tar.gz":
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {"https://codeload.github.com/o/r/tar.gz/refs/tags/v1.0.0"}},
+						Body:       http.NoBody,
+						Request:    r,
+					}, nil
+				case "https://codeload.github.com/o/r/tar.gz/refs/tags/v1.0.0":
+					return &http.Response{
+						StatusCode: http.StatusNotModified,
+						Header: http.Header{
+							"Etag":          {respETag},
+							"Last-Modified": {respMod},
+						},
+						Body:    http.NoBody,
+						Request: r,
+					}, nil
+				default:
+					t.Fatalf("unexpected upstream URL: %s", r.URL.String())
+					return nil, nil
+				}
+			}),
+		}
+
+		cfg := testConfig()
+		cfg.EnableArchiveDownload = true
+		h := newHandler(cfg, handlerOptions{Client: upstream})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/archive/refs/tags/v1.0.0.tar.gz", http.Header{
+			"If-None-Match":     {reqETag},
+			"If-Modified-Since": {reqModTime},
+		}, "")
+		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+			t.Fatalf("status=%d bodyLen=%d, want 304 empty", rec.Code, rec.Body.Len())
+		}
+		if hops != 2 {
+			t.Fatalf("hops=%d, want 2", hops)
+		}
+		if rec.Header().Get("ETag") != respETag || rec.Header().Get("Last-Modified") != respMod {
+			t.Fatalf("missing validator headers: ETag=%q Last-Modified=%q", rec.Header().Get("ETag"), rec.Header().Get("Last-Modified"))
+		}
+	})
+
+	t.Run("raw_304_across_redirect", func(t *testing.T) {
+		var hops int
+		upstream := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				hops++
+				if r.Header.Get("If-None-Match") != reqETag || r.Header.Get("If-Modified-Since") != reqModTime {
+					t.Errorf("hop %d (%s) missing conditional headers: If-None-Match=%q If-Modified-Since=%q",
+						hops, r.URL.Host, r.Header.Get("If-None-Match"), r.Header.Get("If-Modified-Since"))
+				}
+				switch r.URL.String() {
+				case "https://github.com/o/r/raw/main/scripts/install.sh":
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {"https://raw.githubusercontent.com/o/r/main/scripts/install.sh"}},
+						Body:       http.NoBody,
+						Request:    r,
+					}, nil
+				case "https://raw.githubusercontent.com/o/r/main/scripts/install.sh":
+					return &http.Response{
+						StatusCode: http.StatusNotModified,
+						Header: http.Header{
+							"Etag":          {respETag},
+							"Last-Modified": {respMod},
+						},
+						Body:    http.NoBody,
+						Request: r,
+					}, nil
+				default:
+					t.Fatalf("unexpected upstream URL: %s", r.URL.String())
+					return nil, nil
+				}
+			}),
+		}
+
+		cfg := testConfig()
+		cfg.EnableRawDownload = true
+		h := newHandler(cfg, handlerOptions{Client: upstream})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/https://github.com/o/r/raw/main/scripts/install.sh", http.Header{
+			"If-None-Match":     {reqETag},
+			"If-Modified-Since": {reqModTime},
+		}, "")
+		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+			t.Fatalf("status=%d bodyLen=%d, want 304 empty", rec.Code, rec.Body.Len())
+		}
+		if hops != 2 {
+			t.Fatalf("hops=%d, want 2", hops)
+		}
+		if rec.Header().Get("ETag") != respETag || rec.Header().Get("Last-Modified") != respMod {
+			t.Fatalf("missing validator headers: ETag=%q Last-Modified=%q", rec.Header().Get("ETag"), rec.Header().Get("Last-Modified"))
+		}
+	})
+
+	t.Run("lfs_object_304", func(t *testing.T) {
+		var calls int
+		upstream := scriptUpstream(http.StatusNotModified, http.Header{
+			"ETag":          {respETag},
+			"Last-Modified": {respMod},
+			"Set-Cookie":    {"lfs_sess=secret"},
+		}, "", func(r *http.Request) {
+			calls++
+			if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
+				t.Errorf("credentials leaked to LFS storage host %s", r.URL.Host)
+			}
+			if r.Header.Get("If-None-Match") != reqETag || r.Header.Get("If-Modified-Since") != reqModTime {
+				t.Errorf("LFS request missing conditional headers: If-None-Match=%q If-Modified-Since=%q",
+					r.Header.Get("If-None-Match"), r.Header.Get("If-Modified-Since"))
+			}
+		})
+
+		cfg := testConfig()
+		cfg.AuthPassthrough = true
+		cfg.EnableLFS = true
+		h := newHandler(cfg, handlerOptions{Client: upstream})
+
+		rec := proxyRequest(t, h, http.MethodGet, "/https://objects.githubusercontent.com/github-production-lfs-file/oid123?sig=secret", http.Header{
+			"If-None-Match":     {reqETag},
+			"If-Modified-Since": {reqModTime},
+			"Authorization":     {"Bearer " + secretPAT},
+			"Cookie":            {"session=secret"},
+		}, "")
+		if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+			t.Fatalf("status=%d bodyLen=%d, want 304 empty", rec.Code, rec.Body.Len())
+		}
+		if calls != 1 {
+			t.Fatalf("calls=%d, want 1", calls)
+		}
+		if rec.Header().Get("ETag") != respETag || rec.Header().Get("Last-Modified") != respMod {
+			t.Fatalf("missing validator headers: ETag=%q Last-Modified=%q", rec.Header().Get("ETag"), rec.Header().Get("Last-Modified"))
+		}
+		if rec.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("Set-Cookie leaked: %q", rec.Header().Get("Set-Cookie"))
+		}
+	})
+
+	t.Run("304_with_location_rejected_502", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			reqPath  string
+			location string
+		}{
+			{
+				name:     "release",
+				reqPath:  "/https://github.com/o/r/releases/download/v1.0.0/app.tar.gz",
+				location: "https://release-assets.githubusercontent.com/github-production-release-asset/1/app.tar.gz",
+			},
+			{
+				name:     "archive",
+				reqPath:  "/https://github.com/o/r/archive/refs/tags/v1.0.0.tar.gz",
+				location: "https://codeload.github.com/o/r/tar.gz/refs/tags/v1.0.0",
+			},
+			{
+				name:     "raw",
+				reqPath:  "/https://github.com/o/r/raw/main/scripts/install.sh",
+				location: "https://raw.githubusercontent.com/o/r/main/scripts/install.sh",
+			},
+			{
+				name:     "lfs_object",
+				reqPath:  "/https://objects.githubusercontent.com/github-production-lfs-file/oid123?sig=secret",
+				location: "https://objects.githubusercontent.com/github-production-lfs-file/other",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				upstream := scriptUpstream(http.StatusNotModified, http.Header{
+					"Location": {tc.location},
+					"ETag":     {respETag},
+				}, "", nil)
+				logger, logs := newTestLogger()
+				cfg := testConfig()
+				cfg.EnableReleaseDownload = true
+				cfg.EnableArchiveDownload = true
+				cfg.EnableRawDownload = true
+				cfg.EnableLFS = true
+				h := newHandler(cfg, handlerOptions{Client: upstream, Logger: logger})
+
+				rec := proxyRequest(t, h, http.MethodGet, tc.reqPath, http.Header{
+					"If-None-Match": {reqETag},
+				}, "")
+				if rec.Code != http.StatusBadGateway {
+					t.Fatalf("status=%d body=%q, want 502", rec.Code, rec.Body.String())
+				}
+				if rec.Header().Get("Location") != "" {
+					t.Fatalf("Location leaked: %q", rec.Header().Get("Location"))
+				}
+				if !strings.Contains(logs.String(), `"error_kind":"upstream_redirect"`) {
+					t.Fatalf("logs missing error_kind=upstream_redirect: %s", logs.String())
+				}
+				if h.stats.upstreamErrors.Load() != 1 {
+					t.Fatalf("upstreamErrors=%d, want 1", h.stats.upstreamErrors.Load())
+				}
+			})
+		}
+	})
+}
+
 func TestRouteMethodMismatch405AndAllow(t *testing.T) {
 	tests := []struct {
 		name              string

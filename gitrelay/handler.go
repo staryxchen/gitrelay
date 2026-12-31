@@ -629,7 +629,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.log.Warn("upstream error response", "action", action, "repo", repo, "status", resp.StatusCode)
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 &&
-		!(target.Action == actionReleaseMetadata && resp.StatusCode == http.StatusNotModified && len(resp.Header.Values("Location")) == 0) {
+		!((target.Action == actionReleaseMetadata || target.Action.isObjectDownload()) && resp.StatusCode == http.StatusNotModified && len(resp.Header.Values("Location")) == 0) {
 		next, redirErr := parseRedirectTarget(target, resp.StatusCode, resp.Header.Values("Location"), h.cfg.RepoPolicy)
 		if redirErr != nil {
 			h.stats.upstreamErrors.Add(1)
@@ -709,7 +709,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	copyResponseHeaders(w.Header(), resp.Header, resp.StatusCode, target.Action, h.cfg.AuthPassthrough)
 	w.WriteHeader(resp.StatusCode)
-	if r.Method == http.MethodHead || (target.Action == actionReleaseMetadata && resp.StatusCode == http.StatusNotModified) {
+	if r.Method == http.MethodHead || ((target.Action == actionReleaseMetadata || target.Action.isObjectDownload()) && resp.StatusCode == http.StatusNotModified) {
 		return
 	}
 	bufp := copyBufPool.Get().(*[]byte)
@@ -914,7 +914,8 @@ func (h *handler) doPublicDownloadRequest(r *http.Request, t target, upstreamMS 
 		if err != nil {
 			return nil, err
 		}
-		if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 ||
+			(resp.StatusCode == http.StatusNotModified && len(resp.Header.Values("Location")) == 0) {
 			return resp, nil
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
@@ -939,7 +940,7 @@ func forwardHeaders(src http.Header, action gitAction, upstream *url.URL, allowA
 	}
 	switch {
 	case action.isObjectDownload():
-		for _, name := range [...]string{"Accept", "Accept-Encoding", "Cache-Control", "Pragma", "Range", "If-Range"} {
+		for _, name := range [...]string{"Accept", "Accept-Encoding", "Cache-Control", "Pragma", "Range", "If-Range", "If-None-Match", "If-Modified-Since"} {
 			copyHeader(name)
 		}
 	case action == actionReleaseMetadata:
