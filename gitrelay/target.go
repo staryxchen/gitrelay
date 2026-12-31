@@ -440,8 +440,7 @@ func parseReleaseMetadataTarget(method string, u *url.URL, allowReleaseMetadata 
 		return target{}, errors.New("unsupported HTTP method for GitHub API metadata")
 	}
 	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
-	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	if len(escapedParts) != len(parts) || len(escapedParts) < 4 || escapedParts[0] != "repos" || slices.Contains(escapedParts, "") {
+	if len(escapedParts) < 4 || escapedParts[0] != "repos" || slices.Contains(escapedParts, "") {
 		return target{}, errors.New("unsupported GitHub API path")
 	}
 	owner, okOwner := decodePathSegment(escapedParts[1])
@@ -460,12 +459,20 @@ func parseReleaseMetadataTarget(method string, u *url.URL, allowReleaseMetadata 
 		allowPaging = true
 	case len(escapedParts) == 5 && escapedParts[3] == "releases" && escapedParts[4] == "latest":
 		apiPath = "/repos/" + owner + "/" + repo + "/releases/latest"
-	case len(escapedParts) == 6 && escapedParts[3] == "releases" && escapedParts[4] == "tags":
-		tag, ok := decodePathSegment(escapedParts[5])
-		if !ok {
+	case len(escapedParts) >= 6 && len(escapedParts) <= maxReleasePathSegments && escapedParts[3] == "releases" && escapedParts[4] == "tags":
+		const maxTagSegments = maxReleasePathSegments - 5
+		tagSegs := make([]string, 0, len(escapedParts)-5)
+		for _, raw := range escapedParts[5:] {
+			var ok bool
+			tagSegs, ok = appendDecodedReleaseTagSegments(tagSegs, raw, maxTagSegments)
+			if !ok {
+				return target{}, errors.New("invalid GitHub API release tag")
+			}
+		}
+		apiPath = "/repos/" + owner + "/" + repo + "/releases/tags/" + strings.Join(tagSegs, "/")
+		if len(apiPath) > maxReleasePathBytes {
 			return target{}, errors.New("invalid GitHub API release tag")
 		}
-		apiPath = "/repos/" + owner + "/" + repo + "/releases/tags/" + tag
 	case len(escapedParts) == 5 && escapedParts[3] == "releases" && isPositiveASCIIInt(escapedParts[4]):
 		apiPath = "/repos/" + owner + "/" + repo + "/releases/" + escapedParts[4]
 	case len(escapedParts) == 4 && escapedParts[3] == "tags":
