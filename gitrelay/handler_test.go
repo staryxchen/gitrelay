@@ -402,12 +402,157 @@ func TestEndpointsMethodsMetricsAndLimits(t *testing.T) {
 		!strings.Contains(out.Body.String(), "gitrelay_rejected_rate_limit_total 1\n") {
 		t.Fatalf("metrics during rate-limit exhaustion: code=%d\n%s", out.Code, out.Body.String())
 	}
-	if out := proxyRequest(t, rateHandler, "POST", "/metrics", nil, ""); out.Code != http.StatusTooManyRequests {
-		t.Fatalf("POST /metrics during rate-limit exhaustion: got %d, want 429", out.Code)
+	if out := proxyRequest(t, rateHandler, "POST", "/metrics", nil, ""); out.Code != http.StatusMethodNotAllowed || out.Header().Get("Allow") != http.MethodGet {
+		t.Fatalf("POST /metrics during rate-limit exhaustion: got %d allow=%q, want 405 GET", out.Code, out.Header().Get("Allow"))
+	}
+	if out := proxyRequest(t, rateHandler, "GET", "/metrics", nil, ""); out.Code != http.StatusOK ||
+		!strings.Contains(out.Body.String(), "gitrelay_rejected_rate_limit_total 1\n") ||
+		!strings.Contains(out.Body.String(), "gitrelay_rejected_method_total 1\n") {
+		t.Fatalf("metrics after POST /metrics during rate-limit exhaustion: code=%d\n%s", out.Code, out.Body.String())
 	}
 	rateNow = rateNow.Add(time.Second)
 	if out := proxyRequest(t, rateHandler, "GET", "/invalid", nil, ""); out.Code != http.StatusBadRequest {
 		t.Fatalf("refilled token rejected: %d", out.Code)
+	}
+}
+
+func TestOperationalEndpointsPreRateLimitDispatch(t *testing.T) {
+	noUpstream := noUpstreamClient(t, nil)
+	disallowedMethods := []string{
+		http.MethodPost,
+		http.MethodHead,
+		http.MethodPut,
+		http.MethodDelete,
+		http.MethodOptions,
+		http.MethodConnect,
+	}
+	operationalPaths := []string{"/healthz", "/metrics"}
+
+	configs := []struct {
+		name  string
+		setup func(*config)
+	}{
+		{
+			name:  "default",
+			setup: func(*config) {},
+		},
+		{
+			name: "release_download",
+			setup: func(c *config) {
+				c.EnableReleaseDownload = true
+			},
+		},
+		{
+			name: "archive_download",
+			setup: func(c *config) {
+				c.EnableArchiveDownload = true
+			},
+		},
+		{
+			name: "raw_download",
+			setup: func(c *config) {
+				c.EnableRawDownload = true
+			},
+		},
+		{
+			name: "release_metadata",
+			setup: func(c *config) {
+				c.EnableReleaseMetadata = true
+			},
+		},
+		{
+			name: "all_optional_flags",
+			setup: func(c *config) {
+				c.EnableReleaseDownload = true
+				c.EnableArchiveDownload = true
+				c.EnableRawDownload = true
+				c.EnableReleaseMetadata = true
+			},
+		},
+	}
+
+	checkSecurityHeaders := func(t *testing.T, rec *httptest.ResponseRecorder, label string) {
+		t.Helper()
+		for k, want := range map[string]string{
+			"X-Content-Type-Options":  "nosniff",
+			"Content-Security-Policy": "default-src 'none'; sandbox",
+			"Referrer-Policy":         "no-referrer",
+			"Cache-Control":           "private, no-store",
+		} {
+			if got := rec.Header().Get(k); got != want {
+				t.Fatalf("%s missing/wrong header %s=%q, want %q", label, k, got, want)
+			}
+		}
+	}
+
+	for _, tc := range configs {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1700000000, 0)
+			cfg := config{Concurrency: 8, RequestsPerSec: 1, Burst: 1, GitRequestBytes: 1024}
+			tc.setup(&cfg)
+			logger, logs := newTestLogger()
+			h := newHandler(cfg, handlerOptions{
+				Client: noUpstream,
+				Logger: logger,
+				Now:    func() time.Time { return now },
+			})
+
+			// Non-GET probes with tokens available must return 405 with Allow: GET
+			// and must not consume rate-limit tokens or reach parseTarget.
+			var rejectedCount int
+			for _, path := range operationalPaths {
+				for _, method := range disallowedMethods {
+					logs.Reset()
+					rec := proxyRequest(t, h, method, path, nil, "")
+					if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
+						t.Fatalf("%s %s: status=%d allow=%q, want 405 %q", method, path, rec.Code, rec.Header().Get("Allow"), http.MethodGet)
+					}
+					checkSecurityHeaders(t, rec, method+" "+path)
+					if !strings.Contains(logs.String(), `"error_kind":"method_not_allowed"`) {
+						t.Fatalf("%s %s: expected error_kind=method_not_allowed in log: %s", method, path, logs.String())
+					}
+					rejectedCount++
+				}
+			}
+
+			// The single initial burst token must still be intact for a non-operational request.
+			if rec := proxyRequest(t, h, http.MethodGet, "/invalid", nil, ""); rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected burst token intact (400), got %d", rec.Code)
+			}
+			// Bucket is now exhausted: another non-operational request must return 429.
+			if rec := proxyRequest(t, h, http.MethodGet, "/invalid", nil, ""); rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("expected rate-limit exhaustion (429), got %d", rec.Code)
+			}
+
+			// During rate-limit exhaustion, GET /healthz and GET /metrics still succeed with 200.
+			if rec := proxyRequest(t, h, http.MethodGet, "/healthz", nil, ""); rec.Code != http.StatusOK || rec.Body.String() != "ok\n" {
+				t.Fatalf("GET /healthz during exhaustion: status=%d body=%q", rec.Code, rec.Body.String())
+			} else {
+				checkSecurityHeaders(t, rec, "GET /healthz")
+			}
+
+			// During rate-limit exhaustion, non-GET operational probes still return 405 with Allow: GET (not 429).
+			for _, path := range operationalPaths {
+				for _, method := range disallowedMethods {
+					rec := proxyRequest(t, h, method, path, nil, "")
+					if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodGet {
+						t.Fatalf("exhausted %s %s: status=%d allow=%q, want 405 %q", method, path, rec.Code, rec.Header().Get("Allow"), http.MethodGet)
+					}
+					rejectedCount++
+				}
+			}
+
+			metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+			if metrics.Code != http.StatusOK {
+				t.Fatalf("GET /metrics during exhaustion: status=%d", metrics.Code)
+			}
+			checkSecurityHeaders(t, metrics, "GET /metrics")
+			wantRejectedMethod := fmt.Sprintf("gitrelay_rejected_method_total %d\n", rejectedCount)
+			if !strings.Contains(metrics.Body.String(), wantRejectedMethod) ||
+				!strings.Contains(metrics.Body.String(), "gitrelay_rejected_rate_limit_total 1\n") {
+				t.Fatalf("unexpected metrics:\n%s", metrics.Body.String())
+			}
+		})
 	}
 }
 
