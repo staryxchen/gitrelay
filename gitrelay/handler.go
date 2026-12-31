@@ -415,20 +415,27 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "private, no-store")
+	if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
+		if r.Method != http.MethodGet {
+			h.stats.rejectedMethod.Add(1)
+			errorKind = "method_not_allowed"
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			io.WriteString(w, "ok\n")
+			return
+		}
+		h.metrics(w)
+		return
+	}
 	if allow, rejected := h.checkMethod(r); rejected {
 		h.stats.rejectedMethod.Add(1)
 		errorKind = "method_not_allowed"
 		w.Header().Set("Allow", allow)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if r.URL.Path == "/healthz" && r.Method == http.MethodGet {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		io.WriteString(w, "ok\n")
-		return
-	}
-	if r.URL.Path == "/metrics" && r.Method == http.MethodGet {
-		h.metrics(w)
 		return
 	}
 	if !h.allow() {
@@ -884,9 +891,6 @@ func (h *handler) checkMethod(r *http.Request) (string, bool) {
 		(h.cfg.EnableRawDownload && isRawDownloadRoute(r.URL.EscapedPath())) ||
 		(h.cfg.EnableReleaseMetadata && isReleaseMetadataRoute(r.URL.EscapedPath())) {
 		return "", false
-	}
-	if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
-		return "GET", true
 	}
 	return "GET, POST", true
 }
