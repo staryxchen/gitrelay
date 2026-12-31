@@ -972,7 +972,7 @@ func copyResponseHeaders(dst, src http.Header, statusCode int, action gitAction,
 			copyHeader(name)
 		}
 	case action == actionReleaseMetadata:
-		for _, name := range [...]string{"ETag", "Last-Modified", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After"} {
+		for _, name := range [...]string{"ETag", "Last-Modified", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After", "Link"} {
 			copyHeader(name)
 		}
 	default:

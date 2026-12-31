@@ -3121,6 +3121,7 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 	const (
 		secretTag        = "v9.9.9-secret-tag"
 		secretSlashedTag = "pkg-secret/sub-secret/v9.9.9-secret"
+		linkHeader       = `<https://api.github.com/repositories/123456/releases?per_page=10&page=3>; rel="next", <https://api.github.com/repositories/123456/releases?per_page=10&page=5>; rel="last"`
 	)
 	var (
 		gotRequests int
@@ -3154,6 +3155,7 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 		w.Header().Set("X-RateLimit-Remaining", "59")
 		w.Header().Set("X-RateLimit-Reset", "1700000000")
 		w.Header().Set("Retry-After", "60")
+		w.Header().Set("Link", linkHeader)
 		w.Header().Set("Set-Cookie", "gh_sess=secret")
 		w.Header().Set("X-Upstream-Secret", "dropme")
 		body := `{"tag_name":"` + secretTag + `"}`
@@ -3199,7 +3201,8 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 			rec.Header().Get("X-RateLimit-Limit") != "60" ||
 			rec.Header().Get("X-RateLimit-Remaining") != "59" ||
 			rec.Header().Get("X-RateLimit-Reset") != "1700000000" ||
-			rec.Header().Get("Retry-After") != "60" {
+			rec.Header().Get("Retry-After") != "60" ||
+			rec.Header().Get("Link") != linkHeader {
 			t.Fatalf("GET %s: missing API response headers: %v", p, rec.Header())
 		}
 		if rec.Header().Get("Set-Cookie") != "" || rec.Header().Get("X-Upstream-Secret") != "" {
@@ -3211,9 +3214,15 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
 		t.Fatalf("HEAD API: status=%d bodyLen=%d", headRec.Code, headRec.Body.Len())
 	}
+	if headRec.Header().Get("Link") != linkHeader {
+		t.Fatalf("HEAD API: Link=%q, want %q", headRec.Header().Get("Link"), linkHeader)
+	}
 	headSlashedRec := proxyRequest(t, h, http.MethodHead, "/https://api.github.com/repos/o/r/releases/tags/pkg-secret%2Fsub-secret%2Fv9.9.9-secret", hdr, "")
 	if headSlashedRec.Code != http.StatusOK || headSlashedRec.Body.Len() != 0 {
 		t.Fatalf("HEAD slashed tag API: status=%d bodyLen=%d", headSlashedRec.Code, headSlashedRec.Body.Len())
+	}
+	if headSlashedRec.Header().Get("Link") != linkHeader {
+		t.Fatalf("HEAD slashed tag API: Link=%q, want %q", headSlashedRec.Header().Get("Link"), linkHeader)
 	}
 
 	wantSlashedPath := "/repos/o/r/releases/tags/" + secretSlashedTag
@@ -3266,15 +3275,64 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 		t.Fatalf("metrics missing %q:\n%s", wantMetric, metrics.Body.String())
 	}
 
-	// Verify log privacy: action="release_metadata", repo="o/r", no tag/path/token/cookie.
+	// Verify log privacy: action="release_metadata", repo="o/r", no tag/path/token/cookie/Link.
 	logText := logs.String()
 	if !strings.Contains(logText, `"action":"release_metadata"`) || !strings.Contains(logText, `"repo":"o/r"`) {
 		t.Fatalf("logs missing action/repo: %s", logText)
 	}
-	for _, forbidden := range []string{secretTag, secretSlashedTag, "pkg-secret", "sub-secret", sentinelToken, "session=secret", "releases/latest", "per_page"} {
+	for _, forbidden := range []string{secretTag, secretSlashedTag, "pkg-secret", "sub-secret", sentinelToken, "session=secret", "releases/latest", "per_page", "repositories/123456"} {
 		if strings.Contains(logText, forbidden) {
 			t.Fatalf("logs leaked %q: %s", forbidden, logText)
 		}
+	}
+}
+
+func TestLinkHeaderDroppedOnNonMetadataRoutesAndOmittedWhenAbsent(t *testing.T) {
+	const linkHeader = `<https://api.github.com/repositories/123456/releases?per_page=10&page=2>; rel="next"`
+
+	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == apiUpstreamHost {
+			// Simulate single-page / 304 release metadata response without Link header.
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("ETag", `"etag-single"`)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `[]`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Link", linkHeader)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "payload")
+	})
+
+	cfg := testConfig()
+	cfg.EnableReleaseMetadata = true
+	cfg.EnableReleaseDownload = true
+	h := newHandler(cfg, handlerOptions{Client: client})
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "git smart http", path: infoRefsPath},
+		{name: "release object download", path: "/https://github.com/o/r/releases/download/v1.0.0/app.tar.gz"},
+	} {
+		rec := proxyRequest(t, h, http.MethodGet, tc.path, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%q, want 200", tc.name, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Values("Link"); len(got) != 0 {
+			t.Fatalf("%s: Link header leaked: %v", tc.name, got)
+		}
+	}
+
+	// Release metadata response without upstream Link header must omit Link.
+	metaRec := proxyRequest(t, h, http.MethodGet, "/https://api.github.com/repos/o/r/releases/latest", nil, "")
+	if metaRec.Code != http.StatusOK {
+		t.Fatalf("metadata without Link: status=%d body=%q, want 200", metaRec.Code, metaRec.Body.String())
+	}
+	if _, exists := metaRec.Header()["Link"]; exists {
+		t.Fatalf("metadata without Link: unexpected Link header present: %v", metaRec.Header()["Link"])
 	}
 }
 
