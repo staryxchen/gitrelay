@@ -2973,10 +2973,17 @@ func TestReleaseMetadataDisabledByDefault(t *testing.T) {
 }
 
 func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
-	const secretTag = "v9.9.9-secret-tag"
-	var gotRequests int
+	const (
+		secretTag        = "v9.9.9-secret-tag"
+		secretSlashedTag = "pkg-secret/sub-secret/v9.9.9-secret"
+	)
+	var (
+		gotRequests int
+		gotPaths    []string
+	)
 	client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
 		gotRequests++
+		gotPaths = append(gotPaths, r.URL.Path)
 		if r.Host != apiUpstreamHost {
 			t.Errorf("upstream Host = %q, want %q", r.Host, apiUpstreamHost)
 		}
@@ -3032,6 +3039,8 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 		"/https://api.github.com/repos/o/r/releases?per_page=10&page=2",
 		"/https://api.github.com/repos/o/r/releases/latest",
 		"/api.github.com/repos/o/r/releases/tags/" + secretTag,
+		"/https://api.github.com/repos/o/r/releases/tags/" + secretSlashedTag,
+		"/api.github.com/repos/o/r/releases/tags/pkg-secret%2Fsub-secret%2Fv9.9.9-secret",
 		"/https://api.github.com/repos/o/r/releases/12345",
 		"/https://api.github.com/repos/o/r/tags?per_page=5",
 	}
@@ -3056,6 +3065,21 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 	headRec := proxyRequest(t, h, http.MethodHead, "/https://api.github.com/repos/o/r/releases/latest", hdr, "")
 	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
 		t.Fatalf("HEAD API: status=%d bodyLen=%d", headRec.Code, headRec.Body.Len())
+	}
+	headSlashedRec := proxyRequest(t, h, http.MethodHead, "/https://api.github.com/repos/o/r/releases/tags/pkg-secret%2Fsub-secret%2Fv9.9.9-secret", hdr, "")
+	if headSlashedRec.Code != http.StatusOK || headSlashedRec.Body.Len() != 0 {
+		t.Fatalf("HEAD slashed tag API: status=%d bodyLen=%d", headSlashedRec.Code, headSlashedRec.Body.Len())
+	}
+
+	wantSlashedPath := "/repos/o/r/releases/tags/" + secretSlashedTag
+	var slashedMatches int
+	for _, p := range gotPaths {
+		if p == wantSlashedPath {
+			slashedMatches++
+		}
+	}
+	if slashedMatches != 3 {
+		t.Fatalf("upstream received %d requests for %q, want 3 (got paths=%v)", slashedMatches, wantSlashedPath, gotPaths)
 	}
 
 	// HEAD must remain blocked on /healthz, /metrics, and Git Smart HTTP routes.
@@ -3092,7 +3116,7 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 
 	// Verify /metrics increments gitrelay_release_metadata_requests_total.
 	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
-	wantMetric := fmt.Sprintf("gitrelay_release_metadata_requests_total %d\n", len(paths)+2) // 6 GET + 1 HEAD + 1 GET with body
+	wantMetric := fmt.Sprintf("gitrelay_release_metadata_requests_total %d\n", len(paths)+3) // 8 GET + 2 HEAD + 1 GET with body
 	if !strings.Contains(metrics.Body.String(), wantMetric) {
 		t.Fatalf("metrics missing %q:\n%s", wantMetric, metrics.Body.String())
 	}
@@ -3102,7 +3126,7 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 	if !strings.Contains(logText, `"action":"release_metadata"`) || !strings.Contains(logText, `"repo":"o/r"`) {
 		t.Fatalf("logs missing action/repo: %s", logText)
 	}
-	for _, forbidden := range []string{secretTag, sentinelToken, "session=secret", "releases/latest", "per_page"} {
+	for _, forbidden := range []string{secretTag, secretSlashedTag, "pkg-secret", "sub-secret", sentinelToken, "session=secret", "releases/latest", "per_page"} {
 		if strings.Contains(logText, forbidden) {
 			t.Fatalf("logs leaked %q: %s", forbidden, logText)
 		}
