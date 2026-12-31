@@ -411,6 +411,11 @@ if [[ "$mode" == "auto" ]]; then
   fi
 fi
 
+curl_proxy_args=()
+if [[ "$mode" == "loopback" ]]; then
+  curl_proxy_args=(--noproxy '*')
+fi
+
 curl_timeout="${E2E_TIMEOUT:-15}"
 if [[ ! "$curl_timeout" =~ ^[0-9]+$ ]] || (( curl_timeout <= 0 )); then
   echo "error: E2E_TIMEOUT must be a positive integer, got '${curl_timeout}'" >&2
@@ -526,7 +531,7 @@ http_probe() {
   local out_file="$1" err_file="$2" url="$3"
   shift 3
   set +e
-  probe_code="$(curl -q -sS --max-time "$curl_timeout" ${1+"$@"} -o "$out_file" -w '%{http_code}' "$url" 2>"$err_file")"
+  probe_code="$(curl -q -sS --max-time "$curl_timeout" ${curl_proxy_args[@]+"${curl_proxy_args[@]}"} ${1+"$@"} -o "$out_file" -w '%{http_code}' "$url" 2>"$err_file")"
   probe_rc=$?
   set -e
   [[ -n "$probe_code" ]] || probe_code="000"
@@ -672,8 +677,8 @@ if [[ "$mode" == "public" ]]; then
     fail "expected /healthz=404 and /metrics=404 on public URL, got /healthz=${hz_code} /metrics=${mt_code}"
   fi
 else
-  hz_body="$(curl -q -fsS --max-time "$curl_timeout" "${relay_url}/healthz" 2>/dev/null || true)"
-  mt_body="$(curl -q -fsS --max-time "$curl_timeout" "${relay_url}/metrics" 2>/dev/null || true)"
+  hz_body="$(curl -q -fsS --max-time "$curl_timeout" --noproxy '*' "${relay_url}/healthz" 2>/dev/null || true)"
+  mt_body="$(curl -q -fsS --max-time "$curl_timeout" --noproxy '*' "${relay_url}/metrics" 2>/dev/null || true)"
   if [[ "$hz_body" == "ok" ]] && grep -q '^gitrelay_requests_total ' <<<"$mt_body"; then
     pass "internal endpoints healthy on loopback (/healthz=ok, /metrics valid)"
   else

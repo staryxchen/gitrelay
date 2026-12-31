@@ -101,6 +101,7 @@ dump_hdr=""
 write_fmt=""
 url=""
 has_range=false
+noproxy_val=""
 
 while (( $# > 0 )); do
   case "$1" in
@@ -130,6 +131,10 @@ while (( $# > 0 )); do
       fi
       shift 2
       ;;
+    --noproxy)
+      noproxy_val="$2"
+      shift 2
+      ;;
     --max-time|--data)
       shift 2
       ;;
@@ -146,6 +151,9 @@ done
 if [[ -n "${STUB_CURL_LOG:-}" ]]; then
   printf '%s %s\n' "$method" "$url" >> "$STUB_CURL_LOG"
 fi
+if [[ -n "${STUB_CURL_NOPROXY_LOG:-}" ]]; then
+  printf '%s %s %s\n' "${noproxy_val:-<none>}" "$method" "$url" >> "$STUB_CURL_NOPROXY_LOG"
+fi
 
 emit_code() {
   local code="$1"
@@ -154,8 +162,14 @@ emit_code() {
   fi
 }
 
+if [[ "${STUB_FAIL_ON_PROXY:-0}" == "1" && -n "${HTTP_PROXY:-}${http_proxy:-}${ALL_PROXY:-}" && "$noproxy_val" != "*" ]]; then
+  emit_code "000"
+  echo "curl: (7) Failed to connect to proxy" >&2
+  exit 7
+fi
+
 case "$url" in
-  https://relay.example.com/)
+  https://relay.example.com/|http://127.0.0.1/|http://127.0.0.1:*/|http://\[::1\]/|http://\[::1\]:*/|http://localhost/|http://localhost:*/)
     code="${STUB_LANDING_CODE:-200}"
     ct="${STUB_LANDING_CT:-text/plain; charset=utf-8}"
     if [[ -n "$dump_hdr" ]]; then
@@ -168,11 +182,19 @@ case "$url" in
     exit 0
     ;;
   */healthz)
-    emit_code "404"
+    if [[ -z "$write_fmt" ]]; then
+      printf '%s' "${STUB_HEALTHZ_BODY:-ok}"
+    else
+      emit_code "404"
+    fi
     exit 0
     ;;
   */metrics)
-    emit_code "404"
+    if [[ -z "$write_fmt" ]]; then
+      printf 'gitrelay_requests_total 1\n'
+    else
+      emit_code "404"
+    fi
     exit 0
     ;;
   */github.com:443)
@@ -935,6 +957,53 @@ test_release_metadata_tag_checks_and_validation() {
   done
 }
 
+test_loopback_bypasses_proxy_and_public_keeps_proxy() {
+  local dir="$1"
+  make_stubs "$dir"
+  local noproxy_log="${dir}/noproxy.log"
+  local target out
+
+  for target in "http://127.0.0.1:8080" "http://[::1]:8080"; do
+    : > "$noproxy_log"
+    out="$(
+      HTTP_PROXY="http://127.0.0.1:9" \
+      http_proxy="http://127.0.0.1:9" \
+      ALL_PROXY="http://127.0.0.1:9" \
+      STUB_FAIL_ON_PROXY=1 \
+      STUB_CURL_NOPROXY_LOG="$noproxy_log" \
+      run_verify "$dir" --skip-large --skip-disabled-checks "$target" 2>&1
+    )"
+    grep -q '^\[PASS\] internal endpoints healthy on loopback (/healthz=ok, /metrics valid)$' <<< "$out"
+    grep -q '^Summary: 5/5 passed, 0 failed$' <<< "$out"
+    grep -Fq "* GET ${target}/healthz" "$noproxy_log"
+    grep -Fq "* GET ${target}/metrics" "$noproxy_log"
+    grep -Fq "* GET ${target}/" "$noproxy_log"
+    grep -Fq "* CONNECT ${target}/github.com:443" "$noproxy_log"
+    if grep -q '^<none> ' "$noproxy_log"; then
+      echo "expected all loopback curl probes to pass --noproxy '*' for ${target}" >&2
+      cat "$noproxy_log" >&2
+      return 1
+    fi
+  done
+
+  : > "$noproxy_log"
+  out="$(
+    STUB_CURL_NOPROXY_LOG="$noproxy_log" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+  grep -q '^\[PASS\] internal endpoints hidden on public URL (/healthz=404, /metrics=404)$' <<< "$out"
+  grep -q '^Summary: 5/5 passed, 0 failed$' <<< "$out"
+  grep -Fq "<none> GET https://relay.example.com/healthz" "$noproxy_log"
+  grep -Fq "<none> GET https://relay.example.com/metrics" "$noproxy_log"
+  grep -Fq "<none> GET https://relay.example.com/" "$noproxy_log"
+  grep -Fq "<none> CONNECT https://relay.example.com/github.com:443" "$noproxy_log"
+  if grep -q '^\* ' "$noproxy_log"; then
+    echo "expected public mode curl probes to omit --noproxy" >&2
+    cat "$noproxy_log" >&2
+    return 1
+  fi
+}
+
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
 run_test "help documents --skip-disabled-checks, --landing-page-disabled, and overrides" test_help_documents_skip_disabled_checks
 run_test "default read-only relay checks landing page and HEAD 405 then GET 403 and passes" test_default_readonly_relay_head_405_then_get_403
@@ -950,5 +1019,6 @@ run_test "E2E_RELEASE_URL accepts bounded slashed and %2F tags while rejecting o
 run_test "clone 403 failures emit E2E_REPO, E2E_LARGE_REPO, and --skip-large recovery hints" test_clone_403_recovery_hints
 run_test "E2E_BLOCKED_REPO verifies HTTP 403 repository not allowed and rejects invalid or mismatched responses" test_blocked_repo_policy_checks
 run_test "E2E_RELEASE_METADATA_TAG verifies slashed/%2F tags and rejects invalid or traversal inputs" test_release_metadata_tag_checks_and_validation
+run_test "loopback mode passes --noproxy '*' on curl probes while public mode omits it" test_loopback_bypasses_proxy_and_public_keeps_proxy
 
 finish_tests
