@@ -36,6 +36,55 @@ func (e featureDisabledError) Error() string { return string(e) }
 
 func (e featureDisabledError) Is(target error) bool { return target == errFeatureDisabled }
 
+type methodNotAllowedError struct {
+	allow   string
+	message string
+}
+
+func (e methodNotAllowedError) Error() string { return e.message }
+
+func getOrHeadAllow(enabled bool) string {
+	if enabled {
+		return "GET, HEAD"
+	}
+	return http.MethodGet
+}
+
+func methodNotAllowed(allow, label string) methodNotAllowedError {
+	return methodNotAllowedError{
+		allow:   allow,
+		message: "unsupported HTTP method for " + label + "; allowed: " + allow,
+	}
+}
+
+func bareRepoURLError(allowRelease, allowArchive, allowRaw, allowLFS bool) error {
+	hasDownload := allowRelease || allowArchive || allowRaw
+	switch {
+	case hasDownload && allowLFS:
+		return errors.New("missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP, enabled download, or Git LFS endpoint after <owner>/<repo>")
+	case hasDownload:
+		return errors.New("missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP or enabled download endpoint after <owner>/<repo>")
+	case allowLFS:
+		return errors.New("missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP or Git LFS endpoint after <owner>/<repo>")
+	default:
+		return errors.New("missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP endpoint after <owner>/<repo> (for example, /info/refs?service=git-upload-pack)")
+	}
+}
+
+func blobURLError(allowRaw bool) error {
+	if allowRaw {
+		return errors.New("GitHub web /blob/ pages are not proxied: use a /raw/ or https://raw.githubusercontent.com URL instead")
+	}
+	return errors.New("GitHub web /blob/ pages are not proxied: use a Git Smart HTTP endpoint (for example, /info/refs?service=git-upload-pack)")
+}
+
+func infoRefsQueryError(allowPush bool) error {
+	if allowPush {
+		return errors.New("missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack or ?service=git-receive-pack")
+	}
+	return errors.New("missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack")
+}
+
 var (
 	errUnsupportedRedirect     = errors.New("unsupported upstream redirect")
 	errRedirectLoop            = errors.New("upstream redirect loop")
@@ -465,7 +514,7 @@ func parseReleaseMetadataQuery(rawQuery string) (string, bool) {
 
 func parseReleaseMetadataTarget(method string, u *url.URL, allowReleaseMetadata bool) (target, error) {
 	if method != http.MethodGet && method != http.MethodHead {
-		return target{}, errors.New("unsupported HTTP method for GitHub API metadata")
+		return target{}, methodNotAllowed(getOrHeadAllow(allowReleaseMetadata), "GitHub API metadata")
 	}
 	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
 	if len(escapedParts) < 4 || escapedParts[0] != "repos" || slices.Contains(escapedParts, "") {
@@ -555,7 +604,7 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 		}
 		if host == rawUpstreamHost {
 			if method != http.MethodGet && method != http.MethodHead {
-				return target{}, errors.New("unsupported HTTP method for raw file download")
+				return target{}, methodNotAllowed(getOrHeadAllow(allowRaw), "raw file download")
 			}
 			if u.RawQuery != "" {
 				return target{}, errors.New("query parameters are not supported for raw file download")
@@ -580,7 +629,7 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 		}
 		if allowLFS && isLFSStorageHost(host) {
 			if method != http.MethodGet {
-				return target{}, errors.New("unsupported HTTP method for Git LFS object download")
+				return target{}, methodNotAllowed(http.MethodGet, "Git LFS object download")
 			}
 			if !hasSafeAssetPath(u) {
 				return target{}, errors.New("invalid Git LFS object download path")
@@ -617,31 +666,54 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 		return target{}, errors.New("invalid owner or repository")
 	}
 	if len(parts) < 3 {
-		return target{}, errors.New("missing GitHub path suffix: expected a Git Smart HTTP or supported download endpoint after <owner>/<repo>")
+		return target{}, bareRepoURLError(allowRelease, allowArchive, allowRaw, allowLFS)
 	}
 	if slices.Contains(parts, "") {
 		return target{}, errors.New("empty upstream path component")
 	}
 	owner := parts[0]
-	refs := len(parts) == 4 && parts[2] == "info" && parts[3] == "refs" && method == http.MethodGet
-	pack := len(parts) == 3 && method == http.MethodPost && u.RawQuery == ""
 	switch {
-	case refs && u.RawQuery == "service=git-upload-pack":
-		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/info/refs", "service=git-upload-pack", actionUploadPackRefs), nil
-	case pack && parts[2] == "git-upload-pack":
-		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/git-upload-pack", "", actionUploadPack), nil
-	case refs && u.RawQuery == "service=git-receive-pack":
-		if !allowPush {
-			return target{}, errPushDisabled
+	case len(parts) == 4 && parts[2] == "info" && parts[3] == "refs":
+		if method != http.MethodGet {
+			return target{}, methodNotAllowed(http.MethodGet, "Git Smart HTTP info/refs")
 		}
-		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/info/refs", "service=git-receive-pack", actionReceivePackRefs), nil
-	case pack && parts[2] == "git-receive-pack":
+		switch u.RawQuery {
+		case "service=git-upload-pack":
+			return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/info/refs", "service=git-upload-pack", actionUploadPackRefs), nil
+		case "service=git-receive-pack":
+			if !allowPush {
+				return target{}, errPushDisabled
+			}
+			return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/info/refs", "service=git-receive-pack", actionReceivePackRefs), nil
+		default:
+			return target{}, infoRefsQueryError(allowPush)
+		}
+	case len(parts) == 3 && parts[2] == "git-upload-pack":
+		if method != http.MethodPost {
+			return target{}, methodNotAllowed(http.MethodPost, "git-upload-pack")
+		}
+		if u.RawQuery != "" {
+			return target{}, errors.New("query parameters are not supported for git-upload-pack")
+		}
+		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/git-upload-pack", "", actionUploadPack), nil
+	case len(parts) == 3 && parts[2] == "git-receive-pack":
+		if method != http.MethodPost {
+			return target{}, methodNotAllowed(http.MethodPost, "git-receive-pack")
+		}
+		if u.RawQuery != "" {
+			return target{}, errors.New("query parameters are not supported for git-receive-pack")
+		}
 		if !allowPush {
 			return target{}, errPushDisabled
 		}
 		return smartTarget(owner, repo, "/"+owner+"/"+repo+".git/git-receive-pack", "", actionReceivePack), nil
-	case len(parts) == 6 && parts[2] == "info" && parts[3] == "lfs" && parts[4] == "objects" && parts[5] == "batch" &&
-		method == http.MethodPost && u.RawQuery == "":
+	case len(parts) == 6 && parts[2] == "info" && parts[3] == "lfs" && parts[4] == "objects" && parts[5] == "batch":
+		if method != http.MethodPost {
+			return target{}, methodNotAllowed(http.MethodPost, "Git LFS batch API")
+		}
+		if u.RawQuery != "" {
+			return target{}, errors.New("query parameters are not supported for Git LFS batch API")
+		}
 		if !allowLFS {
 			return target{}, errLFSDisabled
 		}
@@ -654,6 +726,8 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "archive download", parseArchivePath, allowArchive, errArchiveDisabled, actionArchiveDownload)
 	case "raw":
 		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", parseGitHubRawPath, allowRaw, errRawDisabled, actionRawDownload)
+	case "blob":
+		return target{}, blobURLError(allowRaw)
 	}
 	return target{}, errors.New("unsupported GitHub path or HTTP method: only Git Smart HTTP and enabled download or LFS endpoints are supported")
 }
@@ -669,7 +743,7 @@ func parseGitHubDownloadTarget(
 	action gitAction,
 ) (target, error) {
 	if method != http.MethodGet && method != http.MethodHead {
-		return target{}, errors.New("unsupported HTTP method for " + label)
+		return target{}, methodNotAllowed(getOrHeadAllow(allowed), label)
 	}
 	if u.RawQuery != "" {
 		return target{}, errors.New("query parameters are not supported for " + label)

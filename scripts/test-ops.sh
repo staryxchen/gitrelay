@@ -272,6 +272,31 @@ make_stub_curl_metrics() {
   local uptime_s="$5"
   cat > "$path" <<EOF
 #!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "\${STUB_CURL_ARGS_LOG:-}" ]]; then
+  printf '%s\n' "\$*" >> "\$STUB_CURL_ARGS_LOG"
+fi
+noproxy_val=""
+while (( \$# > 0 )); do
+  case "\$1" in
+    --noproxy)
+      (( \$# >= 2 )) || exit 1
+      noproxy_val="\$2"
+      shift 2
+      ;;
+    --max-time)
+      (( \$# >= 2 )) || exit 1
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+if [[ "\$noproxy_val" != "*" ]]; then
+  echo "expected --noproxy '*' on loopback metrics curl probe" >&2
+  exit 1
+fi
 cat <<'METRICS'
 gitrelay_requests_total ${requests}
 gitrelay_active_requests ${active}
@@ -3441,6 +3466,34 @@ EOF
   grep -q '^\[WARN\] repo_policy: allow=invalid block=good/repo (invalid rule in ALLOWED_REPOS: \*/\*)$' <<< "$out"
 }
 
+test_status_metrics_bypasses_proxy_env() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  local args_log="${dir}/curl_args.log"
+  make_stub_curl_metrics "$curl_stub" 12 0 0 120
+
+  local listen_addr out
+  for listen_addr in "127.0.0.1:8080" "[::1]:8080"; do
+    printf 'LISTEN_ADDR=%s\n' "$listen_addr" > "$envf"
+    : > "$args_log"
+    out="$(
+      HTTP_PROXY="http://127.0.0.1:9" \
+      http_proxy="http://127.0.0.1:9" \
+      ALL_PROXY="http://127.0.0.1:9" \
+      STUB_CURL_ARGS_LOG="$args_log" \
+      CURL_BIN="$curl_stub" \
+      STUB_ENV_FILE="$envf" \
+      run_ops "$dir" status --skip-caddy-check --bin "$bin" --env-file "$envf"
+    )"
+    grep -Fq "[OK] metrics (http://${listen_addr}/metrics): requests=12 active=0 upstream_errors=0 uptime_s=120" <<< "$out"
+    grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
+    grep -Fq -- "--noproxy * http://${listen_addr}/metrics" "$args_log"
+  done
+}
+
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
 run_test "help documents new commands and flags" test_help_output
 run_test "upgrade succeeds on x86_64/amd64 with backup and atomic swap" test_upgrade_success_amd64
@@ -3494,6 +3547,7 @@ run_test "wait_for_gitrelay_healthy breaks early on systemd failed state" test_w
 run_test "wait_for_gitrelay_healthy continues polling on systemd activating state" test_wait_healthy_continues_polling_on_activating_state
 run_test "upgrade latest resolves /releases/latest/download and preserves --base-url and explicit tags" test_upgrade_latest_alias_and_base_url
 run_test "upgrade applies default and custom curl timeouts and rejects invalid values before curl" test_upgrade_curl_timeouts_default_custom_and_validation
+run_test "status passes --noproxy '*' on loopback metrics curl probes with proxy env vars set" test_status_metrics_bypasses_proxy_env
 run_test "policy list prints empty defaults, normalized values, and invalid markers without mutating env" test_policy_list_defaults_and_values
 run_test "policy allow/block add, remove, clear lifecycle normalizes rules and verifies startup logs" test_policy_allow_block_lifecycle_and_normalization
 run_test "policy add/remove/clear are idempotent no-ops when state is unchanged" test_policy_idempotent_noop

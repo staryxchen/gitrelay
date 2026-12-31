@@ -456,6 +456,14 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableRawDownload, h.cfg.EnableLFS, h.cfg.EnableReleaseMetadata)
 	if err != nil {
+		var methodErr methodNotAllowedError
+		if errors.As(err, &methodErr) {
+			h.stats.rejectedMethod.Add(1)
+			errorKind = "method_not_allowed"
+			w.Header().Set("Allow", methodErr.allow)
+			http.Error(w, methodErr.Error(), http.StatusMethodNotAllowed)
+			return
+		}
 		if errors.Is(err, errFeatureDisabled) {
 			errorKind = "feature_disabled"
 			if errors.Is(err, errLFSDisabled) {
@@ -621,7 +629,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		h.log.Warn("upstream error response", "action", action, "repo", repo, "status", resp.StatusCode)
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 &&
-		!(target.Action == actionReleaseMetadata && resp.StatusCode == http.StatusNotModified && len(resp.Header.Values("Location")) == 0) {
+		!((target.Action == actionReleaseMetadata || target.Action.isObjectDownload()) && resp.StatusCode == http.StatusNotModified && len(resp.Header.Values("Location")) == 0) {
 		next, redirErr := parseRedirectTarget(target, resp.StatusCode, resp.Header.Values("Location"), h.cfg.RepoPolicy)
 		if redirErr != nil {
 			h.stats.upstreamErrors.Add(1)
@@ -701,7 +709,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	copyResponseHeaders(w.Header(), resp.Header, resp.StatusCode, target.Action, h.cfg.AuthPassthrough)
 	w.WriteHeader(resp.StatusCode)
-	if r.Method == http.MethodHead || (target.Action == actionReleaseMetadata && resp.StatusCode == http.StatusNotModified) {
+	if r.Method == http.MethodHead || ((target.Action == actionReleaseMetadata || target.Action.isObjectDownload()) && resp.StatusCode == http.StatusNotModified) {
 		return
 	}
 	bufp := copyBufPool.Get().(*[]byte)
@@ -906,7 +914,8 @@ func (h *handler) doPublicDownloadRequest(r *http.Request, t target, upstreamMS 
 		if err != nil {
 			return nil, err
 		}
-		if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 ||
+			(resp.StatusCode == http.StatusNotModified && len(resp.Header.Values("Location")) == 0) {
 			return resp, nil
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
@@ -931,7 +940,7 @@ func forwardHeaders(src http.Header, action gitAction, upstream *url.URL, allowA
 	}
 	switch {
 	case action.isObjectDownload():
-		for _, name := range [...]string{"Accept", "Accept-Encoding", "Cache-Control", "Pragma", "Range", "If-Range"} {
+		for _, name := range [...]string{"Accept", "Accept-Encoding", "Cache-Control", "Pragma", "Range", "If-Range", "If-None-Match", "If-Modified-Since"} {
 			copyHeader(name)
 		}
 	case action == actionReleaseMetadata:
@@ -972,7 +981,7 @@ func copyResponseHeaders(dst, src http.Header, statusCode int, action gitAction,
 			copyHeader(name)
 		}
 	case action == actionReleaseMetadata:
-		for _, name := range [...]string{"ETag", "Last-Modified", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After"} {
+		for _, name := range [...]string{"ETag", "Last-Modified", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After", "Link"} {
 			copyHeader(name)
 		}
 	default:
