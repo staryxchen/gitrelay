@@ -665,7 +665,7 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			writeLFSBatchError(w, "upstream request failed", http.StatusBadGateway)
 			return
 		}
-		rewritten, rewriteErr := rewriteLFSBatchResponse(lfsRewriteScheme(r), r.Host, respBody)
+		rewritten, rewriteErr := rewriteLFSBatchResponse(lfsRewriteScheme(r), r.Host, target.Owner, target.Repo, h.cfg.RepoPolicy, respBody)
 		if rewriteErr != nil {
 			h.stats.upstreamErrors.Add(1)
 			if errors.Is(rewriteErr, errInvalidLFSHref) {

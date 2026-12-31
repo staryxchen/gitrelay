@@ -150,7 +150,7 @@ func parseLFSBatchRequest(body []byte) ([]byte, error) {
 	return canonical, nil
 }
 
-func rewriteLFSDownloadHref(requestScheme, requestHost, rawHref string) (string, error) {
+func rewriteLFSDownloadHref(requestScheme, requestHost, rawHref, expectedOwner, expectedRepo string, policy repoPolicy) (string, error) {
 	if requestScheme != "http" && requestScheme != "https" {
 		return "", errInvalidLFSHref
 	}
@@ -167,6 +167,19 @@ func rewriteLFSDownloadHref(requestScheme, requestHost, rawHref string) (string,
 	host := strings.ToLower(u.Host)
 	if !isSafeHTTPSURL(u) || !isLFSStorageHost(host) || !hasSafeAssetPath(u) {
 		return "", errInvalidLFSHref
+	}
+	if host == lfsMediaUpstreamHost {
+		owner, repo, ok := parseLFSMediaHostPath(u)
+		if !ok {
+			return "", errInvalidLFSHref
+		}
+		if (expectedOwner != "" || expectedRepo != "") &&
+			(!strings.EqualFold(owner, expectedOwner) || !strings.EqualFold(repo, trimGitSuffixFold(expectedRepo))) {
+			return "", errInvalidLFSHref
+		}
+		if !policy.allow(owner, repo) {
+			return "", errInvalidLFSHref
+		}
 	}
 	u.Scheme = "https"
 	u.Host = host
@@ -189,10 +202,13 @@ func marshalJSONNoEscape(v any, capHint int) ([]byte, error) {
 // lfsJSONScanner scans and splices a Git LFS batch response body in place.
 // Callers must validate data with json.Valid before constructing a scanner.
 type lfsJSONScanner struct {
-	data       []byte
-	pos        int
-	out        []byte
-	lastCopied int
+	data          []byte
+	pos           int
+	out           []byte
+	lastCopied    int
+	expectedOwner string
+	expectedRepo  string
+	policy        repoPolicy
 }
 
 func (s *lfsJSONScanner) skipWS() {
@@ -375,7 +391,7 @@ func (s *lfsJSONScanner) scanDownload(requestScheme, requestHost string) error {
 		} else {
 			_ = json.Unmarshal(s.data[vStart:vEnd], &href)
 		}
-		rewritten, err := rewriteLFSDownloadHref(requestScheme, requestHost, href)
+		rewritten, err := rewriteLFSDownloadHref(requestScheme, requestHost, href, s.expectedOwner, s.expectedRepo, s.policy)
 		if err != nil {
 			return err
 		}
@@ -447,14 +463,19 @@ func (s *lfsJSONScanner) scanObjectsArray(requestScheme, requestHost string) err
 	return nil
 }
 
-func rewriteLFSBatchResponse(requestScheme, requestHost string, body []byte) ([]byte, error) {
+func rewriteLFSBatchResponse(requestScheme, requestHost, expectedOwner, expectedRepo string, policy repoPolicy, body []byte) ([]byte, error) {
 	if requestScheme != "http" && requestScheme != "https" {
 		return nil, errInvalidLFSHref
 	}
 	if !json.Valid(body) {
 		return nil, errInvalidLFSResponse
 	}
-	s := lfsJSONScanner{data: body}
+	s := lfsJSONScanner{
+		data:          body,
+		expectedOwner: expectedOwner,
+		expectedRepo:  expectedRepo,
+		policy:        policy,
+	}
 	s.skipWS()
 	seenObjects := false
 	err := s.scanObjectFields(func(kStart, kEnd int, kEsc bool) error {

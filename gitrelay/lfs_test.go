@@ -116,9 +116,29 @@ func TestParseLFSTargetBoundaries(t *testing.T) {
 		},
 		{
 			"GET", "/https://media.githubusercontent.com/media/o/r/main/large.bin",
-			true, true, actionLFSObjectDownload, "", "",
+			true, true, actionLFSObjectDownload, "o", "r",
 			"https://media.githubusercontent.com/media/o/r/main/large.bin",
 		},
+		{
+			"GET", "/https://media.githubusercontent.com/media/My-Org/My.Repo.git/refs/heads/main/dir/large.bin?token=sig1",
+			true, true, actionLFSObjectDownload, "My-Org", "My.Repo",
+			"https://media.githubusercontent.com/media/My-Org/My.Repo.git/refs/heads/main/dir/large.bin?token=sig1",
+		},
+		{
+			"GET", "/https://media.githubusercontent.com/media/My-Org/My.Repo.GIT/main/large.bin",
+			true, true, actionLFSObjectDownload, "My-Org", "My.Repo",
+			"https://media.githubusercontent.com/media/My-Org/My.Repo.GIT/main/large.bin",
+		},
+		{"GET", "/https://media.githubusercontent.com/other/o/r/main/large.bin", true, false, 0, "", "", ""},
+		{"GET", "/https://media.githubusercontent.com/MEDIA/o/r/main/large.bin", true, false, 0, "", "", ""},
+		{"GET", "/https://media.githubusercontent.com/media/o/r/main", true, false, 0, "", "", ""},
+		{"GET", "/https://media.githubusercontent.com/media/o/r", true, false, 0, "", "", ""},
+		{"GET", "/https://media.githubusercontent.com/media/-bad/r/main/large.bin", true, false, 0, "", "", ""},
+		{"GET", "/https://media.githubusercontent.com/media/o/.git/main/large.bin", true, false, 0, "", "", ""},
+		{"GET", "/https://media.githubusercontent.com/media/o/r.git.git/main/large.bin", true, false, 0, "", "", ""},
+		{"GET", "/https://media.githubusercontent.com/media/o/r/main/../secret", true, false, 0, "", "", ""},
+		{"GET", "/https://media.githubusercontent.com/media/o/r/main/%2e%2e/secret", true, false, 0, "", "", ""},
+		{"GET", "/https://media.githubusercontent.com/media/o%2Fr/r/main/large.bin", true, false, 0, "", "", ""},
 		{
 			"GET", "/HTTPS://Objects.GitHubUserContent.com/bucket/item?sig=1",
 			true, true, actionLFSObjectDownload, "", "",
@@ -674,6 +694,9 @@ func TestLFSBatchResponseFailClosed(t *testing.T) {
 		{"path_traversal", "https://objects.githubusercontent.com/lfs/../secret"},
 		{"encoded_traversal", "https://objects.githubusercontent.com/lfs/%2e%2e/secret"},
 		{"double_encoded_traversal", "https://objects.githubusercontent.com/lfs/%252e%252e/secret"},
+		{"media_malformed_prefix", "https://media.githubusercontent.com/other/o/r/main/large.bin"},
+		{"media_missing_file_segment", "https://media.githubusercontent.com/media/o/r/main"},
+		{"media_cross_repo_href", "https://media.githubusercontent.com/media/other-org/other-repo/main/large.bin"},
 		{"empty_href", ""},
 	}
 
@@ -911,14 +934,14 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				got, err := rewriteLFSBatchResponse("https", "relay.example.com", []byte(tc.body))
+				got, err := rewriteLFSBatchResponse("https", "relay.example.com", "o", "r", repoPolicy{}, []byte(tc.body))
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("err=%v (got=%q), want %v", err, string(got), tc.wantErr)
 				}
 			})
 		}
 		t.Run("invalid_request_scheme", func(t *testing.T) {
-			got, err := rewriteLFSBatchResponse("ftp", "relay.example.com", []byte(`{"objects":[]}`))
+			got, err := rewriteLFSBatchResponse("ftp", "relay.example.com", "o", "r", repoPolicy{}, []byte(`{"objects":[]}`))
 			if !errors.Is(err, errInvalidLFSHref) {
 				t.Fatalf("err=%v (got=%q), want %v", err, string(got), errInvalidLFSHref)
 			}
@@ -942,7 +965,7 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				in := []byte(tc.body)
 				orig := string(in)
-				got, err := rewriteLFSBatchResponse("https", "relay.example.com", in)
+				got, err := rewriteLFSBatchResponse("https", "relay.example.com", "o", "r", repoPolicy{}, in)
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
@@ -961,7 +984,7 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 
 	t.Run("escaped_keys_and_escaped_href_values", func(t *testing.T) {
 		input := `{"\u006fbjects":[{"oid":"o1","size":1,"\u0061ctions":{"\u0064ownload":{"\u0068ref":"https:\/\/objects.githubusercontent.com\/lfs\/obj1?a=1\u0026b=2","expires_in":60}}}]}`
-		out, err := rewriteLFSBatchResponse("https", "relay.example.com", []byte(input))
+		out, err := rewriteLFSBatchResponse("https", "relay.example.com", "o", "r", repoPolicy{}, []byte(input))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1001,7 +1024,7 @@ func TestRewriteLFSBatchResponseEdgeCases(t *testing.T) {
 			largeSize1, rawHref, largeSize2,
 		)
 
-		out, err := rewriteLFSBatchResponse("https", "relay.example.com", []byte(input))
+		out, err := rewriteLFSBatchResponse("https", "relay.example.com", "o", "r", repoPolicy{}, []byte(input))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1497,11 +1520,19 @@ func TestRewriteLFSDownloadHref(t *testing.T) {
 			rawHref:       "HTTPS://Media.GitHubUserContent.Com/media/o/r/main/file.bin",
 			want:          "https://relay.example.com/https://media.githubusercontent.com/media/o/r/main/file.bin",
 		},
+		{
+			name:          "media_host_case_and_git_suffix_match",
+			requestScheme: "https",
+			requestHost:   "relay.example.com",
+			rawHref:       "https://media.githubusercontent.com/media/O/R.git/main/file.bin",
+			want:          "https://relay.example.com/https://media.githubusercontent.com/media/O/R.git/main/file.bin",
+		},
 	}
 
+	policy := mustRepoPolicy(t, "o/r", "")
 	for _, tc := range validCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := rewriteLFSDownloadHref(tc.requestScheme, tc.requestHost, tc.rawHref)
+			got, err := rewriteLFSDownloadHref(tc.requestScheme, tc.requestHost, tc.rawHref, "o", "r", policy)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -1525,23 +1556,32 @@ func TestRewriteLFSDownloadHref(t *testing.T) {
 		{"upstream_http_scheme", "http", "127.0.0.1:18080", "http://objects.githubusercontent.com/lfs/obj"},
 		{"upstream_http_uppercase", "http", "127.0.0.1:18080", "HTTP://Objects.GitHubUserContent.com/lfs/obj"},
 		{"mixed_case_disallowed_host", "https", "relay.example.com", "HTTPS://Evil.Example/lfs/obj"},
+		{"media_malformed_path", "https", "relay.example.com", "https://media.githubusercontent.com/notmedia/o/r/main/file.bin"},
+		{"media_mismatched_repo", "https", "relay.example.com", "https://media.githubusercontent.com/media/other/repo/main/file.bin"},
 	}
 
 	for _, tc := range invalidCases {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
-			got, err := rewriteLFSDownloadHref(tc.requestScheme, tc.requestHost, tc.rawHref)
+			got, err := rewriteLFSDownloadHref(tc.requestScheme, tc.requestHost, tc.rawHref, "o", "r", policy)
 			if !errors.Is(err, errInvalidLFSHref) {
 				t.Fatalf("err=%v (got=%q), want %v", err, got, errInvalidLFSHref)
 			}
 		})
 	}
+
+	t.Run("invalid_media_policy_denied_without_expected_repo", func(t *testing.T) {
+		got, err := rewriteLFSDownloadHref("https", "relay.example.com", "https://media.githubusercontent.com/media/blocked-org/repo/main/file.bin", "", "", policy)
+		if !errors.Is(err, errInvalidLFSHref) {
+			t.Fatalf("err=%v (got=%q), want %v", err, got, errInvalidLFSHref)
+		}
+	})
 }
 
 func TestRewriteLFSBatchResponseAllocs(t *testing.T) {
 	const numObjects = 100
 	body := makeLFSBatchPayload(numObjects)
 	allocs := testing.AllocsPerRun(20, func() {
-		out, err := rewriteLFSBatchResponse("https", "relay.example.com", body)
+		out, err := rewriteLFSBatchResponse("https", "relay.example.com", "o", "r", repoPolicy{}, body)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1616,7 +1656,7 @@ func BenchmarkRewriteLFSBatchResponse(b *testing.B) {
 			b.SetBytes(int64(len(body)))
 			b.ResetTimer()
 			for range b.N {
-				out, err := rewriteLFSBatchResponse("https", "relay.example.com", body)
+				out, err := rewriteLFSBatchResponse("https", "relay.example.com", "o", "r", repoPolicy{}, body)
 				if err != nil {
 					b.Fatal(err)
 				}
