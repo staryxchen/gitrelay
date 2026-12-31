@@ -332,12 +332,16 @@ func TestParseTargetBoundaries(t *testing.T) {
 
 func TestParseTargetErrorMessages(t *testing.T) {
 	tests := []struct {
-		name     string
-		method   string
-		path     string
-		allowLFS bool
-		wantErr  string
-		forbid   []string
+		name                 string
+		method               string
+		path                 string
+		allowRelease         bool
+		allowArchive         bool
+		allowRaw             bool
+		allowLFS             bool
+		allowReleaseMetadata bool
+		wantErr              string
+		forbid               []string
 	}{
 		{
 			name:    "bare_repo_url",
@@ -391,6 +395,16 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			forbid:  []string{"torvalds", "linux"},
 		},
 		{
+			name:                 "non_https_scheme_all_hosts_enabled",
+			method:               http.MethodGet,
+			path:                 "/http://raw.githubusercontent.com/secret-org/secret-repo/main/a.txt",
+			allowRaw:             true,
+			allowLFS:             true,
+			allowReleaseMetadata: true,
+			wantErr:              "invalid upstream URL scheme: only https://github.com, https://raw.githubusercontent.com, https://api.github.com, and allowed Git LFS storage hosts are supported",
+			forbid:               []string{"secret-org", "secret-repo"},
+		},
+		{
 			name:    "userinfo_rejected_without_echo",
 			method:  http.MethodGet,
 			path:    "/https://alice:secretpat@github.com/o/r.git/info/refs?service=git-upload-pack",
@@ -398,10 +412,28 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			forbid:  []string{"alice", "secretpat"},
 		},
 		{
+			name:                 "userinfo_rejected_with_raw_and_api_enabled",
+			method:               http.MethodGet,
+			path:                 "/https://alice:secretpat@api.github.com/repos/o/r/releases",
+			allowRaw:             true,
+			allowReleaseMetadata: true,
+			wantErr:              "upstream URL must not include userinfo; only https://github.com, https://raw.githubusercontent.com, and https://api.github.com URLs are supported",
+			forbid:               []string{"alice", "secretpat"},
+		},
+		{
 			name:    "backslash_in_path",
 			method:  http.MethodGet,
 			path:    "/https://github.com/o/r%5c.git/info/refs?service=git-upload-pack",
 			wantErr: "upstream URL path contains disallowed characters; only https://github.com URLs are supported",
+		},
+		{
+			name:     "backslash_in_path_with_raw_and_lfs_enabled",
+			method:   http.MethodGet,
+			path:     "/https://raw.githubusercontent.com/secret-org/r/main/bad%5cfile.txt",
+			allowRaw: true,
+			allowLFS: true,
+			wantErr:  "upstream URL path contains disallowed characters; only https://github.com, https://raw.githubusercontent.com, and allowed Git LFS storage hosts are supported",
+			forbid:   []string{"secret-org", "bad"},
 		},
 		{
 			name:    "disallowed_host_lfs_off",
@@ -411,12 +443,65 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			forbid:  []string{"evil.example"},
 		},
 		{
+			name:     "disallowed_host_raw_only",
+			method:   http.MethodGet,
+			path:     "/https://evil.example/o/r/main/a.txt",
+			allowRaw: true,
+			wantErr:  "disallowed upstream host: only https://github.com and https://raw.githubusercontent.com URLs are supported",
+			forbid:   []string{"evil.example"},
+		},
+		{
+			name:                 "disallowed_host_api_only",
+			method:               http.MethodGet,
+			path:                 "/https://evil.example/repos/o/r/releases",
+			allowReleaseMetadata: true,
+			wantErr:              "disallowed upstream host: only https://github.com and https://api.github.com URLs are supported",
+			forbid:               []string{"evil.example"},
+		},
+		{
+			name:                 "disallowed_host_raw_and_api",
+			method:               http.MethodGet,
+			path:                 "/https://evil.example/o/r/main/a.txt",
+			allowRaw:             true,
+			allowReleaseMetadata: true,
+			wantErr:              "disallowed upstream host: only https://github.com, https://raw.githubusercontent.com, and https://api.github.com URLs are supported",
+			forbid:               []string{"evil.example"},
+		},
+		{
 			name:     "disallowed_host_lfs_on",
 			method:   http.MethodGet,
 			path:     "/https://evil.example/bucket/item",
 			allowLFS: true,
 			wantErr:  "disallowed upstream host: only https://github.com and allowed Git LFS storage hosts are supported",
 			forbid:   []string{"evil.example"},
+		},
+		{
+			name:     "disallowed_host_raw_and_lfs",
+			method:   http.MethodGet,
+			path:     "/https://evil.example/bucket/item",
+			allowRaw: true,
+			allowLFS: true,
+			wantErr:  "disallowed upstream host: only https://github.com, https://raw.githubusercontent.com, and allowed Git LFS storage hosts are supported",
+			forbid:   []string{"evil.example"},
+		},
+		{
+			name:                 "disallowed_host_api_and_lfs",
+			method:               http.MethodGet,
+			path:                 "/https://evil.example/bucket/item",
+			allowLFS:             true,
+			allowReleaseMetadata: true,
+			wantErr:              "disallowed upstream host: only https://github.com, https://api.github.com, and allowed Git LFS storage hosts are supported",
+			forbid:               []string{"evil.example"},
+		},
+		{
+			name:                 "disallowed_host_all_enabled",
+			method:               http.MethodGet,
+			path:                 "/https://evil.example/bucket/item",
+			allowRaw:             true,
+			allowLFS:             true,
+			allowReleaseMetadata: true,
+			wantErr:              "disallowed upstream host: only https://github.com, https://raw.githubusercontent.com, https://api.github.com, and allowed Git LFS storage hosts are supported",
+			forbid:               []string{"evil.example"},
 		},
 		{
 			name:     "lfs_storage_wrong_method",
@@ -435,6 +520,186 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			forbid:   []string{"objects.githubusercontent.com", "secret"},
 		},
 		{
+			name:         "release_wrong_method_enabled",
+			method:       http.MethodPost,
+			path:         "/https://github.com/secret-org/secret-repo/releases/download/v1/a.zip",
+			allowRelease: true,
+			wantErr:      "unsupported HTTP method for release download",
+			forbid:       []string{"secret-org", "secret-repo", "a.zip"},
+		},
+		{
+			name:    "release_wrong_method_disabled",
+			method:  http.MethodPost,
+			path:    "/https://github.com/secret-org/secret-repo/releases/download/v1/a.zip",
+			wantErr: "unsupported HTTP method for release download",
+			forbid:  []string{"secret-org", "secret-repo", "a.zip"},
+		},
+		{
+			name:         "release_query_params_enabled",
+			method:       http.MethodGet,
+			path:         "/https://github.com/o/r/releases/download/v1/a.zip?token=supersecret",
+			allowRelease: true,
+			wantErr:      "query parameters are not supported for release download",
+			forbid:       []string{"token", "supersecret", "a.zip"},
+		},
+		{
+			name:    "release_query_params_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/o/r/releases/latest/download/a.zip?token=supersecret",
+			wantErr: "query parameters are not supported for release download",
+			forbid:  []string{"token", "supersecret", "a.zip"},
+		},
+		{
+			name:         "release_dotgit_suffix_enabled",
+			method:       http.MethodGet,
+			path:         "/https://github.com/secret-org/secret-repo.git/releases/download/v1/a.zip",
+			allowRelease: true,
+			wantErr:      "repository .git suffix is not supported for release download",
+			forbid:       []string{"secret-org", "secret-repo", "a.zip"},
+		},
+		{
+			name:    "release_dotgit_suffix_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/secret-org/secret-repo.git/releases/download/v1/a.zip",
+			wantErr: "repository .git suffix is not supported for release download",
+			forbid:  []string{"secret-org", "secret-repo", "a.zip"},
+		},
+		{
+			name:         "release_invalid_path_enabled",
+			method:       http.MethodGet,
+			path:         "/https://github.com/secret-org/secret-repo/releases/tag/v1.0.0",
+			allowRelease: true,
+			wantErr:      "invalid release download path",
+			forbid:       []string{"secret-org", "secret-repo", "v1.0.0"},
+		},
+		{
+			name:    "release_invalid_path_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/secret-org/secret-repo/releases/download/../a.zip",
+			wantErr: "invalid release download path",
+			forbid:  []string{"secret-org", "secret-repo", "a.zip"},
+		},
+		{
+			name:         "archive_wrong_method_enabled",
+			method:       http.MethodPost,
+			path:         "/https://github.com/secret-org/secret-repo/archive/refs/heads/main.tar.gz",
+			allowArchive: true,
+			wantErr:      "unsupported HTTP method for archive download",
+			forbid:       []string{"secret-org", "secret-repo", "main.tar.gz"},
+		},
+		{
+			name:    "archive_wrong_method_disabled",
+			method:  http.MethodPost,
+			path:    "/https://github.com/secret-org/secret-repo/archive/refs/heads/main.tar.gz",
+			wantErr: "unsupported HTTP method for archive download",
+			forbid:  []string{"secret-org", "secret-repo", "main.tar.gz"},
+		},
+		{
+			name:         "archive_query_params_enabled",
+			method:       http.MethodGet,
+			path:         "/https://github.com/o/r/archive/refs/heads/main.tar.gz?token=supersecret",
+			allowArchive: true,
+			wantErr:      "query parameters are not supported for archive download",
+			forbid:       []string{"token", "supersecret", "main.tar.gz"},
+		},
+		{
+			name:    "archive_query_params_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/o/r/archive/refs/heads/main.zip?token=supersecret",
+			wantErr: "query parameters are not supported for archive download",
+			forbid:  []string{"token", "supersecret", "main.zip"},
+		},
+		{
+			name:         "archive_dotgit_suffix_enabled",
+			method:       http.MethodGet,
+			path:         "/https://github.com/secret-org/secret-repo.git/archive/refs/heads/main.tar.gz",
+			allowArchive: true,
+			wantErr:      "repository .git suffix is not supported for archive download",
+			forbid:       []string{"secret-org", "secret-repo", "main.tar.gz"},
+		},
+		{
+			name:    "archive_dotgit_suffix_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/secret-org/secret-repo.git/archive/refs/heads/main.tar.gz",
+			wantErr: "repository .git suffix is not supported for archive download",
+			forbid:  []string{"secret-org", "secret-repo", "main.tar.gz"},
+		},
+		{
+			name:         "archive_invalid_path_enabled",
+			method:       http.MethodGet,
+			path:         "/https://github.com/secret-org/secret-repo/archive/refs/heads/main.tgz",
+			allowArchive: true,
+			wantErr:      "invalid archive download path",
+			forbid:       []string{"secret-org", "secret-repo", "main.tgz"},
+		},
+		{
+			name:    "archive_invalid_path_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/secret-org/secret-repo/archive/refs/../main.tar.gz",
+			wantErr: "invalid archive download path",
+			forbid:  []string{"secret-org", "secret-repo", "main.tar.gz"},
+		},
+		{
+			name:     "github_raw_wrong_method_enabled",
+			method:   http.MethodPost,
+			path:     "/https://github.com/secret-org/secret-repo/raw/main/secret.txt",
+			allowRaw: true,
+			wantErr:  "unsupported HTTP method for raw file download",
+			forbid:   []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
+			name:    "github_raw_wrong_method_disabled",
+			method:  http.MethodPost,
+			path:    "/https://github.com/secret-org/secret-repo/raw/main/secret.txt",
+			wantErr: "unsupported HTTP method for raw file download",
+			forbid:  []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
+			name:     "github_raw_query_params_enabled",
+			method:   http.MethodGet,
+			path:     "/https://github.com/o/r/raw/main/secret.txt?token=supersecret",
+			allowRaw: true,
+			wantErr:  "query parameters are not supported for raw file download",
+			forbid:   []string{"token", "supersecret", "secret.txt"},
+		},
+		{
+			name:    "github_raw_query_params_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/o/r/raw/main/secret.txt?token=supersecret",
+			wantErr: "query parameters are not supported for raw file download",
+			forbid:  []string{"token", "supersecret", "secret.txt"},
+		},
+		{
+			name:     "github_raw_dotgit_suffix_enabled",
+			method:   http.MethodGet,
+			path:     "/https://github.com/secret-org/secret-repo.git/raw/main/secret.txt",
+			allowRaw: true,
+			wantErr:  "repository .git suffix is not supported for raw file download",
+			forbid:   []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
+			name:    "github_raw_dotgit_suffix_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/secret-org/secret-repo.git/raw/main/secret.txt",
+			wantErr: "repository .git suffix is not supported for raw file download",
+			forbid:  []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
+			name:     "github_raw_invalid_path_enabled",
+			method:   http.MethodGet,
+			path:     "/https://github.com/secret-org/secret-repo/raw/main",
+			allowRaw: true,
+			wantErr:  "invalid raw file download path",
+			forbid:   []string{"secret-org", "secret-repo", "main"},
+		},
+		{
+			name:    "github_raw_invalid_path_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/secret-org/secret-repo/raw/main/../secret.txt",
+			wantErr: "invalid raw file download path",
+			forbid:  []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
 			name:    "unsupported_github_path",
 			method:  http.MethodGet,
 			path:    "/https://github.com/o/r/blob/main/README.md",
@@ -446,9 +711,12 @@ func TestParseTargetErrorMessages(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, false, false, false, tt.allowLFS, false)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, tt.allowRelease, tt.allowArchive, tt.allowRaw, tt.allowLFS, tt.allowReleaseMetadata)
 			if err == nil {
 				t.Fatalf("expected error %q, got nil", tt.wantErr)
+			}
+			if errors.Is(err, errFeatureDisabled) {
+				t.Fatalf("expected 400 error %q, got errFeatureDisabled: %v", tt.wantErr, err)
 			}
 			if err.Error() != tt.wantErr {
 				t.Fatalf("err=%q, want %q", err.Error(), tt.wantErr)
@@ -461,20 +729,80 @@ func TestParseTargetErrorMessages(t *testing.T) {
 		})
 	}
 
-	t.Run("fragment_rejected_without_echo", func(t *testing.T) {
-		_, err := parseUpstreamURL(http.MethodGet, &url.URL{
-			Scheme:   "https",
-			Host:     "github.com",
-			Path:     "/o/r.git/info/refs",
-			RawQuery: "service=git-upload-pack",
-			Fragment: "secret-frag",
-		}, false, false, false, false, false, false)
-		want := "upstream URL must not include a fragment; only https://github.com URLs are supported"
-		if err == nil || err.Error() != want {
-			t.Fatalf("err=%v, want %q", err, want)
+	t.Run("invalid_url_parse_capability_aware", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                 string
+			allowRaw             bool
+			allowLFS             bool
+			allowReleaseMetadata bool
+			want                 string
+		}{
+			{
+				name: "default_off",
+				want: "invalid upstream URL: expected an https://github.com URL",
+			},
+			{
+				name:     "raw_only",
+				allowRaw: true,
+				want:     "invalid upstream URL: only https://github.com and https://raw.githubusercontent.com URLs are supported",
+			},
+			{
+				name:                 "all_enabled",
+				allowRaw:             true,
+				allowLFS:             true,
+				allowReleaseMetadata: true,
+				want:                 "invalid upstream URL: only https://github.com, https://raw.githubusercontent.com, https://api.github.com, and allowed Git LFS storage hosts are supported",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := parseTarget(http.MethodGet, "/https://secret-host.example/secret-org/r\n", "token=supersecret", false, false, false, tc.allowRaw, tc.allowLFS, tc.allowReleaseMetadata)
+				if err == nil || err.Error() != tc.want {
+					t.Fatalf("err=%v, want %q", err, tc.want)
+				}
+				for _, forbidden := range []string{"secret-host", "secret-org", "supersecret"} {
+					if strings.Contains(err.Error(), forbidden) {
+						t.Fatalf("err=%q leaked %q", err.Error(), forbidden)
+					}
+				}
+			})
 		}
-		if strings.Contains(err.Error(), "secret-frag") {
-			t.Fatalf("err=%q leaked fragment", err.Error())
+	})
+
+	t.Run("fragment_rejected_without_echo", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                 string
+			allowRaw             bool
+			allowLFS             bool
+			allowReleaseMetadata bool
+			want                 string
+		}{
+			{
+				name: "default_off",
+				want: "upstream URL must not include a fragment; only https://github.com URLs are supported",
+			},
+			{
+				name:                 "all_enabled",
+				allowRaw:             true,
+				allowLFS:             true,
+				allowReleaseMetadata: true,
+				want:                 "upstream URL must not include a fragment; only https://github.com, https://raw.githubusercontent.com, https://api.github.com, and allowed Git LFS storage hosts are supported",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := parseUpstreamURL(http.MethodGet, &url.URL{
+					Scheme:   "https",
+					Host:     "github.com",
+					Path:     "/o/r.git/info/refs",
+					RawQuery: "service=git-upload-pack",
+					Fragment: "secret-frag",
+				}, false, false, false, tc.allowRaw, tc.allowLFS, tc.allowReleaseMetadata)
+				if err == nil || err.Error() != tc.want {
+					t.Fatalf("err=%v, want %q", err, tc.want)
+				}
+				if strings.Contains(err.Error(), "secret-frag") {
+					t.Fatalf("err=%q leaked fragment", err.Error())
+				}
+			})
 		}
 	})
 }

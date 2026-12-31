@@ -92,11 +92,15 @@ GIT_TERMINAL_PROMPT=0 git \
 
 - **Git 子模块（`git submodule`）**：`.gitmodules` 中使用 `https://github.com/...` 的子模块会自动继承全局 `url.<relay>.insteadOf` 配置。
 - **Go 模块拉取（`go get`）**：当为私有仓库设置了 `GOPRIVATE=github.com/ORG/*` 时，`go` 会直接调用本机 `git` 拉取代码，自动复用上述 `insteadOf` 与 `credential.helper`。
-- **公开 GitHub Release 资产流式下载（需服务端开启 `ENABLE_RELEASE_DOWNLOAD=true`）**：直接在中继域名后拼接原始公开 Release 资产地址（支持 `/releases/download/<tag>/<asset>`、`/releases/latest/download/<asset>`、`HEAD` 探测与 `Range` 断点续传；仅限公开资产，不支持私有 Release）：
+- **公开 GitHub Release 资产流式下载（需服务端开启 `ENABLE_RELEASE_DOWNLOAD=true`）**：直接在中继域名后拼接原始公开 Release 资产地址（支持 `/releases/download/<tag>/<asset>`、`/releases/latest/download/<asset>`、`HEAD` 探测与 `Range` 断点续传；仅限公开资产，不支持私有 Release）。其中 `/releases/download/<tag>/<asset>` 支持含 `/` 的多段标签与 `%2F` 编码标签（如 `pkg/v1.0.0` 或 `pkg%2Fv1.0.0`，服务端会将 `%2F` 规范化为 `/`），展开后路径总段数不超过 16 段且规范化路径不超过 512 字节，`<asset>` 不允许包含 `%2F`；`/releases/latest/download/<asset>` 仍严格限定为 6 段：
 
 ```sh
 curl -f -C - -o asset.tar.xz \
   https://relay.example.com/https://github.com/OWNER/REPO/releases/download/TAG/asset.tar.xz
+curl -f -C - -o asset.tar.xz \
+  https://relay.example.com/https://github.com/OWNER/REPO/releases/download/pkg/v1.0.0/asset.tar.xz
+curl -f -C - -o asset.tar.xz \
+  https://relay.example.com/https://github.com/OWNER/REPO/releases/download/pkg%2Fv1.0.0/asset.tar.xz
 curl -fI \
   https://relay.example.com/https://github.com/OWNER/REPO/releases/latest/download/asset.tar.xz
 ```
@@ -131,7 +135,7 @@ curl -fsS "https://relay.example.com/api.github.com/repos/OWNER/REPO/tags?per_pa
 
 ## 5. 端到端自检与常见报错排查
 
-白名单客户端机器可直接运行仓库自带的 `scripts/verify-e2e.sh` 一次性校验公开克隆（不带 `.git` / 带 `.git` / 浅克隆）、`/healthz` 与 `/metrics` 公网隐藏、`CONNECT`、归档/Release 下载与默认 Git LFS 拦截，以及默认只读推送拦截：
+白名单客户端机器可直接运行仓库自带的 `scripts/verify-e2e.sh` 一次性校验公开克隆（不带 `.git` / 带 `.git` / 浅克隆）、`/healthz` 与 `/metrics` 公网隐藏、`CONNECT`、`GET /` 能力说明页、归档/Release/Raw 下载、默认 Git LFS 与 Release/Tag 元数据拦截，以及默认只读推送拦截：
 
 ```sh
 ./scripts/verify-e2e.sh https://relay.example.com
@@ -141,10 +145,12 @@ curl -fsS "https://relay.example.com/api.github.com/repos/OWNER/REPO/tags?per_pa
 
 - `E2E_PRIVATE_REPO=OWNER/REPO`：验证无凭据探针返回 `401` 与 `WWW-Authenticate`，随后完成浅克隆与 `fetch --prune`；未设置 `E2E_PUSH_REPO` 且未传 `--skip-disabled-checks` 时还会检查推送被只读边界拒绝。
 - `E2E_PUSH_REPO=OWNER/REPO`：验证 `git push`，须与公开测试仓库 `E2E_REPO` 不同（可与 `E2E_PRIVATE_REPO` 指向同一可写私密测试仓库）。脚本会创建临时空提交并推送至 `refs/heads/gitrelay-e2e-<随机后缀>`，拉取确认后自动删除该分支；设置后仅向 `E2E_PUSH_REPO` 发送 `git-receive-pack`。
-- `E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/...`：验证开启 `ENABLE_RELEASE_DOWNLOAD=true` 后的公开 Release 资产流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`Range: bytes=0-63` 的 `206` 断点续传与携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
+- `E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/...`：验证开启 `ENABLE_RELEASE_DOWNLOAD=true` 后的公开 Release 资产流式下载（支持多段斜杠标签如 `v1/sub/v1.0.0` 与 `%2F` 编码标签；不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`Range: bytes=0-63` 的 `206` 断点续传与携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
 - `E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/...`：验证开启 `ENABLE_ARCHIVE_DOWNLOAD=true` 后的公开 Archive 源码包流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`GET 200` 非空流与携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
+- `E2E_RAW_URL=https://raw.githubusercontent.com/OWNER/REPO/REF/PATH`（或 `https://github.com/OWNER/REPO/raw/REF/PATH`）：验证开启 `ENABLE_RAW_DOWNLOAD=true` 后的公开 Raw 文件流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`GET 200` 非空响应或 `Range: bytes=0-63` 的 `206` 断点续传，以及携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
 - `E2E_LFS_REPO=OWNER/REPO`：验证开启 `ENABLE_LFS=true` 后的只读 Git LFS 行为（校验 `upload` batch 返回 `403`、携带查询参数返回 `400`、`download` batch 返回 `200` 且将 `href` 改写为中继地址，以及白名单对象存储流式下载）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
 - `E2E_RELEASE_METADATA_REPO=OWNER/REPO`：验证开启 `ENABLE_RELEASE_METADATA=true` 后的公开只读 Release/Tag 元数据 API（依次校验 `/releases/latest` 的 `HEAD 200` 与 `GET 200` 非空响应、`/tags?per_page=1&page=1` 的 `GET 200` 非空响应、`/issues` 与带查询参数的 `/releases/latest?extra=1` 返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
+- `E2E_LANDING_PAGE=false`（或传入 `--landing-page-disabled`）：默认校验 `GET /` 返回 `200`、`text/plain` 与 `service: gitrelay` / `capabilities:` 标记；当服务端设置了 `ENABLE_LANDING_PAGE=false` 时，设为 `false` 或传入 `--landing-page-disabled` 以改为断言 `GET /` 返回 `400`。
 
 ```sh
 # 服务端同时开启多项可选能力时，一并传入全部已开启能力对应的 E2E_* 变量
@@ -152,7 +158,9 @@ E2E_PRIVATE_REPO=OWNER/PRIVATE_REPO \
 E2E_PUSH_REPO=OWNER/PUSH_REPO \
 E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUMS \
 E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz \
+E2E_RAW_URL=https://raw.githubusercontent.com/OWNER/REPO/main/README.md \
 E2E_LFS_REPO=OWNER/LFS_REPO \
+E2E_RELEASE_METADATA_REPO=OWNER/REPO \
   ./scripts/verify-e2e.sh https://relay.example.com
 
 # 仅针对多能力中继执行单项校验时，使用 --skip-disabled-checks 跳过其余默认关闭断言
@@ -173,6 +181,8 @@ E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUM
 | 查询 Release/Tag 元数据 API 返回 `403`（`release metadata proxy is disabled on this relay`） | 路径格式合法，但服务端未开启 `ENABLE_RELEASE_METADATA=true` | 联系服务端开启 `ENABLE_RELEASE_METADATA=true` |
 | 请求返回 `403`（`repository not allowed`） | 服务端配置了 `ALLOWED_REPOS` / `BLOCKED_REPOS` 仓库访问策略，目标仓库不在允许范围或位于黑名单 | 确认目标仓库是否应被放行，联系服务端调整 `ALLOWED_REPOS` / `BLOCKED_REPOS` 后重启，或改用直连访问 |
 | 请求返回 `400`（如 `missing GitHub path suffix`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（缺少 Git Smart HTTP 或下载后缀）、使用了非 `https://github.com` 协议/主机、携带非法查询参数，或访问了不支持的 GitHub 路径（如 `/blob/`） | 核对目标地址格式并使用 `git clone` / `curl` 请求受支持端点 |
+| 请求返回 `405`（`method not allowed`，响应含 `Allow` 头） | 发送了 `CONNECT` 或其他非允许 HTTP 方法（如 `PUT` / `DELETE` / `PATCH`），或对未开启的可选下载/元数据路由、`/healthz`、`/metrics` 或 Git Smart HTTP 路径发起了 `HEAD` 探测（未开启对应可选路由时，`HEAD` 会在限流与并发槽之前直接返回 `405`，而 `GET` 会返回 `403`） | 核对响应 `Allow` 头并改用 `GET` / `POST`；若需对公开下载或 Release/Tag 元数据端点使用 `HEAD`，请先联系服务端开启对应可选开关 |
+| 请求返回 `408`（`git request body read timed out` / `git lfs batch request body read timed out`，响应含 `Connection: close`） | Git `POST` 请求体单次读取触发 10 秒空闲超时，或 LFS batch 请求体整体读取超过 10 秒总超时（客户端上传停滞或慢速连接超时） | 检查客户端上传网络稳定性与本地代理缓冲配置后重试 |
 | 请求返回 `413`（响应体包含当前生效的 MiB 与字节上限） | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB、LFS batch 固定 1 MiB） | 拆分提交历史后再推送，或按需由服务端调整 `GIT_REQUEST_MAX_BYTES` / `GIT_PUSH_MAX_BYTES` |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
 | 请求返回 `502`（`upstream redirect loop` / `upstream redirect limit exceeded` / `unsupported upstream redirect`） | 上游重定向发生自环、下载跳转超过 2 跳上限，或重定向未通过校验（如 `POST` 重定向、跨主机跳转、非法目标） | 用 `git ls-remote` 或 `curl -I` 检查上游真实地址与跳转链，或联系服务端查日志 |

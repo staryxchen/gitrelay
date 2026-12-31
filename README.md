@@ -23,14 +23,14 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO
 git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 ```
 
-默认仅转发 Git Smart HTTP 只读请求；开启独立的可选开关后，支持私密仓库按需透传认证、`git push`、公开 Release 资产、公开 Archive 源码包与公开 Raw 文件流式下载加速，以及只读 Git LFS 拉取。它不是开放代理、不是 HTTP `CONNECT` 隧道，也不是 GitHub 网页镜像。
+默认仅转发 Git Smart HTTP 只读请求；开启独立的可选开关后，支持私密仓库按需透传认证、`git push`、公开 Release 资产、公开 Archive 源码包与公开 Raw 文件流式下载加速、只读 Git LFS 拉取，以及公开 Release/Tag 元数据 API（`ENABLE_RELEASE_METADATA`）查询。它不是开放代理、不是 HTTP `CONNECT` 隧道，也不是 GitHub 网页镜像。
 
 ## 核心特性
 
-- **协议与路径兼容**：支持 Git Smart HTTP v0/v2、`gzip` 请求体，兼容带/不带 `.git` 后缀写法以及改名仓库的 `info/refs` 安全重定向；可选支持公开 Release 资产（`HEAD` 与 `Range` 断点续传）、公开 Archive 源码包（`.tar.gz` / `.zip`）与公开 Raw 文件（`raw.githubusercontent.com` 及 `github.com/.../raw/...`）受限 2 跳服务端流式下载，以及只读 Git LFS batch 改写与白名单对象存储流式拉取。
+- **协议与路径兼容**：支持 Git Smart HTTP v0/v2、`gzip` 请求体，兼容带/不带 `.git` 后缀写法以及改名仓库的 `info/refs` 安全重定向；可选支持公开 Release 资产（`HEAD` 与 `Range` 断点续传）、公开 Archive 源码包（`.tar.gz` / `.zip`）与公开 Raw 文件（`raw.githubusercontent.com` 及 `github.com/.../raw/...`）受限 2 跳服务端流式下载、只读 Git LFS batch 改写与白名单对象存储流式拉取，以及公开 Release/Tag 元数据 API（`ENABLE_RELEASE_METADATA`，`api.github.com` 5 个只读端点，支持 `304` 条件缓存）。
 - **零依赖低配裁剪**：仅使用 Go 标准库实现，无本地磁盘缓存，固定 32 KiB 缓冲池流式转发并原样透传压缩流。
 - **分层安全隔离**：进程强制仅监听本机回环地址，TLS 与公网访问控制（源 IP 白名单、mTLS 等）统一交由宿主机反代（Caddy / Nginx）。
-- **零服务端凭据**：不保存常驻 PAT，私密仓库与 `git push` 均通过默认关闭的显式开关按需透传客户端凭据；公开 Release / Archive / Raw 下载及 LFS 对象存储下载绝不透传 `Authorization` 或 `Cookie`。
+- **零服务端凭据**：不保存常驻 PAT，私密仓库与 `git push` 均通过默认关闭的显式开关按需透传客户端凭据；公开 Release / Archive / Raw 下载、LFS 对象存储下载及公开 Release/Tag 元数据 API（`ENABLE_RELEASE_METADATA`）绝不透传 `Authorization` 或 `Cookie`。
 - **O(1) 轻量观测**：结构化 JSON 日志输出到 `journald`，回环 `/metrics` 暴露固定标量指标，无需外部监控栈。
 
 ## 能力与可选开关
@@ -65,19 +65,19 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 
 **核心组件**
 
-1. **Client（`git / curl`，位于 Personal VPS 外部）**：发起 `clone / fetch / push` 及可选的 `Release / Archive / 只读 Git LFS` 下载请求，按需透传客户端凭据。
+1. **Client（`git / curl`，位于 Personal VPS 外部）**：发起 `clone / fetch / push` 及可选的 `Release / Archive / Raw / 只读 Git LFS` 下载与 `Release/Tag 元数据 API` 请求，按需透传客户端凭据。
 2. **Edge Proxy（`Caddy / Nginx`，位于 Personal VPS 内部）**：负责 `TLS 终结 (:443)`、`IP 白名单 / mTLS` 与公网访问控制。
 3. **`gitrelay`（`127.0.0.1:8080`，位于 Personal VPS 内部）**：执行 `Smart HTTP v0/v2 校验`、`限流 + 并发槽保护`、`32 KiB 缓冲池流式转发`、`公网 IP 固定拨号 (防 SSRF)`，并保持`零第三方依赖 · 零常驻凭据`。
-4. **GitHub Upstream（`github.com:443`，位于 Personal VPS 外部）**：提供 `Git Smart HTTP` 以及可选的 `Release / Archive / 只读 Git LFS` 上游服务。
+4. **GitHub Upstream（`github.com:443` 及按开关启用的 GitHub 白名单域名，位于 Personal VPS 外部）**：提供 `Git Smart HTTP` 以及可选的 `Release / Archive / Raw / 只读 Git LFS / Release/Tag 元数据 API` 上游服务。
 5. **`O(1) 轻量观测`（位于 Personal VPS 内部）**：提供结构化 `JSON 日志` 与回环 `/metrics` 指标。
-6. **`400 / 405 / 502 直接拒绝`（位于 Personal VPS 内部）**：直接拒绝非法路径、`CONNECT` 请求与私网 IP 目标。
+6. **`400 / 403 / 405 / 502 直接拒绝`（位于 Personal VPS 内部）**：直接拒绝非法路径、未开启的可选能力与仓库访问策略限制、`CONNECT` 请求与私网 IP 目标。
 
 **请求与数据流向**
 
 1. **Client → Edge Proxy**：通过 `HTTPS` 访问 `relay.example.com` 公网入口。
 2. **Edge Proxy → `gitrelay`**：通过本地回环 `HTTP`（`loopback`）转发至 `127.0.0.1:8080`。
-3. **`gitrelay` → GitHub Upstream**：通过 `HTTPS` 流式透传至 `github.com:443`（及可选白名单下载上游）。
-4. **`gitrelay` → 直接拒绝（越界拦截）**：命中非法路径、`CONNECT` 或私网 IP 时，直接返回 `400 / 405 / 502`。
+3. **`gitrelay` → GitHub Upstream**：通过 `HTTPS` 流式透传至 `github.com:443`（及按开关启用的白名单上游）。
+4. **`gitrelay` → 直接拒绝（越界拦截）**：命中非法路径、未开启能力/仓库策略限制、`CONNECT` 或私网 IP 时，直接返回 `400 / 403 / 405 / 502`。
 5. **`gitrelay` → `O(1) 轻量观测`**：输出结构化 `JSON 日志` 并更新回环 `/metrics` 固定标量指标。
 
 </details>

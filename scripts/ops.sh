@@ -1,6 +1,62 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Declarative feature registry:
+#   cli_name|env_key|default_val|status_key|log_key|caddy_profile|help_text
+readonly -a FEATURE_REGISTRY=(
+  "auth-passthrough|ENABLE_AUTH_PASSTHROUGH|false|auth_passthrough|auth_passthrough|auth|private repo credential passthrough"
+  "push|ENABLE_PUSH|false|push|push_enabled|auth|git-receive-pack; requires auth-passthrough"
+  "release-download|ENABLE_RELEASE_DOWNLOAD|false|release_download|release_download_enabled|none|public Release asset streaming"
+  "archive-download|ENABLE_ARCHIVE_DOWNLOAD|false|archive_download|archive_download_enabled|none|public Archive streaming"
+  "raw-download|ENABLE_RAW_DOWNLOAD|false|raw_download|raw_download_enabled|none|public Raw file streaming"
+  "lfs|ENABLE_LFS|false|lfs|lfs_enabled|lfs|read-only Git LFS batch rewrite and object streaming"
+  "release-metadata|ENABLE_RELEASE_METADATA|false|release_metadata|release_metadata_enabled|none|public GitHub Release/Tag metadata API"
+  "landing-page|ENABLE_LANDING_PAGE|true|landing_page|landing_page_enabled|none|GET / plain-text usage landing page (default: true)"
+)
+
+FEATURE_CLI_NAMES=()
+FEATURE_ENV_KEYS=()
+FEATURE_DEFAULTS=()
+FEATURE_STATUS_KEYS=()
+FEATURE_LOG_KEYS=()
+FEATURE_CADDY_PROFILES=()
+FEATURE_HELP_TEXTS=()
+
+init_feature_registry() {
+  local entry cli env_key def_val status_key log_key caddy_prof help_txt
+  for entry in "${FEATURE_REGISTRY[@]}"; do
+    IFS='|' read -r cli env_key def_val status_key log_key caddy_prof help_txt <<< "$entry"
+    FEATURE_CLI_NAMES+=("$cli")
+    FEATURE_ENV_KEYS+=("$env_key")
+    FEATURE_DEFAULTS+=("$def_val")
+    FEATURE_STATUS_KEYS+=("$status_key")
+    FEATURE_LOG_KEYS+=("$log_key")
+    FEATURE_CADDY_PROFILES+=("$caddy_prof")
+    FEATURE_HELP_TEXTS+=("$help_txt")
+  done
+}
+init_feature_registry
+
+feature_index_by_name() {
+  local name="$1"
+  local i
+  for (( i = 0; i < ${#FEATURE_CLI_NAMES[@]}; i++ )); do
+    if [[ "${FEATURE_CLI_NAMES[$i]}" == "$name" ]]; then
+      printf '%d' "$i"
+      return 0
+    fi
+  done
+  return 1
+}
+
+feature_names_csv() {
+  local i out=""
+  for (( i = 0; i < ${#FEATURE_CLI_NAMES[@]}; i++ )); do
+    out="${out:+${out}, }${FEATURE_CLI_NAMES[$i]}"
+  done
+  printf '%s' "$out"
+}
+
 usage() {
   cat >&2 <<'EOF'
 usage:
@@ -19,12 +75,13 @@ and toggle optional gitrelay features.
 Upgrade <VERSION> accepts a release tag (e.g. v0.2.2, nightly) or 'latest'.
 
 Feature names:
-  auth-passthrough   ENABLE_AUTH_PASSTHROUGH (private repo credential passthrough)
-  push               ENABLE_PUSH (git-receive-pack; requires auth-passthrough)
-  release-download   ENABLE_RELEASE_DOWNLOAD (public Release asset streaming)
-  archive-download   ENABLE_ARCHIVE_DOWNLOAD (public Archive streaming)
-  lfs                ENABLE_LFS (read-only Git LFS batch rewrite and object streaming)
-  release-metadata   ENABLE_RELEASE_METADATA (public GitHub Release/Tag metadata API)
+EOF
+  local i
+  for (( i = 0; i < ${#FEATURE_CLI_NAMES[@]}; i++ )); do
+    printf '  %-18s %s (%s)\n' \
+      "${FEATURE_CLI_NAMES[$i]}" "${FEATURE_ENV_KEYS[$i]}" "${FEATURE_HELP_TEXTS[$i]}" >&2
+  done
+  cat >&2 <<'EOF'
 
 Environment overrides:
   CADDYFILE             Path to Caddyfile (default: /etc/caddy/Caddyfile)
@@ -724,22 +781,32 @@ resolve_listen_addr() {
 
 read_env_feature_state() {
   local file="$1"
+  local i
   if [[ ! -f "$file" ]]; then
-    printf 'false|false|false|false|false|false|0|0|0|0|0|0|0|134217728\n'
+    for (( i = 0; i < ${#FEATURE_ENV_KEYS[@]}; i++ )); do
+      printf '%s|0|%s\n' "${FEATURE_ENV_KEYS[$i]}" "${FEATURE_DEFAULTS[$i]}"
+    done
+    printf 'GIT_PUSH_MAX_BYTES|0|134217728\n'
     return 0
   fi
-  awk "${AWK_ENV_HELPERS}"'
+
+  local feat_spec=""
+  for (( i = 0; i < ${#FEATURE_ENV_KEYS[@]}; i++ )); do
+    feat_spec="${feat_spec:+${feat_spec},}${FEATURE_ENV_KEYS[$i]}=${FEATURE_DEFAULTS[$i]}"
+  done
+
+  awk -v feat_spec="$feat_spec" "${AWK_ENV_HELPERS}"'
     BEGIN {
-      bkeys[1] = "ENABLE_AUTH_PASSTHROUGH"
-      bkeys[2] = "ENABLE_PUSH"
-      bkeys[3] = "ENABLE_RELEASE_DOWNLOAD"
-      bkeys[4] = "ENABLE_ARCHIVE_DOWNLOAD"
-      bkeys[5] = "ENABLE_LFS"
-      bkeys[6] = "ENABLE_RELEASE_METADATA"
-      for (i = 1; i <= 6; i++) {
-        bseen[bkeys[i]] = 0
-        braw[bkeys[i]] = ""
-        is_bkey[bkeys[i]] = 1
+      n = split(feat_spec, entries, ",")
+      for (i = 1; i <= n; i++) {
+        eq = index(entries[i], "=")
+        k = substr(entries[i], 1, eq - 1)
+        d = substr(entries[i], eq + 1)
+        bkeys[i] = k
+        bdef[k] = d
+        bseen[k] = 0
+        braw[k] = ""
+        is_bkey[k] = 1
       }
       pmax_seen = 0
       pmax_raw = ""
@@ -756,45 +823,71 @@ read_env_feature_state() {
       }
     }
     END {
-      for (i = 1; i <= 6; i++) {
+      for (i = 1; i <= n; i++) {
         k = bkeys[i]
-        bval[k] = (bseen[k] ? parse_go_bool(braw[k]) : "false")
+        val = (bseen[k] ? parse_go_bool(braw[k]) : bdef[k])
+        printf "%s|%d|%s\n", k, bseen[k], val
       }
       pmax_val = (pmax_seen ? pmax_raw : "134217728")
-      printf "%s|%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|%s\n", \
-        bval["ENABLE_AUTH_PASSTHROUGH"], bval["ENABLE_PUSH"], \
-        bval["ENABLE_RELEASE_DOWNLOAD"], bval["ENABLE_ARCHIVE_DOWNLOAD"], \
-        bval["ENABLE_LFS"], bval["ENABLE_RELEASE_METADATA"], \
-        bseen["ENABLE_AUTH_PASSTHROUGH"], bseen["ENABLE_PUSH"], pmax_seen, \
-        bseen["ENABLE_RELEASE_DOWNLOAD"], bseen["ENABLE_ARCHIVE_DOWNLOAD"], \
-        bseen["ENABLE_LFS"], bseen["ENABLE_RELEASE_METADATA"], pmax_val
+      printf "GIT_PUSH_MAX_BYTES|%d|%s\n", pmax_seen, pmax_val
     }
   ' "$file"
 }
 
+# Populated by load_env_feature_state (indexed parallel to FEATURE_ENV_KEYS).
+ENV_FEAT_VALS=()
+ENV_FEAT_SEENS=()
+ENV_PMAX_SEEN="0"
+ENV_PMAX_VAL="134217728"
+
+load_env_feature_state() {
+  local file="$1"
+  local state_lines
+  state_lines="$(read_env_feature_state "$file")"
+  ENV_FEAT_VALS=()
+  ENV_FEAT_SEENS=()
+  ENV_PMAX_SEEN="0"
+  ENV_PMAX_VAL="134217728"
+  local key seen val
+  while IFS='|' read -r key seen val; do
+    [[ -z "$key" ]] && continue
+    if [[ "$key" == "GIT_PUSH_MAX_BYTES" ]]; then
+      ENV_PMAX_SEEN="$seen"
+      ENV_PMAX_VAL="$val"
+    else
+      ENV_FEAT_SEENS+=("$seen")
+      ENV_FEAT_VALS+=("$val")
+    fi
+  done <<< "$state_lines"
+  if [[ ${#ENV_FEAT_VALS[@]} -ne ${#FEATURE_ENV_KEYS[@]} ]]; then
+    echo "error: internal feature state mismatch (parsed ${#ENV_FEAT_VALS[@]} values, expected ${#FEATURE_ENV_KEYS[@]})" >&2
+    return 1
+  fi
+}
+
 resolve_feature_flags() {
-  local state_line
-  state_line="$(read_env_feature_state "$ENV_FILE")"
-  local v_auth v_push v_rel v_arc v_lfs v_rmeta _s1 _s2 _s3 _s4 _s5 _s6 _s7 _v_pmax
-  IFS='|' read -r v_auth v_push v_rel v_arc v_lfs v_rmeta _s1 _s2 _s3 _s4 _s5 _s6 _s7 _v_pmax <<< "$state_line"
+  load_env_feature_state "$ENV_FILE"
 
   local status="ok"
   local reasons=""
-  local keys=("ENABLE_AUTH_PASSTHROUGH" "ENABLE_PUSH" "ENABLE_RELEASE_DOWNLOAD" "ENABLE_ARCHIVE_DOWNLOAD" "ENABLE_LFS" "ENABLE_RELEASE_METADATA")
-  local vals=("$v_auth" "$v_push" "$v_rel" "$v_arc" "$v_lfs" "$v_rmeta")
+  local summary=""
   local i
-  for i in 0 1 2 3 4 5; do
-    if [[ "${vals[$i]}" == "invalid" ]]; then
+  for (( i = 0; i < ${#FEATURE_CLI_NAMES[@]}; i++ )); do
+    if [[ "${ENV_FEAT_VALS[$i]}" == "invalid" ]]; then
       status="warn"
-      reasons="${reasons:+${reasons}; }invalid boolean for ${keys[$i]}"
+      reasons="${reasons:+${reasons}; }invalid boolean for ${FEATURE_ENV_KEYS[$i]}"
     fi
+    summary="${summary:+${summary} }${FEATURE_STATUS_KEYS[$i]}=${ENV_FEAT_VALS[$i]}"
   done
-  if [[ "$v_push" == "true" && "$v_auth" == "false" ]]; then
+
+  local auth_idx push_idx
+  auth_idx="$(feature_index_by_name "auth-passthrough")"
+  push_idx="$(feature_index_by_name "push")"
+  if [[ "${ENV_FEAT_VALS[$push_idx]}" == "true" && "${ENV_FEAT_VALS[$auth_idx]}" == "false" ]]; then
     status="warn"
     reasons="${reasons:+${reasons}; }ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true"
   fi
 
-  local summary="auth_passthrough=${v_auth} push=${v_push} release_download=${v_rel} archive_download=${v_arc} lfs=${v_lfs} release_metadata=${v_rmeta}"
   printf '%s\t%s\t%s\n' "$status" "$summary" "$reasons"
 }
 
@@ -967,6 +1060,7 @@ cmd_status() {
         /^gitrelay_receive_pack_total[ \t]+/      && NF == 2 && $2 ~ /^[0-9]+$/ { rpack = $2; has_rpack = 1 }
         /^gitrelay_release_downloads_total[ \t]+/ && NF == 2 && $2 ~ /^[0-9]+$/ { reldl = $2; has_reldl = 1 }
         /^gitrelay_archive_downloads_total[ \t]+/ && NF == 2 && $2 ~ /^[0-9]+$/ { arcdl = $2; has_arcdl = 1 }
+        /^gitrelay_raw_downloads_total[ \t]+/     && NF == 2 && $2 ~ /^[0-9]+$/ { rawdl = $2; has_rawdl = 1 }
         /^gitrelay_lfs_batch_total[ \t]+/         && NF == 2 && $2 ~ /^[0-9]+$/ { lfsb = $2; has_lfsb = 1 }
         /^gitrelay_lfs_downloads_total[ \t]+/     && NF == 2 && $2 ~ /^[0-9]+$/ { lfsdl = $2; has_lfsdl = 1 }
         /^gitrelay_release_metadata_requests_total[ \t]+/ && NF == 2 && $2 ~ /^[0-9]+$/ { rmeta = $2; has_rmeta = 1 }
@@ -976,6 +1070,7 @@ cmd_status() {
           if (has_rpack) out = out sprintf(" receive_pack=%s", rpack)
           if (has_reldl) out = out sprintf(" release_downloads=%s", reldl)
           if (has_arcdl) out = out sprintf(" archive_downloads=%s", arcdl)
+          if (has_rawdl) out = out sprintf(" raw_downloads=%s", rawdl)
           if (has_lfsb) out = out sprintf(" lfs_batch=%s", lfsb)
           if (has_lfsdl) out = out sprintf(" lfs_downloads=%s", lfsdl)
           if (has_rmeta) out = out sprintf(" release_metadata=%s", rmeta)
@@ -2296,13 +2391,10 @@ update_env_file_keys() {
 }
 
 verify_startup_log_flags() {
-  local exp_auth="$1"
-  local exp_push="$2"
-  local exp_rel="$3"
-  local exp_arc="$4"
-  local exp_lfs="$5"
-  local exp_rmeta="$6"
-  local since_ts="${7:-}"
+  local since_ts="$1"
+  local modified_csv="$2"
+  shift 2
+  local exp_vals=("$@")
 
   if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
     printf '[WARN] journalctl command not found; skipped startup log verification\n'
@@ -2337,32 +2429,31 @@ verify_startup_log_flags() {
   fi
 
   local mismatches=""
-  if [[ "$started_line" != *"\"auth_passthrough\":${exp_auth}"* ]]; then
-    mismatches="${mismatches} auth_passthrough(expected=${exp_auth})"
-  fi
-  if [[ "$started_line" != *"\"push_enabled\":${exp_push}"* ]]; then
-    mismatches="${mismatches} push_enabled(expected=${exp_push})"
-  fi
-  if [[ "$started_line" != *"\"release_download_enabled\":${exp_rel}"* ]]; then
-    mismatches="${mismatches} release_download_enabled(expected=${exp_rel})"
-  fi
-  if [[ "$started_line" != *"\"archive_download_enabled\":${exp_arc}"* ]]; then
-    mismatches="${mismatches} archive_download_enabled(expected=${exp_arc})"
-  fi
-  if [[ "$started_line" != *"\"lfs_enabled\":${exp_lfs}"* ]]; then
-    mismatches="${mismatches} lfs_enabled(expected=${exp_lfs})"
-  fi
-  if [[ "$started_line" != *"\"release_metadata_enabled\":${exp_rmeta}"* ]]; then
-    mismatches="${mismatches} release_metadata_enabled(expected=${exp_rmeta})"
-  fi
+  local verified=""
+  local i log_key exp_val def_val cli_name
+  for (( i = 0; i < ${#FEATURE_CLI_NAMES[@]}; i++ )); do
+    cli_name="${FEATURE_CLI_NAMES[$i]}"
+    log_key="${FEATURE_LOG_KEYS[$i]}"
+    def_val="${FEATURE_DEFAULTS[$i]}"
+    exp_val="${exp_vals[$i]}"
+
+    if [[ "$started_line" == *"\"${log_key}\":"* ]]; then
+      if [[ "$started_line" != *"\"${log_key}\":${exp_val}"* ]]; then
+        mismatches="${mismatches} ${log_key}(expected=${exp_val})"
+      else
+        verified="${verified:+${verified} }${log_key}=${exp_val}"
+      fi
+    elif [[ "$modified_csv" == *"|${cli_name}|"* || "$exp_val" != "$def_val" ]]; then
+      mismatches="${mismatches} ${log_key}(expected=${exp_val})"
+    fi
+  done
 
   if [[ -n "$mismatches" ]]; then
     echo "error: startup log flags do not match expected state:${mismatches}" >&2
     return 1
   fi
 
-  printf '[OK] startup log verified: auth_passthrough=%s push_enabled=%s release_download_enabled=%s archive_download_enabled=%s lfs_enabled=%s release_metadata_enabled=%s\n' \
-    "$exp_auth" "$exp_push" "$exp_rel" "$exp_arc" "$exp_lfs" "$exp_rmeta"
+  printf '[OK] startup log verified: %s\n' "$verified"
   return 0
 }
 
@@ -2372,20 +2463,21 @@ cmd_feature_list() {
     return 1
   fi
 
-  local state_line
-  state_line="$(read_env_feature_state "$ENV_FILE")"
-  local v_auth v_push v_rel v_arc v_lfs v_rmeta s_auth s_push s_pmax s_rel s_arc s_lfs s_rmeta v_pmax
-  IFS='|' read -r v_auth v_push v_rel v_arc v_lfs v_rmeta s_auth s_push s_pmax s_rel s_arc s_lfs s_rmeta v_pmax <<< "$state_line"
+  load_env_feature_state "$ENV_FILE"
 
-  local keys=("ENABLE_AUTH_PASSTHROUGH" "ENABLE_PUSH" "GIT_PUSH_MAX_BYTES" "ENABLE_RELEASE_DOWNLOAD" "ENABLE_ARCHIVE_DOWNLOAD" "ENABLE_LFS" "ENABLE_RELEASE_METADATA")
-  local vals=("$v_auth" "$v_push" "$v_pmax" "$v_rel" "$v_arc" "$v_lfs" "$v_rmeta")
-  local seens=("$s_auth" "$s_push" "$s_pmax" "$s_rel" "$s_arc" "$s_lfs" "$s_rmeta")
   local i
-  for i in 0 1 2 3 4 5 6; do
-    if [[ "${seens[$i]}" == "1" ]]; then
-      printf '%s=%s\n' "${keys[$i]}" "${vals[$i]}"
+  for (( i = 0; i < ${#FEATURE_ENV_KEYS[@]}; i++ )); do
+    if [[ "${ENV_FEAT_SEENS[$i]}" == "1" ]]; then
+      printf '%s=%s\n' "${FEATURE_ENV_KEYS[$i]}" "${ENV_FEAT_VALS[$i]}"
     else
-      printf '%s=%s (default)\n' "${keys[$i]}" "${vals[$i]}"
+      printf '%s=%s (default)\n' "${FEATURE_ENV_KEYS[$i]}" "${ENV_FEAT_VALS[$i]}"
+    fi
+    if [[ "${FEATURE_ENV_KEYS[$i]}" == "ENABLE_PUSH" ]]; then
+      if [[ "$ENV_PMAX_SEEN" == "1" ]]; then
+        printf 'GIT_PUSH_MAX_BYTES=%s\n' "$ENV_PMAX_VAL"
+      else
+        printf 'GIT_PUSH_MAX_BYTES=%s (default)\n' "$ENV_PMAX_VAL"
+      fi
     fi
   done
   return 0
@@ -2398,19 +2490,13 @@ cmd_feature_modify() {
   local with_auth_passthrough="$4"
   local skip_caddy_check="$5"
 
-  local target_key=""
-  case "$feature_name" in
-    auth-passthrough) target_key="ENABLE_AUTH_PASSTHROUGH" ;;
-    push) target_key="ENABLE_PUSH" ;;
-    release-download) target_key="ENABLE_RELEASE_DOWNLOAD" ;;
-    archive-download) target_key="ENABLE_ARCHIVE_DOWNLOAD" ;;
-    lfs) target_key="ENABLE_LFS" ;;
-    release-metadata) target_key="ENABLE_RELEASE_METADATA" ;;
-    *)
-      echo "error: unknown feature '${feature_name}' (expected: auth-passthrough, push, release-download, archive-download, lfs, release-metadata)" >&2
-      return 1
-      ;;
-  esac
+  local target_idx=""
+  if ! target_idx="$(feature_index_by_name "$feature_name")"; then
+    echo "error: unknown feature '${feature_name}' (expected: $(feature_names_csv))" >&2
+    return 1
+  fi
+  local target_key="${FEATURE_ENV_KEYS[$target_idx]}"
+  local caddy_profile="${FEATURE_CADDY_PROFILES[$target_idx]}"
 
   if [[ -n "$push_max_bytes" ]]; then
     if [[ "$action" != "enable" || "$feature_name" != "push" ]]; then
@@ -2433,19 +2519,9 @@ cmd_feature_modify() {
     return 1
   fi
 
-  if [[ "$action" == "enable" ]]; then
-    if [[ "$feature_name" == "auth-passthrough" || "$feature_name" == "push" ]]; then
-      if [[ "$skip_caddy_check" == false ]]; then
-        if ! validate_caddy_log_redaction "auth"; then
-          return 1
-        fi
-      fi
-    elif [[ "$feature_name" == "lfs" ]]; then
-      if [[ "$skip_caddy_check" == false ]]; then
-        if ! validate_caddy_log_redaction "lfs"; then
-          return 1
-        fi
-      fi
+  if [[ "$action" == "enable" && "$caddy_profile" != "none" && "$skip_caddy_check" == false ]]; then
+    if ! validate_caddy_log_redaction "$caddy_profile"; then
+      return 1
     fi
   fi
 
@@ -2472,64 +2548,61 @@ cmd_feature_modify() {
     return 1
   fi
 
-  local state_line
-  state_line="$(read_env_feature_state "$ENV_FILE")"
-  local cur_auth cur_push cur_rel cur_arc cur_lfs cur_rmeta _s1 _s2 _s3 _s4 _s5 _s6 _s7 cur_pmax
-  IFS='|' read -r cur_auth cur_push cur_rel cur_arc cur_lfs cur_rmeta _s1 _s2 _s3 _s4 _s5 _s6 _s7 cur_pmax <<< "$state_line"
+  load_env_feature_state "$ENV_FILE"
+  local cur_vals=("${ENV_FEAT_VALS[@]}")
+  local exp_vals=("${ENV_FEAT_VALS[@]}")
+  local cur_pmax="$ENV_PMAX_VAL"
+
+  local auth_idx push_idx
+  auth_idx="$(feature_index_by_name "auth-passthrough")"
+  push_idx="$(feature_index_by_name "push")"
 
   local target_val="false"
   if [[ "$action" == "enable" ]]; then
     target_val="true"
   fi
 
-  local exp_auth="$cur_auth"
-  local exp_push="$cur_push"
-  local exp_rel="$cur_rel"
-  local exp_arc="$cur_arc"
-  local exp_lfs="$cur_lfs"
-  local exp_rmeta="$cur_rmeta"
-
   if [[ "$action" == "enable" && "$feature_name" == "push" ]]; then
-    if [[ "$cur_auth" != "true" && "$with_auth_passthrough" == false ]]; then
+    if [[ "${cur_vals[$auth_idx]}" != "true" && "$with_auth_passthrough" == false ]]; then
       echo "error: enabling push requires ENABLE_AUTH_PASSTHROUGH=true; enable auth-passthrough first or pass --with-auth-passthrough" >&2
       return 1
     fi
   fi
 
   if [[ "$action" == "disable" && "$feature_name" == "auth-passthrough" ]]; then
-    if [[ "$cur_push" == "true" ]]; then
+    if [[ "${cur_vals[$push_idx]}" == "true" ]]; then
       echo "error: cannot disable auth-passthrough while ENABLE_PUSH=true; disable push first" >&2
       return 1
     fi
   fi
 
   local kv_spec=""
+  local modified_csv=""
   if [[ "$action" == "enable" && "$feature_name" == "push" && "$with_auth_passthrough" == true ]]; then
     kv_spec="ENABLE_AUTH_PASSTHROUGH=true"$'\n'"ENABLE_PUSH=true"
-    exp_auth="true"
-    exp_push="true"
+    exp_vals[auth_idx]="true"
+    exp_vals[push_idx]="true"
+    modified_csv="|auth-passthrough|push|"
   else
     kv_spec="${target_key}=${target_val}"
-    case "$feature_name" in
-      auth-passthrough) exp_auth="$target_val" ;;
-      push) exp_push="$target_val" ;;
-      release-download) exp_rel="$target_val" ;;
-      archive-download) exp_arc="$target_val" ;;
-      lfs) exp_lfs="$target_val" ;;
-      release-metadata) exp_rmeta="$target_val" ;;
-    esac
+    exp_vals[target_idx]="$target_val"
+    modified_csv="|${feature_name}|"
   fi
 
   if [[ -n "$push_max_bytes" ]]; then
     kv_spec="${kv_spec}"$'\n'"GIT_PUSH_MAX_BYTES=${push_max_bytes}"
   fi
 
-  if [[ "$exp_auth" == "$cur_auth" \
-    && "$exp_push" == "$cur_push" \
-    && "$exp_rel" == "$cur_rel" \
-    && "$exp_arc" == "$cur_arc" \
-    && "$exp_lfs" == "$cur_lfs" \
-    && "$exp_rmeta" == "$cur_rmeta" ]] \
+  local flags_unchanged=true
+  local i
+  for (( i = 0; i < ${#FEATURE_CLI_NAMES[@]}; i++ )); do
+    if [[ "${exp_vals[$i]}" != "${cur_vals[$i]}" ]]; then
+      flags_unchanged=false
+      break
+    fi
+  done
+
+  if [[ "$flags_unchanged" == true ]] \
     && [[ -z "$push_max_bytes" || "$push_max_bytes" == "$cur_pmax" ]]; then
     if [[ "$action" == "enable" ]]; then
       printf 'unchanged: %s already enabled (%s)\n' "$feature_name" "$ENV_FILE"
@@ -2564,7 +2637,7 @@ cmd_feature_modify() {
   local feature_ok=true
   if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
     feature_ok=false
-  elif ! verify_startup_log_flags "$exp_auth" "$exp_push" "$exp_rel" "$exp_arc" "$exp_lfs" "$exp_rmeta" "$restart_since"; then
+  elif ! verify_startup_log_flags "$restart_since" "$modified_csv" "${exp_vals[@]}"; then
     feature_ok=false
   fi
 

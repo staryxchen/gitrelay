@@ -3,30 +3,33 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<EOF
-usage: $0 [--public | --loopback] [--skip-large] [--skip-disabled-checks] <RELAY_URL>
+usage: $0 [--public | --loopback] [--skip-large] [--skip-disabled-checks] [--landing-page-disabled] <RELAY_URL>
 
 Run end-to-end checks against a live gitrelay endpoint.
 
 Options:
-  --public                Check public endpoint behavior (/healthz and /metrics return 404)
-  --loopback              Check loopback endpoint behavior (/healthz and /metrics healthy)
-  --skip-large            Skip shallow streaming clone of E2E_LARGE_REPO
-  --skip-disabled-checks  Skip default-disabled assertions for unset E2E_* overrides
-  -h, --help              Show this help message
+  --public                 Check public endpoint behavior (/healthz and /metrics return 404)
+  --loopback               Check loopback endpoint behavior (/healthz and /metrics healthy)
+  --skip-large             Skip shallow streaming clone of E2E_LARGE_REPO
+  --skip-disabled-checks   Skip default-disabled assertions for unset E2E_* overrides
+  --landing-page-disabled  Expect GET / landing page to be disabled (HTTP 400 instead of HTTP 200)
+  -h, --help               Show this help message
 
 Examples:
   $0 https://relay.example.com
   $0 http://127.0.0.1:8080
 
 Environment overrides:
-  E2E_REPO          Public GitHub OWNER/REPO for clone/fetch/push checks (default: staryxchen/gitrelay)
-  E2E_LARGE_REPO    Public GitHub OWNER/REPO for shallow streaming check (default: golang/example)
-  E2E_PRIVATE_REPO  Optional private GitHub OWNER/REPO for 401 probe, clone, and fetch via existing credential.helper
-  E2E_PUSH_REPO     Optional writable GitHub OWNER/REPO (must differ from E2E_REPO) for ephemeral branch push/fetch/delete
-  E2E_RELEASE_URL   Optional public GitHub Release asset URL (https://github.com/OWNER/REPO/releases/...) for HEAD and Range checks
-  E2E_ARCHIVE_URL   Optional public GitHub Archive URL (https://github.com/OWNER/REPO/archive/...[.tar.gz|.zip]) for HEAD and GET checks
+  E2E_REPO                   Public GitHub OWNER/REPO for clone/fetch/push checks (default: staryxchen/gitrelay)
+  E2E_LARGE_REPO             Public GitHub OWNER/REPO for shallow streaming check (default: golang/example)
+  E2E_PRIVATE_REPO           Optional private GitHub OWNER/REPO for 401 probe, clone, and fetch via existing credential.helper
+  E2E_PUSH_REPO              Optional writable GitHub OWNER/REPO (must differ from E2E_REPO) for ephemeral branch push/fetch/delete
+  E2E_RELEASE_URL            Optional public GitHub Release asset URL (https://github.com/OWNER/REPO/releases/...) for HEAD and Range checks
+  E2E_ARCHIVE_URL            Optional public GitHub Archive URL (https://github.com/OWNER/REPO/archive/...[.tar.gz|.zip]) for HEAD and GET checks
+  E2E_RAW_URL                Optional public GitHub Raw file URL (https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH) for HEAD and GET checks
   E2E_LFS_REPO               Optional public GitHub OWNER/REPO with Git LFS objects for upload 403 rejection and read-only download checks
   E2E_RELEASE_METADATA_REPO  Optional public GitHub OWNER/REPO for read-only api.github.com release/tag metadata checks
+  E2E_LANDING_PAGE           Whether GET / landing page is expected to be enabled: true or false (default: true)
   E2E_TIMEOUT                Per-request curl timeout in seconds (default: 15)
 EOF
 }
@@ -46,15 +49,35 @@ validate_repo() {
 
 github_url_seg='([^[:space:]/?#\\%]|%[0-9A-Fa-f]{2})+'
 
+decoded_segment_len() {
+  local var_name="$1" part="$2"
+  local LC_ALL=C
+  local stripped esc_count dec_len
+  stripped="${part//%/}"
+  esc_count=$(( ${#part} - ${#stripped} ))
+  dec_len=$(( ${#part} - 2 * esc_count ))
+  if (( dec_len <= 0 || dec_len > 255 )); then
+    echo "error: ${var_name} segment exceeds 255 bytes" >&2
+    exit 1
+  fi
+  printf '%s' "$dec_len"
+}
+
 validate_github_download_url() {
-  local var_name="$1" value="$2" kind="$3" tail_re="$4" expected="$5"
+  local var_name="$1" value="$2" kind="$3" tail_re="$4" expected="$5" allow_encoded_slash="${6:-false}"
   local LC_ALL=C
   local full_re="^https://github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}/${kind}/${tail_re}\$"
+  local bad_pct_re='%([01][0-9A-Fa-f]|7[Ff]|2[Ff5]|5[Cc])'
+  if [[ "$allow_encoded_slash" == "true" ]]; then
+    bad_pct_re='%([01][0-9A-Fa-f]|7[Ff]|25|5[Cc])'
+  fi
 
   if [[ ! "$value" =~ $full_re ]] \
     || [[ "$value" == *"/.git/"* ]] \
     || [[ "$value" == *".git/${kind}/"* ]] \
-    || [[ "$value" =~ %([0][0]|2[Ff5]|5[Cc]) ]]; then
+    || [[ "$value" == *"/./${kind}/"* ]] \
+    || [[ "$value" == *"/../${kind}/"* ]] \
+    || [[ "$value" =~ $bad_pct_re ]]; then
     echo "error: ${var_name} must be a public ${expected} URL without query" >&2
     exit 1
   fi
@@ -75,10 +98,80 @@ reject_dot_traversal() {
 }
 
 validate_release_url() {
-  validate_github_download_url "$1" "$2" "releases" \
-    "(download/${github_url_seg}|latest/download)/${github_url_seg}" \
-    "https://github.com/OWNER/REPO/releases/(download/TAG|latest/download)/ASSET"
-  reject_dot_traversal "$1" "${2#https://github.com/*/*/releases/}"
+  local var_name="$1" value="$2"
+  local LC_ALL=C
+
+  validate_github_download_url "$var_name" "$value" "releases" \
+    "(download/(${github_url_seg}/)*${github_url_seg}|latest/download)/${github_url_seg}" \
+    "https://github.com/OWNER/REPO/releases/(download/TAG|latest/download)/ASSET" \
+    "true"
+
+  local rest="${value#https://github.com/}"
+  local owner="${rest%%/*}"
+  rest="${rest#*/}"
+  local rel_repo="${rest%%/*}"
+  rest="${rest#*/}"
+  local tail="${rest#*/}"
+  local prefix="/${owner}/${rel_repo}/releases"
+  local -a rel_parts=()
+  IFS='/' read -r -a rel_parts <<<"$tail"
+
+  if [[ "${rel_parts[0]}" == "latest" ]]; then
+    local asset="${rel_parts[2]}"
+    if [[ "$asset" =~ %2[Ff] ]]; then
+      echo "error: ${var_name} asset must not contain encoded slash" >&2
+      exit 1
+    fi
+    reject_dot_traversal "$var_name" "$asset"
+    decoded_segment_len "$var_name" "$asset" >/dev/null
+    return
+  fi
+
+  if (( 3 + ${#rel_parts[@]} > 16 )); then
+    echo "error: ${var_name} has too many path segments" >&2
+    exit 1
+  fi
+
+  local last_idx=$(( ${#rel_parts[@]} - 1 ))
+  local asset="${rel_parts[$last_idx]}"
+  if [[ "$asset" =~ %2[Ff] ]]; then
+    echo "error: ${var_name} asset must not contain encoded slash" >&2
+    exit 1
+  fi
+  reject_dot_traversal "$var_name" "$asset"
+  local asset_len
+  asset_len="$(decoded_segment_len "$var_name" "$asset")"
+
+  local total_len=$(( ${#prefix} + 9 ))
+  local tag_seg_count=0
+  local i raw_tag norm_tag sub sub_len
+  local -a sub_parts=()
+  for (( i = 1; i < last_idx; i++ )); do
+    raw_tag="${rel_parts[$i]}"
+    norm_tag="${raw_tag//%2F/\/}"
+    norm_tag="${norm_tag//%2f/\/}"
+    if [[ "$norm_tag" == /* || "$norm_tag" == */ || "$norm_tag" == *//* ]]; then
+      echo "error: ${var_name} must not contain empty tag segments" >&2
+      exit 1
+    fi
+    IFS='/' read -r -a sub_parts <<<"$norm_tag"
+    tag_seg_count=$(( tag_seg_count + ${#sub_parts[@]} ))
+    if (( tag_seg_count > 11 )); then
+      echo "error: ${var_name} has too many path segments" >&2
+      exit 1
+    fi
+    for sub in "${sub_parts[@]}"; do
+      reject_dot_traversal "$var_name" "$sub"
+      sub_len="$(decoded_segment_len "$var_name" "$sub")"
+      total_len=$(( total_len + 1 + sub_len ))
+    done
+  done
+
+  total_len=$(( total_len + 1 + asset_len ))
+  if (( total_len > 512 )); then
+    echo "error: ${var_name} path exceeds 512 bytes" >&2
+    exit 1
+  fi
 }
 
 validate_archive_url() {
@@ -88,10 +181,14 @@ validate_archive_url() {
   validate_github_download_url "$var_name" "$value" "archive" \
     "(${github_url_seg}/)*${github_url_seg}\\.(tar\\.gz|zip)" \
     "https://github.com/OWNER/REPO/archive/...(.tar.gz|.zip)"
-  local path_part="${value#https://github.com}"
-  local prefix="${path_part%%/archive/*}/archive"
-  local tail="${path_part#*/archive/}"
-  local part stripped esc_count dec_len
+  local rest="${value#https://github.com/}"
+  local owner="${rest%%/*}"
+  rest="${rest#*/}"
+  local arc_repo="${rest%%/*}"
+  rest="${rest#*/}"
+  local tail="${rest#*/}"
+  local prefix="/${owner}/${arc_repo}/archive"
+  local part dec_len
   local total_len=${#prefix}
   local -a arc_parts=()
   IFS='/' read -r -a arc_parts <<<"$tail"
@@ -101,17 +198,70 @@ validate_archive_url() {
   fi
   reject_dot_traversal "$var_name" "$tail"
   for part in "${arc_parts[@]}"; do
-    stripped="${part//%/}"
-    esc_count=$(( ${#part} - ${#stripped} ))
-    dec_len=$(( ${#part} - 2 * esc_count ))
-    if (( dec_len <= 0 || dec_len > 255 )); then
-      echo "error: ${var_name} segment exceeds 255 bytes" >&2
-      exit 1
-    fi
+    dec_len="$(decoded_segment_len "$var_name" "$part")"
     total_len=$(( total_len + 1 + dec_len ))
   done
   if (( total_len > 512 )); then
     echo "error: ${var_name} path exceeds 512 bytes" >&2
+    exit 1
+  fi
+}
+
+validate_raw_url() {
+  local var_name="$1" value="$2"
+  local LC_ALL=C
+  local prefix="" tail="" base_segs=0
+
+  if [[ "$value" == https://raw.githubusercontent.com/* ]]; then
+    local raw_re="^https://raw\\.githubusercontent\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}/${github_url_seg}(/${github_url_seg})+\$"
+    local bad_pct_re='%([01][0-9A-Fa-f]|7[Ff]|2[Ff5]|5[Cc])'
+    if [[ ! "$value" =~ $raw_re ]] || [[ "$value" =~ $bad_pct_re ]]; then
+      echo "error: ${var_name} must be a public https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH URL without query" >&2
+      exit 1
+    fi
+    local rest="${value#https://raw.githubusercontent.com/}"
+    local owner="${rest%%/*}"
+    rest="${rest#*/}"
+    local raw_repo="${rest%%/*}"
+    tail="${rest#*/}"
+    if [[ "$raw_repo" == *.git || "$raw_repo" == "." || "$raw_repo" == ".." ]]; then
+      echo "error: ${var_name} must be a public https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH URL without query" >&2
+      exit 1
+    fi
+    prefix="/${owner}/${raw_repo}"
+    base_segs=2
+  elif [[ "$value" == https://github.com/* ]]; then
+    validate_github_download_url "$var_name" "$value" "raw" \
+      "${github_url_seg}(/${github_url_seg})+" \
+      "https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH"
+    local rest="${value#https://github.com/}"
+    local owner="${rest%%/*}"
+    rest="${rest#*/}"
+    local raw_repo="${rest%%/*}"
+    rest="${rest#*/}"
+    tail="${rest#*/}"
+    prefix="/${owner}/${raw_repo}/raw"
+    base_segs=3
+  else
+    echo "error: ${var_name} must be a public https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH URL without query" >&2
+    exit 1
+  fi
+
+  local -a raw_parts=()
+  IFS='/' read -r -a raw_parts <<<"$tail"
+  if (( base_segs + ${#raw_parts[@]} > 32 )); then
+    echo "error: ${var_name} has too many path segments" >&2
+    exit 1
+  fi
+  reject_dot_traversal "$var_name" "$tail"
+  local part dec_len
+  local total_len=${#prefix}
+  for part in "${raw_parts[@]}"; do
+    dec_len="$(decoded_segment_len "$var_name" "$part")"
+    total_len=$(( total_len + 1 + dec_len ))
+  done
+  if (( total_len > 1024 )); then
+    echo "error: ${var_name} path exceeds 1024 bytes" >&2
     exit 1
   fi
 }
@@ -145,6 +295,7 @@ read_err() {
 mode="auto"
 skip_large=false
 skip_disabled_checks=false
+landing_page_disabled_flag=false
 
 while (( $# > 0 )); do
   case "$1" in
@@ -162,6 +313,10 @@ while (( $# > 0 )); do
       ;;
     --skip-disabled-checks)
       skip_disabled_checks=true
+      shift
+      ;;
+    --landing-page-disabled)
+      landing_page_disabled_flag=true
       shift
       ;;
     -h|--help)
@@ -217,8 +372,18 @@ private_repo="${E2E_PRIVATE_REPO:-}"
 push_repo="${E2E_PUSH_REPO:-}"
 release_url="${E2E_RELEASE_URL:-}"
 archive_url="${E2E_ARCHIVE_URL:-}"
+raw_url="${E2E_RAW_URL:-}"
 lfs_repo="${E2E_LFS_REPO:-}"
 release_metadata_repo="${E2E_RELEASE_METADATA_REPO:-}"
+landing_page="${E2E_LANDING_PAGE-true}"
+
+if [[ "$landing_page" != "true" && "$landing_page" != "false" ]]; then
+  echo "error: E2E_LANDING_PAGE must be 'true' or 'false', got '${landing_page}'" >&2
+  exit 1
+fi
+if [[ "$landing_page_disabled_flag" == "true" ]]; then
+  landing_page="false"
+fi
 
 validate_repo "E2E_REPO" "$repo"
 validate_repo "E2E_LARGE_REPO" "$large_repo"
@@ -237,6 +402,9 @@ if [[ -n "$release_url" ]]; then
 fi
 if [[ -n "$archive_url" ]]; then
   validate_archive_url "E2E_ARCHIVE_URL" "$archive_url"
+fi
+if [[ -n "$raw_url" ]]; then
+  validate_raw_url "E2E_RAW_URL" "$raw_url"
 fi
 if [[ -n "$lfs_repo" ]]; then
   validate_repo "E2E_LFS_REPO" "$lfs_repo"
@@ -449,7 +617,29 @@ else
   fail "HTTP CONNECT unexpected result: code=${probe_code} rc=${probe_rc} err=$(read_err "$connect_out")"
 fi
 
-# 6. Reject default-disabled archive, release, and Git LFS paths when corresponding E2E_* overrides are unset
+# 5b. Landing page (GET /)
+landing_hdr="${tmp_dir}/landing.hdr"
+landing_body="${tmp_dir}/landing.txt"
+landing_err="${tmp_dir}/landing.err"
+http_probe "$landing_body" "$landing_err" "${relay_url}/" -D "$landing_hdr"
+if [[ "$landing_page" == "true" ]]; then
+  if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )) \
+    && [[ -f "$landing_hdr" ]] && tr -d '\r' <"$landing_hdr" | grep -qiE '^content-type:[[:space:]]*text/plain([[:space:]]*;.*)?$' \
+    && [[ -f "$landing_body" ]] && tr -d '\r' <"$landing_body" | grep -q '^service: gitrelay$' \
+    && tr -d '\r' <"$landing_body" | grep -q '^capabilities:$'; then
+    pass "landing page (GET /): HTTP 200, text/plain capability summary"
+  else
+    fail "landing page (GET /) failed: expected HTTP 200 text/plain with service/capabilities markers, got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$landing_err") (if ENABLE_LANDING_PAGE=false on this relay, set E2E_LANDING_PAGE=false or pass --landing-page-disabled)"
+  fi
+else
+  if [[ "$probe_code" == "400" ]] && (( probe_rc == 0 )); then
+    pass "landing page disabled (GET /): HTTP 400"
+  else
+    fail "expected HTTP 400 for disabled landing page (GET /), got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$landing_err")"
+  fi
+fi
+
+# 6. Reject default-disabled archive, release, raw, Git LFS, and release metadata paths when corresponding E2E_* overrides are unset
 if [[ "$skip_disabled_checks" == "false" ]]; then
   if [[ -z "$archive_url" ]]; then
     check_download_disabled \
@@ -462,6 +652,12 @@ if [[ "$skip_disabled_checks" == "false" ]]; then
       "release" \
       "E2E_RELEASE_URL" \
       "${relay_url}/https://github.com/${repo}/releases/latest/download/SHA256SUMS"
+  fi
+  if [[ -z "$raw_url" ]]; then
+    check_download_disabled \
+      "raw" \
+      "E2E_RAW_URL" \
+      "${relay_url}/https://raw.githubusercontent.com/${repo}/main/README.md"
   fi
   if [[ -z "$lfs_repo" ]]; then
     lfs_def_err="${tmp_dir}/lfs-default.err"
@@ -835,6 +1031,43 @@ if [[ -n "$release_metadata_repo" ]]; then
     pass "release metadata disallowed query parameter rejected (HTTP 400)"
   else
     fail "expected HTTP 400 for release metadata URL with query, got ${rmeta_bad_query_code}"
+  fi
+fi
+
+# 14. Optional public raw file download check (HEAD, GET/Range, query rejection)
+if [[ -n "$raw_url" ]]; then
+  raw_target="${relay_url}/${raw_url}"
+  raw_head_err="${tmp_dir}/raw-head.err"
+  t0="$(now_ms)"
+  http_probe /dev/null "$raw_head_err" "$raw_target" -I
+  if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )); then
+    dt=$(( $(now_ms) - t0 ))
+    pass "raw HEAD: HTTP 200 (${dt}ms)"
+  else
+    fail "raw HEAD failed: expected HTTP 200, got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$raw_head_err")"
+  fi
+
+  raw_get_hdr="${tmp_dir}/raw-get.hdr"
+  raw_get_body="${tmp_dir}/raw-get.bin"
+  raw_get_err="${tmp_dir}/raw-get.err"
+  t0="$(now_ms)"
+  http_probe "$raw_get_body" "$raw_get_err" "$raw_target" -H 'Range: bytes=0-63' -D "$raw_get_hdr"
+  raw_bytes="$(wc -c <"$raw_get_body" 2>/dev/null | tr -d ' ' || echo 0)"
+  if (( probe_rc == 0 )) && {
+    { [[ "$probe_code" == "206" ]] && (( raw_bytes > 0 && raw_bytes <= 64 )) && [[ -f "$raw_get_hdr" ]] && tr -d '\r' <"$raw_get_hdr" | grep -qiE '^content-range:[[:space:]]*bytes[[:space:]]+0-'; } \
+    || { [[ "$probe_code" == "200" ]] && (( raw_bytes > 0 )); }
+  }; then
+    dt=$(( $(now_ms) - t0 ))
+    pass "raw GET: HTTP ${probe_code}, ${raw_bytes} bytes (${dt}ms)"
+  else
+    fail "raw GET failed: expected HTTP 200 (non-empty) or HTTP 206 (with Content-Range), got HTTP ${probe_code} (rc=${probe_rc}, bytes=${raw_bytes}) $(read_err "$raw_get_err")"
+  fi
+
+  raw_query_code="$(http_status "${raw_target}?extra=1")"
+  if [[ "$raw_query_code" == "400" ]]; then
+    pass "raw query parameter rejected (HTTP 400)"
+  else
+    fail "expected HTTP 400 for raw URL with query, got ${raw_query_code}"
   fi
 fi
 
