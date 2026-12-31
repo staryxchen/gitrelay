@@ -353,7 +353,27 @@ systemctl restart gitrelay
 
 ### 5.3 配置仓库白名单与黑名单（`ALLOWED_REPOS` / `BLOCKED_REPOS`）
 
-如需将中继转发范围收敛到指定组织或仓库，或屏蔽个别大流量仓库，可直接在 `/etc/gitrelay/gitrelay.env` 中配置 `ALLOWED_REPOS` 与 `BLOCKED_REPOS` 并重启 `gitrelay`（`scripts/ops.sh feature` 仅管理布尔开关，不维护仓库策略变量）。参考 `deploy/gitrelay.env.example`：
+如需将中继转发范围收敛到指定组织或仓库，或屏蔽个别大流量仓库，推荐使用宿主机运维脚本 `scripts/ops.sh policy` 管理 `/etc/gitrelay/gitrelay.env` 中的 `ALLOWED_REPOS` 与 `BLOCKED_REPOS`：
+
+```sh
+# 查看当前生效的仓库访问策略（只读，空值显示为 (empty)）
+./scripts/ops.sh policy list
+
+# 添加/移除/清空允许白名单规则（自动小写化、去除可选单个 .git 后缀并去重）
+./scripts/ops.sh policy allow-add my-org/*
+./scripts/ops.sh policy allow-add golang/go
+./scripts/ops.sh policy allow-remove golang/go
+./scripts/ops.sh policy allow-clear
+
+# 添加/移除/清空禁止黑名单规则
+./scripts/ops.sh policy block-add my-org/huge-assets
+./scripts/ops.sh policy block-remove my-org/huge-assets
+./scripts/ops.sh policy block-clear
+```
+
+`scripts/ops.sh policy` 变更命令会在修改 `/etc/gitrelay/gitrelay.env` 前按与 `gitrelay` 相同的语法规则校验输入（非法规则直接报错退出，不改写配置也不重启服务），通过 `${ENV_FILE}.ops.lock` 加锁并原子替换文件、重启 `gitrelay`、等待 `healthcheck` 通过并校验启动日志中的 `repo_allowlist_enabled` 与 `repo_blocklist_enabled` 字段；任一步失败都会自动回滚 env 文件并恢复服务。仓库策略仅由 `gitrelay` 进程内部执行，因此 `policy` 子命令不会检查或改动 Caddy 配置，规则已存在/不存在/已清空时直接幂等返回 `unchanged:`。
+
+也可以手工编辑 `/etc/gitrelay/gitrelay.env` 后重启 `gitrelay`（参考 `deploy/gitrelay.env.example`）：
 
 ```sh
 # /etc/gitrelay/gitrelay.env
@@ -363,10 +383,11 @@ BLOCKED_REPOS=my-org/huge-assets
 
 - **规则语法与匹配行为**：使用逗号分隔，支持精确仓库（`owner/repo`）与组织通配（`owner/*`），忽略前后空白与空段；匹配大小写不敏感，并自动去除仓库名末尾可选的单个 `.git` 后缀。拒绝 `*/*`、部分通配（如 `my-org/app-*`）或非法字符，格式不合法时服务会在绑定监听端口前直接启动失败。
 - **拒绝优先（deny-overrides-allow）**：命中 `BLOCKED_REPOS` 的仓库一律拒绝，即使它同时匹配 `ALLOWED_REPOS`（例如上例中 `my-org/huge-assets` 会被拒绝，而 `my-org/*` 下其余仓库与 `golang/go` 允许访问）。`ALLOWED_REPOS` 为空时默认放行所有未被 `BLOCKED_REPOS` 命中的合法仓库。
-- **生效与启动核验**：修改 `/etc/gitrelay/gitrelay.env` 后执行 `systemctl restart gitrelay` 使策略生效，随后核对启动日志中的 `repo_allowlist_enabled`、`repo_blocklist_enabled` 布尔字段与根路径 `GET /` 能力摘要：
+- **生效与启动核验**：使用 `scripts/ops.sh policy` 修改时会自动完成重启与启动日志核验；手工修改 `/etc/gitrelay/gitrelay.env` 后可执行 `systemctl restart gitrelay`，随后通过 `./scripts/ops.sh status`（查看 `[OK] repo_policy:` 与 `/metrics` 中的 `rejected_repo_policy`）、启动日志及根路径 `GET /` 能力摘要确认：
 
 ```sh
 systemctl restart gitrelay
+./scripts/ops.sh status
 journalctl -u gitrelay -n 20 --no-pager | grep 'service started'
 curl -fsS https://relay.example.com/
 ```
@@ -400,7 +421,7 @@ curl -fsS https://relay.example.com/
 
 ### 6.2 常用排查命令
 
-`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay --version` 二进制版本、`/etc/gitrelay/gitrelay.env` 中各可选能力开关状态、`gitrelay healthcheck`、回环 `/metrics` 摘要（含存在时的推送、Release/Archive/Raw 下载、Git LFS 与 Release/Tag 元数据计数，对应 `receive_pack`、`release_downloads`、`archive_downloads`、`raw_downloads`、`lfs_batch`、`lfs_downloads`、`release_metadata`）、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`；若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true` 跳过 Caddy 单元、`:443` 监听与 `Caddyfile` 白名单检查，同时保留全部 `gitrelay` 检查项：
+`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay --version` 二进制版本、`/etc/gitrelay/gitrelay.env` 中各可选能力开关状态（`features:`）与仓库访问策略状态（`repo_policy:`，规则不合法时输出 `[WARN]`）、`gitrelay healthcheck`、回环 `/metrics` 摘要（含存在时的推送、Release/Archive/Raw 下载、Git LFS、Release/Tag 元数据与仓库策略拒绝计数，对应 `receive_pack`、`release_downloads`、`archive_downloads`、`raw_downloads`、`lfs_batch`、`lfs_downloads`、`release_metadata`、`rejected_repo_policy`）、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`；若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true` 跳过 Caddy 单元、`:443` 监听与 `Caddyfile` 白名单检查，同时保留全部 `gitrelay` 检查项：
 
 ```sh
 ./scripts/ops.sh status

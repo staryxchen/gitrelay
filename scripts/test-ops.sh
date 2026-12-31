@@ -209,6 +209,8 @@ if [[ -n "${STUB_ENV_FILE:-}" ]]; then
   lfs="false"
   rmeta="false"
   landing="true"
+  repo_allow="false"
+  repo_block="false"
   if [[ -f "$STUB_ENV_FILE" ]]; then
     grep -Eq '^[[:space:]]*ENABLE_AUTH_PASSTHROUGH=(true|1)$' "$STUB_ENV_FILE" && auth="true"
     grep -Eq '^[[:space:]]*ENABLE_PUSH=(true|1)$' "$STUB_ENV_FILE" && push="true"
@@ -218,9 +220,13 @@ if [[ -n "${STUB_ENV_FILE:-}" ]]; then
     grep -Eq '^[[:space:]]*ENABLE_LFS=(true|1)$' "$STUB_ENV_FILE" && lfs="true"
     grep -Eq '^[[:space:]]*ENABLE_RELEASE_METADATA=(true|1)$' "$STUB_ENV_FILE" && rmeta="true"
     grep -Eq '^[[:space:]]*ENABLE_LANDING_PAGE=(false|0)$' "$STUB_ENV_FILE" && landing="false"
+    allow_val="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?ALLOWED_REPOS=/{sub(/^[^=]*=/,""); v=$0} END{gsub(/[[:space:],"]/,"",v); print v}' "$STUB_ENV_FILE")"
+    block_val="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?BLOCKED_REPOS=/{sub(/^[^=]*=/,""); v=$0} END{gsub(/[[:space:],"]/,"",v); print v}' "$STUB_ENV_FILE")"
+    [[ -n "$allow_val" ]] && repo_allow="true"
+    [[ -n "$block_val" ]] && repo_block="true"
   fi
-  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","version":"v0.2.0","auth_passthrough":%s,"push_enabled":%s,"release_download_enabled":%s,"archive_download_enabled":%s,"raw_download_enabled":%s,"lfs_enabled":%s,"release_metadata_enabled":%s,"landing_page_enabled":%s}\n' \
-    "$auth" "$push" "$rel" "$arc" "$raw" "$lfs" "$rmeta" "$landing"
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","version":"v0.2.0","auth_passthrough":%s,"push_enabled":%s,"release_download_enabled":%s,"archive_download_enabled":%s,"raw_download_enabled":%s,"lfs_enabled":%s,"release_metadata_enabled":%s,"landing_page_enabled":%s,"repo_allowlist_enabled":%s,"repo_blocklist_enabled":%s}\n' \
+    "$auth" "$push" "$rel" "$arc" "$raw" "$lfs" "$rmeta" "$landing" "$repo_allow" "$repo_block"
 fi
 EOF
   chmod 0755 "${stubs}/journalctl"
@@ -372,6 +378,13 @@ test_help_output() {
   grep -q 'ops.sh feature list .*--skip-caddy-check' <<< "$out"
   grep -q 'ops.sh feature enable .*--site' <<< "$out"
   grep -q 'ops.sh feature disable .*--skip-caddy-check' <<< "$out"
+  grep -q 'ops.sh policy list ' <<< "$out"
+  grep -q 'ops.sh policy allow-add ' <<< "$out"
+  grep -q 'ops.sh policy allow-remove ' <<< "$out"
+  grep -q 'ops.sh policy allow-clear ' <<< "$out"
+  grep -q 'ops.sh policy block-add ' <<< "$out"
+  grep -q 'ops.sh policy block-remove ' <<< "$out"
+  grep -q 'ops.sh policy block-clear ' <<< "$out"
   grep -q -- '--base-url' <<< "$out"
   grep -q -- '--no-rollback' <<< "$out"
   grep -q -- '--with-ops' <<< "$out"
@@ -3038,6 +3051,421 @@ EOF
   grep -q '198\.51\.100\.10' <<< "$non_upgrade_out"
 }
 
+test_policy_list_defaults_and_values() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local envf="${dir}/gitrelay.env"
+
+  # Missing env file -> (empty) without creating the file
+  local out
+  out="$(run_ops "$dir" policy list --env-file "$envf")"
+  [[ ! -e "$envf" ]]
+  grep -q '^ALLOWED_REPOS=(empty)$' <<< "$out"
+  grep -q '^BLOCKED_REPOS=(empty)$' <<< "$out"
+
+  # Configured values normalized and deduplicated without mutating file
+  cat > "$envf" <<'EOF'
+# comment
+ALLOWED_REPOS=" My-Org/* , , GoLang/Go.git , my-org/* , dot-org/my.repo.GIT "
+BLOCKED_REPOS=MY-ORG/Huge-Assets.git
+EOF
+  local before
+  before="$(cat "$envf")"
+  out="$(run_ops "$dir" policy list --env-file "$envf")"
+  [[ "$(cat "$envf")" == "$before" ]]
+  grep -q '^ALLOWED_REPOS=my-org/\*,golang/go,dot-org/my\.repo$' <<< "$out"
+  grep -q '^BLOCKED_REPOS=my-org/huge-assets$' <<< "$out"
+
+  # Malformed rule shown as invalid without mutating file
+  cat > "$envf" <<'EOF'
+ALLOWED_REPOS=*/*
+BLOCKED_REPOS=
+EOF
+  out="$(run_ops "$dir" policy list --env-file "$envf")"
+  grep -q '^ALLOWED_REPOS=\*/\* (invalid: \*/\*)$' <<< "$out"
+  grep -q '^BLOCKED_REPOS=(empty)$' <<< "$out"
+}
+
+test_policy_allow_block_lifecycle_and_normalization() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local sc_log="${dir}/systemctl.log"
+  local j_log="${dir}/journal.log"
+
+  cat > "$envf" <<'EOF'
+# keep this comment
+LISTEN_ADDR=127.0.0.1:18080
+MAX_CONCURRENT=16
+EOF
+  chmod 0640 "$envf"
+
+  # 1. allow-add normalizes uppercase and strips optional .git suffix
+  local out
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    STUB_JOURNAL_LOG="$j_log" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "My-Org/*"
+  )"
+  grep -q '\[OK\] startup log verified: repo_allowlist_enabled=true repo_blocklist_enabled=false' <<< "$out"
+  grep -q '^added: my-org/\* to ALLOWED_REPOS ' <<< "$out"
+  grep -q '^# keep this comment$' "$envf"
+  grep -q '^MAX_CONCURRENT=16$' "$envf"
+  grep -q '^ALLOWED_REPOS=my-org/\*$' "$envf"
+  [[ "$(stat -c '%a' "$envf")" == "640" ]]
+  grep -q -- '--since ' "$j_log"
+
+  # 2. allow-add second rule with .GIT suffix
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "GoLang/Go.GIT"
+  )"
+  grep -q '^added: golang/go to ALLOWED_REPOS ' <<< "$out"
+  grep -q '^ALLOWED_REPOS=my-org/\*,golang/go$' "$envf"
+
+  # 3. block-add verifies both repo_allowlist_enabled=true and repo_blocklist_enabled=true
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy block-add --env-file "$envf" --bin "$bin" "MY-ORG/Huge-Assets.git"
+  )"
+  grep -q '\[OK\] startup log verified: repo_allowlist_enabled=true repo_blocklist_enabled=true' <<< "$out"
+  grep -q '^added: my-org/huge-assets to BLOCKED_REPOS ' <<< "$out"
+  grep -q '^BLOCKED_REPOS=my-org/huge-assets$' "$envf"
+
+  # 4. allow-remove matches normalized case/.git and keeps remaining rule
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy allow-remove --env-file "$envf" --bin "$bin" "GOLANG/go.git"
+  )"
+  grep -q '^removed: golang/go from ALLOWED_REPOS ' <<< "$out"
+  grep -q '^ALLOWED_REPOS=my-org/\*$' "$envf"
+
+  # 5. allow-remove last rule flips repo_allowlist_enabled to false
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy allow-remove --env-file "$envf" --bin "$bin" "my-org/*"
+  )"
+  grep -q '\[OK\] startup log verified: repo_allowlist_enabled=false repo_blocklist_enabled=true' <<< "$out"
+  grep -q '^removed: my-org/\* from ALLOWED_REPOS ' <<< "$out"
+  grep -q '^ALLOWED_REPOS=$' "$envf"
+
+  # 6. block-clear flips repo_blocklist_enabled to false
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy block-clear --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '\[OK\] startup log verified: repo_allowlist_enabled=false repo_blocklist_enabled=false' <<< "$out"
+  grep -q '^cleared: BLOCKED_REPOS ' <<< "$out"
+  grep -q '^BLOCKED_REPOS=$' "$envf"
+
+  # 7. allow-clear can recover from a malformed ALLOWED_REPOS entry
+  printf 'LISTEN_ADDR=127.0.0.1:18080\nALLOWED_REPOS=*/*\n' > "$envf"
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy allow-clear --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^cleared: ALLOWED_REPOS ' <<< "$out"
+  grep -q '^ALLOWED_REPOS=$' "$envf"
+}
+
+test_policy_idempotent_noop() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local sc_log="${dir}/systemctl.log"
+
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:18080
+ALLOWED_REPOS=my-org/*,golang/go
+EOF
+  local before
+  before="$(cat "$envf")"
+
+  # Adding existing rule (different case / .git) is a no-op
+  local out
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "GoLang/Go.git"
+  )"
+  grep -q '^unchanged: golang/go already in ALLOWED_REPOS ' <<< "$out"
+  [[ ! -e "$sc_log" ]]
+  [[ "$(cat "$envf")" == "$before" ]]
+
+  # Removing absent rule is a no-op
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy allow-remove --env-file "$envf" --bin "$bin" "other/repo"
+  )"
+  grep -q '^unchanged: other/repo not in ALLOWED_REPOS ' <<< "$out"
+  [[ ! -e "$sc_log" ]]
+
+  # Clearing already-empty BLOCKED_REPOS is a no-op
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy block-clear --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^unchanged: BLOCKED_REPOS already empty ' <<< "$out"
+  [[ ! -e "$sc_log" ]]
+  [[ "$(cat "$envf")" == "$before" ]]
+}
+
+test_policy_validation_rejects_malformed_rules() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local sc_log="${dir}/systemctl.log"
+
+  printf 'LISTEN_ADDR=127.0.0.1:18080\nALLOWED_REPOS=valid/repo\n' > "$envf"
+  local before
+  before="$(cat "$envf")"
+
+  local owner40="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  local repo101="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  local bad_rules=(
+    "*/*"
+    "*/repo"
+    "org-*/*"
+    "org/app-*"
+    "org/*-app"
+    "org/repo*"
+    "org"
+    "org/"
+    "/repo"
+    "org/repo/extra"
+    "https://github.com/org/repo"
+    "-badorg/*"
+    "-badorg/repo"
+    "bad_owner/repo"
+    "bad.owner/repo"
+    "org/.git"
+    "org/..git"
+    "org/...git"
+    "org/."
+    "org/.."
+    "org/repo.git.git"
+    "org/*.git"
+    "org/repo?foo=1"
+    "org/repo#frag"
+    "org /repo"
+    "org/ repo"
+    "valid/repo,other/repo"
+    "${owner40}/repo"
+    "org/${repo101}"
+    "org/${repo101}.git"
+    ""
+    "   "
+  )
+
+  local rule err_out
+  for rule in "${bad_rules[@]}"; do
+    if err_out="$(
+      STUB_ENV_FILE="$envf" \
+      STUB_SYSTEMCTL_LOG="$sc_log" \
+      run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" -- "$rule" 2>&1
+    )"; then
+      echo "expected malformed rule '${rule}' to fail" >&2
+      return 1
+    fi
+    grep -q 'invalid repository rule' <<< "$err_out"
+  done
+
+  [[ ! -e "$sc_log" ]]
+  [[ "$(cat "$envf")" == "$before" ]]
+
+  # Boundary lengths (39-char owner, 100-char repo with .git) succeed
+  local owner39="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  local repo100="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  local ok_out
+  ok_out="$(
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy block-add --env-file "$envf" --bin "$bin" "${owner39}/${repo100}.git"
+  )"
+  grep -q "^added: ${owner39}/${repo100} to BLOCKED_REPOS " <<< "$ok_out"
+}
+
+test_policy_lock_no_caddy_and_flag_validation() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local flock_stub="${dir}/stubs/flock"
+  local flock_log="${dir}/flock.log"
+  local bad_caddy="${dir}/stubs/caddy-fail"
+
+  make_stub_flock "$flock_stub"
+  cat > "$bad_caddy" <<'EOF'
+#!/usr/bin/env bash
+echo "caddy must not be called by policy" >&2
+exit 99
+EOF
+  chmod 0755 "$bad_caddy"
+
+  printf 'LISTEN_ADDR=127.0.0.1:18080\n' > "$envf"
+
+  # Succeeds under flock without ever invoking Caddy even if Caddyfile is missing
+  local out
+  out="$(
+    FLOCK_BIN="$flock_stub" \
+    STUB_FLOCK_LOG="$flock_log" \
+    CADDY_BIN="$bad_caddy" \
+    CADDYFILE="${dir}/missing-Caddyfile" \
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "my-org/*"
+  )"
+  grep -q '^added: my-org/\* to ALLOWED_REPOS ' <<< "$out"
+  grep -q '^-w 30 9$' "$flock_log"
+
+  # Lock timeout fails cleanly without mutating env file
+  local before
+  before="$(cat "$envf")"
+  local err_out
+  if err_out="$(
+    FLOCK_BIN="$flock_stub" \
+    STUB_FLOCK_FAIL=1 \
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy block-add --env-file "$envf" --bin "$bin" "bad-org/*" 2>&1
+  )"; then
+    echo "expected policy block-add to fail on flock timeout" >&2
+    return 1
+  fi
+  grep -q 'timed out waiting for lock' <<< "$err_out"
+  [[ "$(cat "$envf")" == "$before" ]]
+
+  # Unsupported flags rejected on policy
+  if err_out="$(run_ops "$dir" policy list --env-file "$envf" --skip-caddy-check 2>&1)"; then
+    echo "expected --skip-caddy-check to be rejected on policy" >&2
+    return 1
+  fi
+  grep -q -- '--skip-caddy-check is only valid with status or feature' <<< "$err_out"
+
+  if err_out="$(run_ops "$dir" policy allow-clear --env-file "$envf" --restart 2>&1)"; then
+    echo "expected --restart to be rejected on policy" >&2
+    return 1
+  fi
+  grep -q -- '--restart is not valid with policy' <<< "$err_out"
+}
+
+test_policy_rollback_on_restart_healthcheck_and_log_mismatch() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+
+  # 1. Existing env file rolled back on healthcheck failure
+  printf 'LISTEN_ADDR=127.0.0.1:18080\nALLOWED_REPOS=existing/repo\n' > "$envf"
+  local before
+  before="$(cat "$envf")"
+  local bad_bin="${dir}/bin/gitrelay-fail"
+  make_stub_gitrelay "$bad_bin" "v0.2.0" "fail"
+  local err_out
+  if err_out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bad_bin" "new-org/*" 2>&1
+  )"; then
+    echo "expected policy allow-add to fail when healthcheck fails" >&2
+    return 1
+  fi
+  grep -q 'policy change failed; rolling back' <<< "$err_out"
+  [[ "$(cat "$envf")" == "$before" ]]
+
+  # 2. Existing env file rolled back on startup log policy mismatch
+  local bad_journal="${dir}/bad-journal.log"
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:18080","repo_allowlist_enabled":true,"repo_blocklist_enabled":false}\n' > "$bad_journal"
+  if err_out="$(
+    STUB_JOURNAL_FILE="$bad_journal" \
+    run_ops "$dir" policy block-add --env-file "$envf" --bin "$bin" "blocked-org/*" 2>&1
+  )"; then
+    echo "expected policy block-add to fail on startup log mismatch" >&2
+    return 1
+  fi
+  grep -q 'startup log policy flags do not match expected state: repo_blocklist_enabled(expected=true)' <<< "$err_out"
+  grep -q 'rolled back .* and gitrelay is healthy' <<< "$err_out"
+  [[ "$(cat "$envf")" == "$before" ]]
+
+  # 3. Newly created env file is removed on rollback when restart fails
+  local new_env="${dir}/created.env"
+  if err_out="$(
+    STUB_SYSTEMCTL_RESTART_FAIL=1 \
+    run_ops "$dir" policy allow-add --env-file "$new_env" --bin "$bin" "new-org/*" 2>&1
+  )"; then
+    echo "expected policy allow-add to fail when systemctl restart fails" >&2
+    return 1
+  fi
+  grep -q 'policy change failed; rolling back' <<< "$err_out"
+  [[ ! -e "$new_env" ]]
+}
+
+test_status_reports_repo_policy_and_rejected_metric() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl-metrics"
+  local metrics_file="${dir}/metrics.txt"
+
+  cat > "$curl_stub" <<EOF
+#!/usr/bin/env bash
+cat "${metrics_file}"
+EOF
+  chmod 0755 "$curl_stub"
+
+  cat > "$metrics_file" <<'EOF'
+# TYPE gitrelay_requests_total counter
+gitrelay_requests_total 42
+# TYPE gitrelay_active_requests gauge
+gitrelay_active_requests 1
+# TYPE gitrelay_upstream_errors_total counter
+gitrelay_upstream_errors_total 0
+# TYPE gitrelay_rejected_repo_policy_total counter
+gitrelay_rejected_repo_policy_total 7
+# TYPE gitrelay_uptime_seconds gauge
+gitrelay_uptime_seconds 120
+EOF
+
+  # 1. Configured valid allowlist and blocklist + rejected_repo_policy metric
+  cat > "$envf" <<'EOF'
+ALLOWED_REPOS=My-Org/*,GoLang/Go.git
+BLOCKED_REPOS=My-Org/Huge.git
+EOF
+  local out
+  out="$(
+    CURL_BIN="$curl_stub" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\*,golang/go block=my-org/huge$' <<< "$out"
+  grep -q '\[OK\] metrics (http://127\.0\.0\.1:8080/metrics): requests=42 active=1 upstream_errors=0 uptime_s=120 rejected_repo_policy=7' <<< "$out"
+
+  # 2. Empty policy
+  printf 'LISTEN_ADDR=127.0.0.1:8080\n' > "$envf"
+  out="$(
+    CURL_BIN="$curl_stub" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty)$' <<< "$out"
+
+  # 3. Malformed policy emits [WARN]
+  printf 'ALLOWED_REPOS=*/*\nBLOCKED_REPOS=good/repo\n' > "$envf"
+  out="$(
+    CURL_BIN="$curl_stub" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[WARN\] repo_policy: allow=invalid block=good/repo (invalid rule in ALLOWED_REPOS: \*/\*)$' <<< "$out"
+}
+
 test_status_metrics_bypasses_proxy_env() {
   local dir="$1"
   setup_stub_env "$dir" "v0.2.0" "pass"
@@ -3120,5 +3548,12 @@ run_test "wait_for_gitrelay_healthy continues polling on systemd activating stat
 run_test "upgrade latest resolves /releases/latest/download and preserves --base-url and explicit tags" test_upgrade_latest_alias_and_base_url
 run_test "upgrade applies default and custom curl timeouts and rejects invalid values before curl" test_upgrade_curl_timeouts_default_custom_and_validation
 run_test "status passes --noproxy '*' on loopback metrics curl probes with proxy env vars set" test_status_metrics_bypasses_proxy_env
+run_test "policy list prints empty defaults, normalized values, and invalid markers without mutating env" test_policy_list_defaults_and_values
+run_test "policy allow/block add, remove, clear lifecycle normalizes rules and verifies startup logs" test_policy_allow_block_lifecycle_and_normalization
+run_test "policy add/remove/clear are idempotent no-ops when state is unchanged" test_policy_idempotent_noop
+run_test "policy rejects malformed repository rules before touching env file or restarting" test_policy_validation_rejects_malformed_rules
+run_test "policy honors FLOCK_BIN, skips Caddy checks, and rejects unsupported flags" test_policy_lock_no_caddy_and_flag_validation
+run_test "policy rolls back env file on restart, healthcheck, or startup log mismatch" test_policy_rollback_on_restart_healthcheck_and_log_mismatch
+run_test "status reports repo_policy state/warnings and rejected_repo_policy metric" test_status_reports_repo_policy_and_rejected_metric
 
 finish_tests

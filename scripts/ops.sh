@@ -69,10 +69,18 @@ usage:
   ops.sh feature list [--env-file PATH] [--skip-caddy-check]
   ops.sh feature enable [--env-file PATH] [--bin PATH] [--caddyfile PATH] [--site DOMAIN] [--push-max-bytes BYTES] [--with-auth-passthrough] [--skip-caddy-check] <NAME>
   ops.sh feature disable [--env-file PATH] [--bin PATH] [--skip-caddy-check] <NAME>
+  ops.sh policy list [--env-file PATH]
+  ops.sh policy allow-add [--env-file PATH] [--bin PATH] <RULE>
+  ops.sh policy allow-remove [--env-file PATH] [--bin PATH] <RULE>
+  ops.sh policy allow-clear [--env-file PATH] [--bin PATH]
+  ops.sh policy block-add [--env-file PATH] [--bin PATH] <RULE>
+  ops.sh policy block-remove [--env-file PATH] [--bin PATH] <RULE>
+  ops.sh policy block-clear [--env-file PATH] [--bin PATH]
 
 Manage Caddy allowlist IPs, inspect runtime health, upgrade/rollback gitrelay binaries,
-and toggle optional gitrelay features.
+toggle optional gitrelay features, and manage repository access policies.
 Upgrade <VERSION> accepts a release tag (e.g. v0.2.2, nightly) or 'latest'.
+Policy <RULE> accepts 'owner/repo' or 'owner/*' (case-insensitive; optional trailing '.git' stripped).
 
 Feature names:
 EOF
@@ -204,6 +212,67 @@ readonly AWK_ENV_HELPERS='
     out["key"] = substr(line, 1, eq - 1)
     out["val"] = strip_quotes(substr(line, eq + 1))
     return 1
+  }
+'
+
+readonly AWK_REPO_POLICY_HELPERS='
+  function trim_ws(s) {
+    sub(/^[ \t\r\n]+/, "", s)
+    sub(/[ \t\r\n]+$/, "", s)
+    return s
+  }
+  function is_valid_repo_owner(s) {
+    if (length(s) < 1 || length(s) > 39) return 0
+    return (s ~ /^[a-z0-9][a-z0-9-]*$/)
+  }
+  function is_valid_repo_name(s) {
+    if (length(s) < 1 || length(s) > 100) return 0
+    return (s ~ /^[a-z0-9._-]+$/)
+  }
+  function normalize_repo_rule(raw,    entry, slash, owner, repo) {
+    entry = trim_ws(raw)
+    if (entry == "") return ""
+    slash = index(entry, "/")
+    if (slash <= 1) return ""
+    owner = tolower(substr(entry, 1, slash - 1))
+    repo = tolower(substr(entry, slash + 1))
+    if (index(repo, "/") > 0) return ""
+    if (!is_valid_repo_owner(owner)) return ""
+    if (repo == "*") return owner "/*"
+    if (length(repo) >= 4 && substr(repo, length(repo) - 3) == ".git") {
+      repo = substr(repo, 1, length(repo) - 4)
+    }
+    if (!is_valid_repo_name(repo) || repo == "." || repo == "..") return ""
+    if (length(repo) >= 4 && substr(repo, length(repo) - 3) == ".git") return ""
+    return owner "/" repo
+  }
+  function parse_repo_rule_list(raw, out_rules, out_err,    parts, n, i, seg, norm, seen, cnt) {
+    delete out_rules
+    out_err["bad"] = ""
+    cnt = 0
+    n = split(raw, parts, ",")
+    for (i = 1; i <= n; i++) {
+      seg = trim_ws(parts[i])
+      if (seg == "") continue
+      norm = normalize_repo_rule(seg)
+      if (norm == "") {
+        out_err["bad"] = seg
+        return -1
+      }
+      if (!(norm in seen)) {
+        seen[norm] = 1
+        cnt++
+        out_rules[cnt] = norm
+      }
+    }
+    return cnt
+  }
+  function join_repo_rules(rules, cnt,    i, out) {
+    out = ""
+    for (i = 1; i <= cnt; i++) {
+      out = (out == "" ? rules[i] : out "," rules[i])
+    }
+    return out
   }
 '
 
@@ -891,6 +960,111 @@ resolve_feature_flags() {
   printf '%s\t%s\t%s\n' "$status" "$summary" "$reasons"
 }
 
+read_env_repo_policy_raw() {
+  local file="$1"
+  if [[ ! -f "$file" ]]; then
+    printf 'ALLOWED_REPOS=\n'
+    printf 'BLOCKED_REPOS=\n'
+    return 0
+  fi
+  LC_ALL=C awk "${AWK_ENV_HELPERS}"'
+    BEGIN {
+      allow_raw = ""
+      block_raw = ""
+    }
+    {
+      if (!parse_env_kv($0, kv)) next
+      if (kv["key"] == "ALLOWED_REPOS") {
+        allow_raw = kv["val"]
+      } else if (kv["key"] == "BLOCKED_REPOS") {
+        block_raw = kv["val"]
+      }
+    }
+    END {
+      printf "ALLOWED_REPOS=%s\n", allow_raw
+      printf "BLOCKED_REPOS=%s\n", block_raw
+    }
+  ' "$file"
+}
+
+ENV_ALLOW_REPOS_RAW=""
+ENV_BLOCK_REPOS_RAW=""
+
+load_env_repo_policy_raw() {
+  local file="$1"
+  local lines
+  lines="$(read_env_repo_policy_raw "$file")"
+  ENV_ALLOW_REPOS_RAW=""
+  ENV_BLOCK_REPOS_RAW=""
+  local line key val
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    if [[ "$key" == "ALLOWED_REPOS" ]]; then
+      ENV_ALLOW_REPOS_RAW="$val"
+    elif [[ "$key" == "BLOCKED_REPOS" ]]; then
+      ENV_BLOCK_REPOS_RAW="$val"
+    fi
+  done <<< "$lines"
+}
+
+validate_and_normalize_repo_rule() {
+  local raw_rule="$1"
+  LC_ALL=C REPO_RULE="$raw_rule" awk "${AWK_REPO_POLICY_HELPERS}"'
+    BEGIN {
+      raw = ENVIRON["REPO_RULE"]
+      if (index(raw, ",") > 0) exit 1
+      norm = normalize_repo_rule(raw)
+      if (norm == "") exit 1
+      printf "%s", norm
+    }
+  '
+}
+
+parse_repo_policy_list_csv() {
+  local raw_list="$1"
+  LC_ALL=C REPO_RAW_LIST="$raw_list" awk "${AWK_REPO_POLICY_HELPERS}"'
+    BEGIN {
+      cnt = parse_repo_rule_list(ENVIRON["REPO_RAW_LIST"], rules, err)
+      if (cnt < 0) {
+        printf "invalid\t%s\n", err["bad"]
+        exit 0
+      }
+      printf "ok\t%s\n", join_repo_rules(rules, cnt)
+    }
+  '
+}
+
+resolve_repo_policy() {
+  load_env_repo_policy_raw "$ENV_FILE"
+  local allow_parsed block_parsed allow_st allow_val block_st block_val
+  allow_parsed="$(parse_repo_policy_list_csv "$ENV_ALLOW_REPOS_RAW")"
+  block_parsed="$(parse_repo_policy_list_csv "$ENV_BLOCK_REPOS_RAW")"
+  IFS=$'\t' read -r allow_st allow_val <<< "$allow_parsed"
+  IFS=$'\t' read -r block_st block_val <<< "$block_parsed"
+
+  local status="ok"
+  local reasons=""
+  local allow_disp block_disp
+  if [[ "$allow_st" == "ok" ]]; then
+    allow_disp="${allow_val:-(empty)}"
+  else
+    status="warn"
+    allow_disp="invalid"
+    reasons="${reasons:+${reasons}; }invalid rule in ALLOWED_REPOS: ${allow_val}"
+  fi
+  if [[ "$block_st" == "ok" ]]; then
+    block_disp="${block_val:-(empty)}"
+  else
+    status="warn"
+    block_disp="invalid"
+    reasons="${reasons:+${reasons}; }invalid rule in BLOCKED_REPOS: ${block_val}"
+  fi
+
+  printf '%s\tallow=%s block=%s\t%s\n' "$status" "$allow_disp" "$block_disp" "$reasons"
+}
+
 validate_loopback_listen_addr() {
   local addr="$1"
   if [[ -z "$addr" ]] || [[ "$addr" =~ [[:space:]] ]]; then
@@ -1018,6 +1192,16 @@ cmd_status() {
       printf '[WARN] features: %s (%s)\n' "$feat_summary" "$feat_reason"
       warn_count=$((warn_count + 1))
     fi
+
+    local policy_line policy_status policy_summary policy_reason
+    policy_line="$(resolve_repo_policy)"
+    IFS=$'\t' read -r policy_status policy_summary policy_reason <<< "$policy_line"
+    if [[ "$policy_status" == "ok" ]]; then
+      printf '[OK] repo_policy: %s\n' "$policy_summary"
+    else
+      printf '[WARN] repo_policy: %s (%s)\n' "$policy_summary" "$policy_reason"
+      warn_count=$((warn_count + 1))
+    fi
   fi
 
   if [[ "$listen_valid" == true ]] && ! validate_loopback_listen_addr "$listen_addr"; then
@@ -1064,6 +1248,7 @@ cmd_status() {
         /^gitrelay_lfs_batch_total[ \t]+/         && NF == 2 && $2 ~ /^[0-9]+$/ { lfsb = $2; has_lfsb = 1 }
         /^gitrelay_lfs_downloads_total[ \t]+/     && NF == 2 && $2 ~ /^[0-9]+$/ { lfsdl = $2; has_lfsdl = 1 }
         /^gitrelay_release_metadata_requests_total[ \t]+/ && NF == 2 && $2 ~ /^[0-9]+$/ { rmeta = $2; has_rmeta = 1 }
+        /^gitrelay_rejected_repo_policy_total[ \t]+/ && NF == 2 && $2 ~ /^[0-9]+$/ { rpol = $2; has_rpol = 1 }
         END {
           if (!has_req || !has_act || !has_uerr || !has_up) exit 1
           out = sprintf("requests=%s active=%s upstream_errors=%s uptime_s=%s", req, act, uerr, up)
@@ -1074,6 +1259,7 @@ cmd_status() {
           if (has_lfsb) out = out sprintf(" lfs_batch=%s", lfsb)
           if (has_lfsdl) out = out sprintf(" lfs_downloads=%s", lfsdl)
           if (has_rmeta) out = out sprintf(" release_metadata=%s", rmeta)
+          if (has_rpol) out = out sprintf(" rejected_repo_policy=%s", rpol)
           printf "%s", out
         }
       ' <<< "$metrics_body")"; then
@@ -2671,6 +2857,302 @@ cmd_feature_modify() {
   return 0
 }
 
+verify_startup_log_policy_flags() {
+  local since_ts="$1"
+  local exp_allowlist="$2"
+  local exp_blocklist="$3"
+
+  if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
+    printf '[WARN] journalctl command not found; skipped startup log verification\n'
+    return 0
+  fi
+
+  local j_args=(-u gitrelay -n 50 --no-pager -o cat)
+  if [[ -n "$since_ts" ]]; then
+    j_args+=(--since "$since_ts")
+  fi
+
+  local j_out=""
+  local started_line=""
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if ! j_out="$("$JOURNALCTL_CMD" "${j_args[@]}" 2>/dev/null)"; then
+      printf '[WARN] failed to read journalctl; skipped startup log verification\n'
+      return 0
+    fi
+    started_line="$(grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true)"
+    if [[ -n "$started_line" ]]; then
+      break
+    fi
+    if (( attempt < 5 )) && [[ "$HC_INTERVAL" != "0" ]]; then
+      sleep 0.2
+    fi
+  done
+
+  if [[ -z "$started_line" ]]; then
+    printf '[WARN] no "service started" entry found in recent journalctl output\n'
+    return 0
+  fi
+
+  local mismatches=""
+  if [[ "$started_line" != *"\"repo_allowlist_enabled\":${exp_allowlist}"* ]]; then
+    mismatches="${mismatches} repo_allowlist_enabled(expected=${exp_allowlist})"
+  fi
+  if [[ "$started_line" != *"\"repo_blocklist_enabled\":${exp_blocklist}"* ]]; then
+    mismatches="${mismatches} repo_blocklist_enabled(expected=${exp_blocklist})"
+  fi
+
+  if [[ -n "$mismatches" ]]; then
+    echo "error: startup log policy flags do not match expected state:${mismatches}" >&2
+    return 1
+  fi
+
+  printf '[OK] startup log verified: repo_allowlist_enabled=%s repo_blocklist_enabled=%s\n' "$exp_allowlist" "$exp_blocklist"
+  return 0
+}
+
+cmd_policy_list() {
+  if [[ -e "$ENV_FILE" && ! -r "$ENV_FILE" ]]; then
+    echo "error: env file not readable: ${ENV_FILE}" >&2
+    return 1
+  fi
+
+  load_env_repo_policy_raw "$ENV_FILE"
+
+  local allow_parsed block_parsed allow_st allow_val block_st block_val
+  allow_parsed="$(parse_repo_policy_list_csv "$ENV_ALLOW_REPOS_RAW")"
+  block_parsed="$(parse_repo_policy_list_csv "$ENV_BLOCK_REPOS_RAW")"
+  IFS=$'\t' read -r allow_st allow_val <<< "$allow_parsed"
+  IFS=$'\t' read -r block_st block_val <<< "$block_parsed"
+
+  if [[ "$allow_st" == "ok" ]]; then
+    printf 'ALLOWED_REPOS=%s\n' "${allow_val:-(empty)}"
+  else
+    printf 'ALLOWED_REPOS=%s (invalid: %s)\n' "$ENV_ALLOW_REPOS_RAW" "$allow_val"
+  fi
+  if [[ "$block_st" == "ok" ]]; then
+    printf 'BLOCKED_REPOS=%s\n' "${block_val:-(empty)}"
+  else
+    printf 'BLOCKED_REPOS=%s (invalid: %s)\n' "$ENV_BLOCK_REPOS_RAW" "$block_val"
+  fi
+  return 0
+}
+
+cmd_policy_modify() {
+  local list_kind="$1"   # allow | block
+  local action="$2"      # add | remove | clear
+  local raw_rule="${3:-}"
+
+  local target_key="ALLOWED_REPOS"
+  if [[ "$list_kind" == "block" ]]; then
+    target_key="BLOCKED_REPOS"
+  fi
+
+  local norm_rule=""
+  if [[ "$action" == "add" || "$action" == "remove" ]]; then
+    if ! norm_rule="$(validate_and_normalize_repo_rule "$raw_rule")"; then
+      echo "error: invalid repository rule '${raw_rule}': expected owner/repo or owner/*" >&2
+      return 1
+    fi
+  fi
+
+  local listen_addr
+  if ! listen_addr="$(resolve_validated_listen_addr)"; then
+    return 1
+  fi
+
+  local env_dir
+  env_dir="$(dirname "$ENV_FILE")"
+  mkdir -p "$env_dir"
+
+  if [[ -e "$ENV_FILE" && ( ! -r "$ENV_FILE" || ! -w "$ENV_FILE" ) ]]; then
+    echo "error: env file must be readable and writable: ${ENV_FILE}" >&2
+    return 1
+  fi
+
+  local tmp_env=""
+  local src_empty=""
+  local backup_env=""
+  cleanup_policy() {
+    rm -f "$tmp_env" "$src_empty" "$backup_env"
+    release_ops_lock
+    trap - RETURN
+  }
+  trap cleanup_policy RETURN
+
+  if ! acquire_ops_lock "${ENV_FILE}.ops.lock"; then
+    return 1
+  fi
+
+  load_env_repo_policy_raw "$ENV_FILE"
+
+  local target_raw other_raw
+  if [[ "$list_kind" == "allow" ]]; then
+    target_raw="$ENV_ALLOW_REPOS_RAW"
+    other_raw="$ENV_BLOCK_REPOS_RAW"
+  else
+    target_raw="$ENV_BLOCK_REPOS_RAW"
+    other_raw="$ENV_ALLOW_REPOS_RAW"
+  fi
+
+  local target_parsed target_st target_val
+  target_parsed="$(parse_repo_policy_list_csv "$target_raw")"
+  IFS=$'\t' read -r target_st target_val <<< "$target_parsed"
+
+  local new_val=""
+  local changed=false
+  if [[ "$action" == "clear" ]]; then
+    if [[ "$target_st" == "ok" && -z "$target_val" ]]; then
+      printf 'unchanged: %s already empty (%s)\n' "$target_key" "$ENV_FILE"
+      return 0
+    fi
+    new_val=""
+    changed=true
+  else
+    if [[ "$target_st" != "ok" ]]; then
+      echo "error: ${target_key} in ${ENV_FILE} contains invalid rule '${target_val}'; fix it or run 'ops.sh policy ${list_kind}-clear' first" >&2
+      return 1
+    fi
+    local mod_res mod_flag
+    mod_res="$(LC_ALL=C REPO_LIST="$target_val" REPO_RULE="$norm_rule" REPO_ACTION="$action" awk '
+      BEGIN {
+        n = split(ENVIRON["REPO_LIST"], parts, ",")
+        rule = ENVIRON["REPO_RULE"]
+        act = ENVIRON["REPO_ACTION"]
+        found = 0
+        cnt = 0
+        for (i = 1; i <= n; i++) {
+          if (parts[i] == "") continue
+          if (parts[i] == rule) {
+            found = 1
+            if (act == "remove") continue
+          }
+          cnt++
+          out[cnt] = parts[i]
+        }
+        if (act == "add") {
+          if (found) {
+            printf "unchanged\t%s\n", ENVIRON["REPO_LIST"]
+            exit 0
+          }
+          cnt++
+          out[cnt] = rule
+        } else if (act == "remove") {
+          if (!found) {
+            printf "unchanged\t%s\n", ENVIRON["REPO_LIST"]
+            exit 0
+          }
+        }
+        joined = ""
+        for (i = 1; i <= cnt; i++) {
+          joined = (joined == "" ? out[i] : joined "," out[i])
+        }
+        printf "changed\t%s\n", joined
+      }
+    ')"
+    IFS=$'\t' read -r mod_flag new_val <<< "$mod_res"
+    if [[ "$mod_flag" == "unchanged" ]]; then
+      if [[ "$action" == "add" ]]; then
+        printf 'unchanged: %s already in %s (%s)\n' "$norm_rule" "$target_key" "$ENV_FILE"
+      else
+        printf 'unchanged: %s not in %s (%s)\n' "$norm_rule" "$target_key" "$ENV_FILE"
+      fi
+      return 0
+    fi
+    changed=true
+  fi
+
+  if [[ "$changed" != true ]]; then
+    return 0
+  fi
+
+  local other_parsed other_st other_val
+  other_parsed="$(parse_repo_policy_list_csv "$other_raw")"
+  IFS=$'\t' read -r other_st other_val <<< "$other_parsed"
+
+  local target_enabled="false"
+  if [[ -n "$new_val" ]]; then
+    target_enabled="true"
+  fi
+  local other_enabled="false"
+  if [[ "$other_st" == "ok" && -n "$other_val" ]]; then
+    other_enabled="true"
+  fi
+
+  local exp_allowlist="$other_enabled"
+  local exp_blocklist="$target_enabled"
+  if [[ "$list_kind" == "allow" ]]; then
+    exp_allowlist="$target_enabled"
+    exp_blocklist="$other_enabled"
+  fi
+
+  local kv_spec="${target_key}=${new_val}"
+
+  local had_env_file=false
+  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
+  if [[ -f "$ENV_FILE" ]]; then
+    had_env_file=true
+    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")"
+    cp -p "$ENV_FILE" "$backup_env"
+    chown --reference="$ENV_FILE" "$backup_env" 2>/dev/null || true
+    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
+    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
+    chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
+  else
+    src_empty="$(mktemp)"
+    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env"
+    chmod 0644 "$tmp_env"
+  fi
+
+  mv -f "$tmp_env" "$ENV_FILE"
+  tmp_env=""
+
+  local restart_since
+  restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+  local policy_ok=true
+  if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
+    policy_ok=false
+  elif ! verify_startup_log_policy_flags "$restart_since" "$exp_allowlist" "$exp_blocklist"; then
+    policy_ok=false
+  fi
+
+  if [[ "$policy_ok" == false ]]; then
+    echo "warn: policy change failed; rolling back ${ENV_FILE}" >&2
+    local restored=false
+    if [[ "$had_env_file" == true ]]; then
+      if mv -f "$backup_env" "$ENV_FILE"; then
+        backup_env=""
+        restored=true
+      fi
+    else
+      if rm -f "$ENV_FILE"; then
+        restored=true
+      fi
+    fi
+    if [[ "$restored" == true ]] \
+      && restart_gitrelay_and_wait "$listen_addr"; then
+      echo "warn: rolled back ${ENV_FILE} and gitrelay is healthy" >&2
+    else
+      echo "error: failed to roll back ${ENV_FILE} and recover gitrelay; manual intervention required" >&2
+    fi
+    return 1
+  fi
+
+  case "$action" in
+    add)
+      printf 'added: %s to %s (%s)\n' "$norm_rule" "$target_key" "$ENV_FILE"
+      ;;
+    remove)
+      printf 'removed: %s from %s (%s)\n' "$norm_rule" "$target_key" "$ENV_FILE"
+      ;;
+    clear)
+      printf 'cleared: %s (%s)\n' "$target_key" "$ENV_FILE"
+      ;;
+  esac
+  return 0
+}
+
 if (( $# == 0 )); then
   usage
   exit 1
@@ -2681,7 +3163,7 @@ case "$1" in
     usage
     exit 0
     ;;
-  allow-list|allow-add|allow-remove|status|upgrade|rollback|feature)
+  allow-list|allow-add|allow-remove|status|upgrade|rollback|feature|policy)
     subcmd="$1"
     shift
     ;;
@@ -2807,6 +3289,14 @@ while (( $# > 0 )); do
     -h|--help)
       usage
       exit 0
+      ;;
+    --)
+      shift
+      while (( $# > 0 )); do
+        positional+=("$1")
+        shift
+      done
+      break
       ;;
     -*)
       echo "error: unknown option '$1'" >&2
@@ -2965,6 +3455,47 @@ case "$subcmd" in
         ;;
       *)
         echo "error: unknown feature action '${feature_action}' (expected: list, enable, disable)" >&2
+        usage
+        exit 1
+        ;;
+    esac
+    ;;
+  policy)
+    reject_upgrade_feature_flags
+    if [[ "$do_restart" == true ]]; then
+      echo "error: --restart is not valid with policy" >&2
+      exit 1
+    fi
+    if (( ${#positional[@]} < 1 )); then
+      echo "error: policy requires a subcommand (list, allow-add, allow-remove, allow-clear, block-add, block-remove, block-clear)" >&2
+      usage
+      exit 1
+    fi
+    policy_action="${positional[0]}"
+    case "$policy_action" in
+      list)
+        if (( ${#positional[@]} != 1 )); then
+          echo "error: policy list takes no extra arguments" >&2
+          exit 1
+        fi
+        cmd_policy_list
+        ;;
+      allow-add|allow-remove|block-add|block-remove)
+        if (( ${#positional[@]} != 2 )); then
+          echo "error: policy ${policy_action} requires exactly one <RULE> argument" >&2
+          exit 1
+        fi
+        cmd_policy_modify "${policy_action%%-*}" "${policy_action#*-}" "${positional[1]}"
+        ;;
+      allow-clear|block-clear)
+        if (( ${#positional[@]} != 1 )); then
+          echo "error: policy ${policy_action} takes no extra arguments" >&2
+          exit 1
+        fi
+        cmd_policy_modify "${policy_action%%-*}" "clear" ""
+        ;;
+      *)
+        echo "error: unknown policy action '${policy_action}' (expected: list, allow-add, allow-remove, allow-clear, block-add, block-remove, block-clear)" >&2
         usage
         exit 1
         ;;
