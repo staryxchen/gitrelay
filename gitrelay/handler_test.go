@@ -3404,13 +3404,18 @@ func TestLandingPage(t *testing.T) {
 			"release_metadata: disabled",
 			"repo_allowlist: disabled",
 			"repo_blocklist: disabled",
-			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
-			"git_clone: git clone https://relay.example.com/https://github.com/OWNER/REPO.git",
+			"git_smart_http: https://relay.example.com/https://github.com/<owner>/<repo>.git",
+			"git_clone: git clone https://relay.example.com/https://github.com/<owner>/<repo>.git",
 			`git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
-			"GitHub web pages",
+			"  - GitHub web pages (HTML)\n",
+			"  - Private repository authentication (Authorization passthrough disabled)\n",
+			"  - git push (git-receive-pack)\n",
+			"  - Public release asset downloads\n",
+			"  - Archive downloads\n",
 			"  - raw.githubusercontent.com\n",
 			"  - Git LFS downloads, uploads, and non-GitHub LFS servers\n",
 			"  - api.github.com\n",
+			"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts\n",
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("landing page body missing %q:\n%s", want, body)
@@ -3421,12 +3426,16 @@ func TestLandingPage(t *testing.T) {
 			"<script",
 			"<style",
 			"internal-secret.corp",
+			"https://<relay>/",
+			"OWNER/REPO",
 			"curl ",
 			"releases/download/",
 			"releases/latest/download/",
 			"/archive/",
 			"/info/lfs/objects/batch",
 			"api.github.com/repos/",
+			"Private repository release assets",
+			"403 repository not allowed",
 		} {
 			if strings.Contains(strings.ToLower(body), strings.ToLower(forbidden)) {
 				t.Errorf("landing page body unexpectedly contains %q:\n%s", forbidden, body)
@@ -3475,123 +3484,283 @@ func TestLandingPage(t *testing.T) {
 			"release_metadata: enabled",
 			"repo_allowlist: enabled",
 			"repo_blocklist: enabled",
-			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
-			"release_download: https://<relay>/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
-			"release_latest: https://<relay>/https://github.com/<owner>/<repo>/releases/latest/download/<asset>",
-			"archive_download: https://<relay>/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)",
-			"raw_download: https://<relay>/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
-			"raw_github: https://<relay>/https://github.com/<owner>/<repo>/raw/<ref>/<path>",
-			"lfs_batch: POST https://<relay>/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)",
-			"release_metadata_list: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases[?per_page=<n>&page=<n>]",
-			"release_metadata_latest: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/latest",
-			"release_metadata_tag: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/tags/<tag>",
-			"release_metadata_id: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/<id>",
-			"release_metadata_tags: https://<relay>/https://api.github.com/repos/<owner>/<repo>/tags[?per_page=<n>&page=<n>]",
+			"git_smart_http: https://relay.example.com/https://github.com/<owner>/<repo>.git",
+			"release_download: https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
+			"release_latest: https://relay.example.com/https://github.com/<owner>/<repo>/releases/latest/download/<asset>",
+			"archive_download: https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)",
+			"raw_download: https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
+			"raw_github: https://relay.example.com/https://github.com/<owner>/<repo>/raw/<ref>/<path>",
+			"lfs_batch: POST https://relay.example.com/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)",
+			"release_metadata_list: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases[?per_page=<n>&page=<n>]",
+			"release_metadata_latest: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest",
+			"release_metadata_tag: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/tags/<tag>",
+			"release_metadata_id: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/<id>",
+			"release_metadata_tags: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/tags[?per_page=<n>&page=<n>]",
+			"git_clone: git clone https://relay.example.com/https://github.com/<owner>/<repo>.git",
+			`git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
+			"release_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
+			"archive_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz",
+			"raw_download: curl -fsSL https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
+			"release_metadata: curl -fsSL https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest",
 			"  - Git LFS uploads and non-GitHub LFS servers\n",
 			"  - api.github.com endpoints outside the five read-only release and tag routes\n",
+			"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata\n",
+			"  - Repositories disallowed by relay policy (returns 403 repository not allowed)\n",
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("landing page body missing %q:\n%s", want, body)
 			}
 		}
-		if strings.Contains(body, "curl ") {
-			t.Errorf("landing page body unexpectedly contains curl example:\n%s", body)
-		}
 		for _, forbidden := range []string{
+			"https://<relay>/",
+			"owner/repo",
 			"secret-org",
 			"other-org",
 			"private-repo",
 			"blocked-org",
 			"blocked-repo",
+			"git push (git-receive-pack)",
+			"Authorization passthrough disabled",
+			"Public release asset downloads",
+			"  - Archive downloads\n",
+			"  - raw.githubusercontent.com\n",
 		} {
-			if strings.Contains(strings.ToLower(body), forbidden) {
-				t.Errorf("landing page body unexpectedly leaked repo policy rule %q:\n%s", forbidden, body)
+			if strings.Contains(strings.ToLower(body), strings.ToLower(forbidden)) {
+				t.Errorf("landing page body unexpectedly contains %q:\n%s", forbidden, body)
 			}
 		}
 	})
 
 	t.Run("unsupported_entries_match_feature_flag_combinations", func(t *testing.T) {
+		baseExamples := []string{
+			"  git_clone: git clone https://relay.example.com/https://github.com/<owner>/<repo>.git",
+			`  git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
+		}
 		for _, tc := range []struct {
 			name            string
+			authPassthrough bool
+			enablePush      bool
+			releaseDownload bool
+			archiveDownload bool
 			rawDownload     bool
 			lfs             bool
 			releaseMetadata bool
+			allowlist       bool
+			blocklist       bool
+			wantExamples    []string
 			wantUnsupported []string
 		}{
 			{
-				name:            "all_disabled",
-				rawDownload:     false,
-				lfs:             false,
-				releaseMetadata: false,
+				name:         "all_disabled",
+				wantExamples: baseExamples,
 				wantUnsupported: []string{
 					"  - GitHub web pages (HTML)",
+					"  - Private repository authentication (Authorization passthrough disabled)",
+					"  - git push (git-receive-pack)",
+					"  - Public release asset downloads",
+					"  - Archive downloads",
 					"  - raw.githubusercontent.com",
 					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
 					"  - api.github.com",
-					"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata",
 					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
 				},
 			},
 			{
-				name:            "raw_only",
-				rawDownload:     true,
-				lfs:             false,
-				releaseMetadata: false,
+				name:            "auth_and_push_enabled",
+				authPassthrough: true,
+				enablePush:      true,
+				wantExamples:    baseExamples,
 				wantUnsupported: []string{
 					"  - GitHub web pages (HTML)",
+					"  - Public release asset downloads",
+					"  - Archive downloads",
+					"  - raw.githubusercontent.com",
 					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
 					"  - api.github.com",
-					"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata",
 					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
 				},
 			},
 			{
-				name:            "lfs_only",
-				rawDownload:     false,
-				lfs:             true,
-				releaseMetadata: false,
+				name:            "release_only",
+				releaseDownload: true,
+				wantExamples: append(append([]string(nil), baseExamples...),
+					"  release_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
+				),
 				wantUnsupported: []string{
 					"  - GitHub web pages (HTML)",
+					"  - Private repository authentication (Authorization passthrough disabled)",
+					"  - git push (git-receive-pack)",
+					"  - Archive downloads",
+					"  - raw.githubusercontent.com",
+					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
+					"  - api.github.com",
+					"  - Private repository release assets",
+					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
+				},
+			},
+			{
+				name:            "archive_only",
+				archiveDownload: true,
+				wantExamples: append(append([]string(nil), baseExamples...),
+					"  archive_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz",
+				),
+				wantUnsupported: []string{
+					"  - GitHub web pages (HTML)",
+					"  - Private repository authentication (Authorization passthrough disabled)",
+					"  - git push (git-receive-pack)",
+					"  - Public release asset downloads",
+					"  - raw.githubusercontent.com",
+					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
+					"  - api.github.com",
+					"  - Private repository archive downloads",
+					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
+				},
+			},
+			{
+				name:            "release_and_archive",
+				releaseDownload: true,
+				archiveDownload: true,
+				wantExamples: append(append([]string(nil), baseExamples...),
+					"  release_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
+					"  archive_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz",
+				),
+				wantUnsupported: []string{
+					"  - GitHub web pages (HTML)",
+					"  - Private repository authentication (Authorization passthrough disabled)",
+					"  - git push (git-receive-pack)",
+					"  - raw.githubusercontent.com",
+					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
+					"  - api.github.com",
+					"  - Private repository release assets and archive downloads",
+					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
+				},
+			},
+			{
+				name:        "raw_only",
+				rawDownload: true,
+				wantExamples: append(append([]string(nil), baseExamples...),
+					"  raw_download: curl -fsSL https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
+				),
+				wantUnsupported: []string{
+					"  - GitHub web pages (HTML)",
+					"  - Private repository authentication (Authorization passthrough disabled)",
+					"  - git push (git-receive-pack)",
+					"  - Public release asset downloads",
+					"  - Archive downloads",
+					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
+					"  - api.github.com",
+					"  - Private repository raw downloads",
+					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
+				},
+			},
+			{
+				name:         "lfs_only",
+				lfs:          true,
+				wantExamples: baseExamples,
+				wantUnsupported: []string{
+					"  - GitHub web pages (HTML)",
+					"  - Private repository authentication (Authorization passthrough disabled)",
+					"  - git push (git-receive-pack)",
+					"  - Public release asset downloads",
+					"  - Archive downloads",
 					"  - raw.githubusercontent.com",
 					"  - Git LFS uploads and non-GitHub LFS servers",
 					"  - api.github.com",
-					"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata",
 					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
 				},
 			},
 			{
 				name:            "release_metadata_only",
-				rawDownload:     false,
-				lfs:             false,
 				releaseMetadata: true,
+				wantExamples: append(append([]string(nil), baseExamples...),
+					"  release_metadata: curl -fsSL https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest",
+				),
 				wantUnsupported: []string{
 					"  - GitHub web pages (HTML)",
+					"  - Private repository authentication (Authorization passthrough disabled)",
+					"  - git push (git-receive-pack)",
+					"  - Public release asset downloads",
+					"  - Archive downloads",
 					"  - raw.githubusercontent.com",
 					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
 					"  - api.github.com endpoints outside the five read-only release and tag routes",
-					"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata",
+					"  - Private repository release/tag metadata",
 					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
 				},
 			},
 			{
-				name:            "all_enabled",
+				name:            "three_public_features",
+				releaseDownload: true,
+				rawDownload:     true,
+				releaseMetadata: true,
+				wantExamples: append(append([]string(nil), baseExamples...),
+					"  release_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
+					"  raw_download: curl -fsSL https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
+					"  release_metadata: curl -fsSL https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest",
+				),
+				wantUnsupported: []string{
+					"  - GitHub web pages (HTML)",
+					"  - Private repository authentication (Authorization passthrough disabled)",
+					"  - git push (git-receive-pack)",
+					"  - Archive downloads",
+					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
+					"  - api.github.com endpoints outside the five read-only release and tag routes",
+					"  - Private repository release assets, raw downloads, and release/tag metadata",
+					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
+				},
+			},
+			{
+				name:            "all_enabled_with_repo_policy",
+				authPassthrough: true,
+				enablePush:      true,
+				releaseDownload: true,
+				archiveDownload: true,
 				rawDownload:     true,
 				lfs:             true,
 				releaseMetadata: true,
+				allowlist:       true,
+				blocklist:       true,
+				wantExamples: append(append([]string(nil), baseExamples...),
+					"  release_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
+					"  archive_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz",
+					"  raw_download: curl -fsSL https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
+					"  release_metadata: curl -fsSL https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest",
+				),
 				wantUnsupported: []string{
 					"  - GitHub web pages (HTML)",
 					"  - Git LFS uploads and non-GitHub LFS servers",
 					"  - api.github.com endpoints outside the five read-only release and tag routes",
 					"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata",
+					"  - Repositories disallowed by relay policy (returns 403 repository not allowed)",
 					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
 				},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				cfg := testConfig()
+				cfg.AuthPassthrough = tc.authPassthrough
+				cfg.EnablePush = tc.enablePush
+				cfg.EnableReleaseDownload = tc.releaseDownload
+				cfg.EnableArchiveDownload = tc.archiveDownload
 				cfg.EnableRawDownload = tc.rawDownload
 				cfg.EnableLFS = tc.lfs
 				cfg.EnableReleaseMetadata = tc.releaseMetadata
+				if tc.allowlist {
+					owners, repos, err := parseRepoRules("ALLOWED_REPOS", "corp-allow/*")
+					if err != nil {
+						t.Fatal(err)
+					}
+					cfg.RepoPolicy.allowedOwners = owners
+					cfg.RepoPolicy.allowedRepos = repos
+				}
+				if tc.blocklist {
+					owners, repos, err := parseRepoRules("BLOCKED_REPOS", "corp-deny/*")
+					if err != nil {
+						t.Fatal(err)
+					}
+					cfg.RepoPolicy.blockedOwners = owners
+					cfg.RepoPolicy.blockedRepos = repos
+				}
 				h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
 
 				req := httptest.NewRequest(http.MethodGet, "http://internal-secret.corp/", nil)
@@ -3605,6 +3774,9 @@ func TestLandingPage(t *testing.T) {
 				if strings.Contains(strings.ToLower(body), "internal-secret.corp") {
 					t.Errorf("landing page unexpectedly reflected request Host:\n%s", body)
 				}
+				if strings.Contains(body, "https://<relay>/") || strings.Contains(body, "OWNER/REPO") {
+					t.Errorf("landing page contains inconsistent placeholder syntax:\n%s", body)
+				}
 				if !tc.releaseMetadata && strings.Contains(strings.ToLower(body), "api.github.com/repos/") {
 					t.Errorf("landing page unexpectedly contains api.github.com/repos/ when release_metadata is disabled:\n%s", body)
 				}
@@ -3612,9 +3784,17 @@ func TestLandingPage(t *testing.T) {
 					t.Errorf("landing page missing api.github.com/repos/ when release_metadata is enabled:\n%s", body)
 				}
 
-				_, unsupportedSection, ok := strings.Cut(body, "\nunsupported:\n")
+				_, afterExamples, ok := strings.Cut(body, "\nexamples (replace relay.example.com with your relay host):\n")
+				if !ok {
+					t.Fatalf("landing page missing examples section:\n%s", body)
+				}
+				examplesSection, unsupportedSection, ok := strings.Cut(afterExamples, "\nunsupported:\n")
 				if !ok {
 					t.Fatalf("landing page missing unsupported section:\n%s", body)
+				}
+				wantExamplesBlock := strings.Join(tc.wantExamples, "\n") + "\n"
+				if examplesSection != wantExamplesBlock {
+					t.Errorf("examples section mismatch:\ngot:\n%s\nwant:\n%s", examplesSection, wantExamplesBlock)
 				}
 				wantBlock := strings.Join(tc.wantUnsupported, "\n") + "\n"
 				if unsupportedSection != wantBlock {
@@ -3672,6 +3852,9 @@ func TestLandingPage(t *testing.T) {
 				}
 				if !strings.Contains(body, tc.wantBlocklist) {
 					t.Errorf("landing page body missing %q:\n%s", tc.wantBlocklist, body)
+				}
+				if !strings.Contains(body, "  - Repositories disallowed by relay policy (returns 403 repository not allowed)\n") {
+					t.Errorf("landing page body missing repo policy unsupported notice:\n%s", body)
 				}
 				for _, secret := range tc.forbidden {
 					if strings.Contains(strings.ToLower(body), secret) {
