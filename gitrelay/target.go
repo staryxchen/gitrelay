@@ -361,6 +361,34 @@ func parseRawHostPath(u *url.URL) (owner, repo, rawPath string, ok bool) {
 	return owner, repo, path, true
 }
 
+func trimGitSuffixFold(s string) string {
+	if len(s) >= 4 && strings.EqualFold(s[len(s)-4:], ".git") {
+		return s[:len(s)-4]
+	}
+	return s
+}
+
+func parseLFSMediaHostPath(u *url.URL) (owner, repo string, ok bool) {
+	if !hasSafeAssetPath(u) {
+		return "", "", false
+	}
+	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(escapedParts) != len(parts) || len(escapedParts) < 5 || escapedParts[0] != "media" {
+		return "", "", false
+	}
+	owner, okOwner := decodePathSegment(escapedParts[1])
+	rawRepo, okRepo := decodePathSegment(escapedParts[2])
+	if !okOwner || !okRepo || !isValidOwner(owner) || !isValidRepo(rawRepo) {
+		return "", "", false
+	}
+	repo = trimGitSuffixFold(rawRepo)
+	if repo == "" || repo == "." || repo == ".." || trimGitSuffixFold(repo) != repo {
+		return "", "", false
+	}
+	return owner, repo, true
+}
+
 func parseGitHubRawPath(owner, repo string, escapedParts []string) (string, bool) {
 	if len(escapedParts) < 5 || len(escapedParts) > maxRawPathSegments ||
 		escapedParts[0] != owner || escapedParts[1] != repo || escapedParts[2] != "raw" {
@@ -557,7 +585,17 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 			if !hasSafeAssetPath(u) {
 				return target{}, errors.New("invalid Git LFS object download path")
 			}
+			var owner, repo string
+			if host == lfsMediaUpstreamHost {
+				var ok bool
+				owner, repo, ok = parseLFSMediaHostPath(u)
+				if !ok {
+					return target{}, errors.New("invalid Git LFS object download path")
+				}
+			}
 			return target{
+				Owner:  owner,
+				Repo:   repo,
 				Action: actionLFSObjectDownload,
 				UpstreamURL: &url.URL{
 					Scheme:   "https",

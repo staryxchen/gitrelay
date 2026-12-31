@@ -4298,6 +4298,82 @@ func TestRepoPolicyEnforcement(t *testing.T) {
 			t.Fatalf("upstream calls = %d, want 1", calls.Load())
 		}
 	})
+
+	t.Run("lfs_media_host_enforces_repo_policy", func(t *testing.T) {
+		var calls atomic.Int64
+		client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "lfs-media-data")
+		})
+		logger, logs := newTestLogger()
+		cfg := testConfig()
+		cfg.EnableLFS = true
+		cfg.EnableRawDownload = false
+		cfg.RepoPolicy = mustRepoPolicy(t, "allowed-org/allowed-repo", "other-org/*")
+		h := newHandler(cfg, handlerOptions{Client: client, Logger: logger})
+
+		// Allowed media.githubusercontent.com downloads (including case variants and .git suffix).
+		allowedPaths := []string{
+			"/https://media.githubusercontent.com/media/allowed-org/allowed-repo/main/README.md",
+			"/https://media.githubusercontent.com/media/Allowed-Org/Allowed-Repo.git/main/assets/file.bin",
+		}
+		for _, path := range allowedPaths {
+			rec := proxyRequest(t, h, http.MethodGet, path, nil, "")
+			if rec.Code != http.StatusOK || rec.Body.String() != "lfs-media-data" {
+				t.Fatalf("%s status=%d body=%q, want 200 lfs-media-data", path, rec.Code, rec.Body.String())
+			}
+		}
+		if got := calls.Load(); got != int64(len(allowedPaths)) {
+			t.Fatalf("upstream calls = %d, want %d", got, len(allowedPaths))
+		}
+
+		// Disallowed repositories (blocked or outside allowlist, with case/suffix variations) must return 403 with 0 upstream calls.
+		disallowedPaths := []string{
+			"/https://media.githubusercontent.com/media/other-org/sample-repo/main/README.md",
+			"/https://media.githubusercontent.com/media/Other-Org/Sample-Repo.git/main/README.md",
+			"/https://media.githubusercontent.com/media/Other-Org/Sample-Repo.GIT/main/README.md",
+			"/https://media.githubusercontent.com/media/allowed-org/other-repo/main/README.md",
+		}
+		for _, path := range disallowedPaths {
+			logs.Reset()
+			rec := proxyRequest(t, h, http.MethodGet, path, nil, "")
+			if rec.Code != http.StatusForbidden || strings.TrimSpace(rec.Body.String()) != "repository not allowed" {
+				t.Fatalf("%s status=%d body=%q, want 403 repository not allowed", path, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(logs.String(), `"error_kind":"repo_not_allowed"`) {
+				t.Fatalf("%s logs missing error_kind=repo_not_allowed: %s", path, logs.String())
+			}
+		}
+
+		// Malformed media.githubusercontent.com paths must return 400 with 0 upstream calls.
+		malformedPaths := []string{
+			"/https://media.githubusercontent.com/other/allowed-org/allowed-repo/main/README.md",
+			"/https://media.githubusercontent.com/media/allowed-org/allowed-repo/main",
+			"/https://media.githubusercontent.com/media/allowed-org/allowed-repo/main/%2e%2e/secret",
+		}
+		for _, path := range malformedPaths {
+			rec := proxyRequest(t, h, http.MethodGet, path, nil, "")
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s status=%d body=%q, want 400", path, rec.Code, rec.Body.String())
+			}
+		}
+
+		if got := calls.Load(); got != int64(len(allowedPaths)) {
+			t.Fatalf("disallowed or malformed media requests contacted upstream: calls=%d, want %d", got, len(allowedPaths))
+		}
+
+		metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+		body := metrics.Body.String()
+		for _, wantLine := range []string{
+			fmt.Sprintf("gitrelay_lfs_downloads_total %d\n", len(allowedPaths)),
+			fmt.Sprintf("gitrelay_rejected_repo_policy_total %d\n", len(disallowedPaths)),
+		} {
+			if !strings.Contains(body, wantLine) {
+				t.Fatalf("metrics missing %q:\n%s", wantLine, body)
+			}
+		}
+	})
 }
 
 func TestRepoPolicyBlocksDisallowedRedirects(t *testing.T) {
