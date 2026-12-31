@@ -3383,9 +3383,10 @@ func TestLandingPage(t *testing.T) {
 			"git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git",
 			"git_clone: git clone https://relay.example.com/https://github.com/OWNER/REPO.git",
 			`git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
-			"raw.githubusercontent.com",
 			"GitHub web pages",
-			"Git LFS",
+			"  - raw.githubusercontent.com\n",
+			"  - Git LFS downloads, uploads, and non-GitHub LFS servers\n",
+			"  - api.github.com\n",
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("landing page body missing %q:\n%s", want, body)
@@ -3462,6 +3463,8 @@ func TestLandingPage(t *testing.T) {
 			"release_metadata_tag: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/tags/<tag>",
 			"release_metadata_id: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/<id>",
 			"release_metadata_tags: https://<relay>/https://api.github.com/repos/<owner>/<repo>/tags[?per_page=<n>&page=<n>]",
+			"  - Git LFS uploads and non-GitHub LFS servers\n",
+			"  - api.github.com endpoints outside the five read-only release and tag routes\n",
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("landing page body missing %q:\n%s", want, body)
@@ -3480,6 +3483,120 @@ func TestLandingPage(t *testing.T) {
 			if strings.Contains(strings.ToLower(body), forbidden) {
 				t.Errorf("landing page body unexpectedly leaked repo policy rule %q:\n%s", forbidden, body)
 			}
+		}
+	})
+
+	t.Run("unsupported_entries_match_feature_flag_combinations", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			rawDownload     bool
+			lfs             bool
+			releaseMetadata bool
+			wantUnsupported []string
+		}{
+			{
+				name:            "all_disabled",
+				rawDownload:     false,
+				lfs:             false,
+				releaseMetadata: false,
+				wantUnsupported: []string{
+					"  - GitHub web pages (HTML)",
+					"  - raw.githubusercontent.com",
+					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
+					"  - api.github.com",
+					"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata",
+					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
+				},
+			},
+			{
+				name:            "raw_only",
+				rawDownload:     true,
+				lfs:             false,
+				releaseMetadata: false,
+				wantUnsupported: []string{
+					"  - GitHub web pages (HTML)",
+					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
+					"  - api.github.com",
+					"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata",
+					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
+				},
+			},
+			{
+				name:            "lfs_only",
+				rawDownload:     false,
+				lfs:             true,
+				releaseMetadata: false,
+				wantUnsupported: []string{
+					"  - GitHub web pages (HTML)",
+					"  - raw.githubusercontent.com",
+					"  - Git LFS uploads and non-GitHub LFS servers",
+					"  - api.github.com",
+					"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata",
+					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
+				},
+			},
+			{
+				name:            "release_metadata_only",
+				rawDownload:     false,
+				lfs:             false,
+				releaseMetadata: true,
+				wantUnsupported: []string{
+					"  - GitHub web pages (HTML)",
+					"  - raw.githubusercontent.com",
+					"  - Git LFS downloads, uploads, and non-GitHub LFS servers",
+					"  - api.github.com endpoints outside the five read-only release and tag routes",
+					"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata",
+					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
+				},
+			},
+			{
+				name:            "all_enabled",
+				rawDownload:     true,
+				lfs:             true,
+				releaseMetadata: true,
+				wantUnsupported: []string{
+					"  - GitHub web pages (HTML)",
+					"  - Git LFS uploads and non-GitHub LFS servers",
+					"  - api.github.com endpoints outside the five read-only release and tag routes",
+					"  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata",
+					"  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts",
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := testConfig()
+				cfg.EnableRawDownload = tc.rawDownload
+				cfg.EnableLFS = tc.lfs
+				cfg.EnableReleaseMetadata = tc.releaseMetadata
+				h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil)})
+
+				req := httptest.NewRequest(http.MethodGet, "http://internal-secret.corp/", nil)
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status=%d, want 200; body=%q", rec.Code, rec.Body.String())
+				}
+				body := rec.Body.String()
+				if strings.Contains(strings.ToLower(body), "internal-secret.corp") {
+					t.Errorf("landing page unexpectedly reflected request Host:\n%s", body)
+				}
+				if !tc.releaseMetadata && strings.Contains(strings.ToLower(body), "api.github.com/repos/") {
+					t.Errorf("landing page unexpectedly contains api.github.com/repos/ when release_metadata is disabled:\n%s", body)
+				}
+				if tc.releaseMetadata && !strings.Contains(body, "api.github.com/repos/") {
+					t.Errorf("landing page missing api.github.com/repos/ when release_metadata is enabled:\n%s", body)
+				}
+
+				_, unsupportedSection, ok := strings.Cut(body, "\nunsupported:\n")
+				if !ok {
+					t.Fatalf("landing page missing unsupported section:\n%s", body)
+				}
+				wantBlock := strings.Join(tc.wantUnsupported, "\n") + "\n"
+				if unsupportedSection != wantBlock {
+					t.Errorf("unsupported section mismatch:\ngot:\n%s\nwant:\n%s", unsupportedSection, wantBlock)
+				}
+			})
 		}
 	})
 

@@ -1046,7 +1046,16 @@ func renderLandingPage(cfg config) string {
 	if !cfg.EnableRawDownload {
 		b.WriteString("  - raw.githubusercontent.com\n")
 	}
-	b.WriteString("  - Git LFS uploads and non-GitHub LFS servers\n")
+	if cfg.EnableLFS {
+		b.WriteString("  - Git LFS uploads and non-GitHub LFS servers\n")
+	} else {
+		b.WriteString("  - Git LFS downloads, uploads, and non-GitHub LFS servers\n")
+	}
+	if cfg.EnableReleaseMetadata {
+		b.WriteString("  - api.github.com endpoints outside the five read-only release and tag routes\n")
+	} else {
+		b.WriteString("  - api.github.com\n")
+	}
 	b.WriteString("  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata\n")
 	b.WriteString("  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts\n")
 	return b.String()
