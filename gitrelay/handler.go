@@ -1004,6 +1004,19 @@ func enabledState(v bool) string {
 	return "disabled"
 }
 
+func joinEnglishList(items []string) string {
+	switch len(items) {
+	case 0:
+		return ""
+	case 1:
+		return items[0]
+	case 2:
+		return items[0] + " and " + items[1]
+	default:
+		return strings.Join(items[:len(items)-1], ", ") + ", and " + items[len(items)-1]
+	}
+}
+
 func renderLandingPage(cfg config) string {
 	var b strings.Builder
 	b.WriteString("service: gitrelay\n")
@@ -1020,33 +1033,57 @@ func renderLandingPage(cfg config) string {
 	fmt.Fprintf(&b, "  repo_allowlist: %s\n", enabledState(cfg.RepoPolicy.hasAllowlist()))
 	fmt.Fprintf(&b, "  repo_blocklist: %s\n", enabledState(cfg.RepoPolicy.hasBlocklist()))
 	b.WriteString("\nroutes:\n")
-	b.WriteString("  git_smart_http: https://<relay>/https://github.com/<owner>/<repo>.git\n")
+	b.WriteString("  git_smart_http: https://relay.example.com/https://github.com/<owner>/<repo>.git\n")
 	if cfg.EnableReleaseDownload {
-		b.WriteString("  release_download: https://<relay>/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>\n")
-		b.WriteString("  release_latest: https://<relay>/https://github.com/<owner>/<repo>/releases/latest/download/<asset>\n")
+		b.WriteString("  release_download: https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>\n")
+		b.WriteString("  release_latest: https://relay.example.com/https://github.com/<owner>/<repo>/releases/latest/download/<asset>\n")
 	}
 	if cfg.EnableArchiveDownload {
-		b.WriteString("  archive_download: https://<relay>/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)\n")
+		b.WriteString("  archive_download: https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)\n")
 	}
 	if cfg.EnableRawDownload {
-		b.WriteString("  raw_download: https://<relay>/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>\n")
-		b.WriteString("  raw_github: https://<relay>/https://github.com/<owner>/<repo>/raw/<ref>/<path>\n")
+		b.WriteString("  raw_download: https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>\n")
+		b.WriteString("  raw_github: https://relay.example.com/https://github.com/<owner>/<repo>/raw/<ref>/<path>\n")
 	}
 	if cfg.EnableLFS {
-		b.WriteString("  lfs_batch: POST https://<relay>/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)\n")
+		b.WriteString("  lfs_batch: POST https://relay.example.com/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)\n")
 	}
 	if cfg.EnableReleaseMetadata {
-		b.WriteString("  release_metadata_list: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases[?per_page=<n>&page=<n>]\n")
-		b.WriteString("  release_metadata_latest: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/latest\n")
-		b.WriteString("  release_metadata_tag: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/tags/<tag>\n")
-		b.WriteString("  release_metadata_id: https://<relay>/https://api.github.com/repos/<owner>/<repo>/releases/<id>\n")
-		b.WriteString("  release_metadata_tags: https://<relay>/https://api.github.com/repos/<owner>/<repo>/tags[?per_page=<n>&page=<n>]\n")
+		b.WriteString("  release_metadata_list: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases[?per_page=<n>&page=<n>]\n")
+		b.WriteString("  release_metadata_latest: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest\n")
+		b.WriteString("  release_metadata_tag: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/tags/<tag>\n")
+		b.WriteString("  release_metadata_id: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/<id>\n")
+		b.WriteString("  release_metadata_tags: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/tags[?per_page=<n>&page=<n>]\n")
 	}
 	b.WriteString("\nexamples (replace relay.example.com with your relay host):\n")
-	b.WriteString("  git_clone: git clone https://relay.example.com/https://github.com/OWNER/REPO.git\n")
+	b.WriteString("  git_clone: git clone https://relay.example.com/https://github.com/<owner>/<repo>.git\n")
 	b.WriteString("  git_instead_of: git config --global url.\"https://relay.example.com/https://github.com/\".insteadOf \"https://github.com/\"\n")
+	if cfg.EnableReleaseDownload {
+		b.WriteString("  release_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>\n")
+	}
+	if cfg.EnableArchiveDownload {
+		b.WriteString("  archive_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz\n")
+	}
+	if cfg.EnableRawDownload {
+		b.WriteString("  raw_download: curl -fsSL https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>\n")
+	}
+	if cfg.EnableReleaseMetadata {
+		b.WriteString("  release_metadata: curl -fsSL https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest\n")
+	}
 	b.WriteString("\nunsupported:\n")
 	b.WriteString("  - GitHub web pages (HTML)\n")
+	if !cfg.AuthPassthrough {
+		b.WriteString("  - Private repository authentication (Authorization passthrough disabled)\n")
+	}
+	if !cfg.EnablePush {
+		b.WriteString("  - git push (git-receive-pack)\n")
+	}
+	if !cfg.EnableReleaseDownload {
+		b.WriteString("  - Public release asset downloads\n")
+	}
+	if !cfg.EnableArchiveDownload {
+		b.WriteString("  - Archive downloads\n")
+	}
 	if !cfg.EnableRawDownload {
 		b.WriteString("  - raw.githubusercontent.com\n")
 	}
@@ -1060,7 +1097,25 @@ func renderLandingPage(cfg config) string {
 	} else {
 		b.WriteString("  - api.github.com\n")
 	}
-	b.WriteString("  - Private repository release assets, archive downloads, raw downloads, and release/tag metadata\n")
+	var publicOnlyFeatures []string
+	if cfg.EnableReleaseDownload {
+		publicOnlyFeatures = append(publicOnlyFeatures, "release assets")
+	}
+	if cfg.EnableArchiveDownload {
+		publicOnlyFeatures = append(publicOnlyFeatures, "archive downloads")
+	}
+	if cfg.EnableRawDownload {
+		publicOnlyFeatures = append(publicOnlyFeatures, "raw downloads")
+	}
+	if cfg.EnableReleaseMetadata {
+		publicOnlyFeatures = append(publicOnlyFeatures, "release/tag metadata")
+	}
+	if len(publicOnlyFeatures) > 0 {
+		fmt.Fprintf(&b, "  - Private repository %s\n", joinEnglishList(publicOnlyFeatures))
+	}
+	if cfg.RepoPolicy.hasAllowlist() || cfg.RepoPolicy.hasBlocklist() {
+		b.WriteString("  - Repositories disallowed by relay policy (returns 403 repository not allowed)\n")
+	}
 	b.WriteString("  - HTTP CONNECT tunnels and arbitrary non-GitHub hosts\n")
 	return b.String()
 }
