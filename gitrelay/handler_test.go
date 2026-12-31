@@ -827,7 +827,7 @@ func TestSentinelCredentialAbsentFromLogsAndErrors(t *testing.T) {
 		client                                  *http.Client
 		want                                    int
 	}{
-		{"400", "/https://github.com/o/r/blob/main/README.md", "unsupported GitHub path or HTTP method: only Git Smart HTTP and enabled download or LFS endpoints are supported\n", `"error_kind":"invalid_target"`, "", "", noUpstream, http.StatusBadRequest},
+		{"400", "/https://github.com/o/r/blob/main/README.md", "GitHub web /blob/ pages are not proxied: use a Git Smart HTTP endpoint (for example, /info/refs?service=git-upload-pack)\n", `"error_kind":"invalid_target"`, "", "", noUpstream, http.StatusBadRequest},
 		{"403", "/https://github.com/o/r/archive/refs/heads/main.zip", "archive downloads are disabled on this relay\n", `"error_kind":"feature_disabled"`, "", "", noUpstream, http.StatusForbidden},
 		{"401", infoRefsPath, "", "", "", "", scriptUpstream(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {`Basic realm="GitHub"`}}, "unauthorized", nil), http.StatusUnauthorized},
 		{"500", infoRefsPath, "", `"msg":"upstream error response"`, "", "", scriptUpstream(http.StatusInternalServerError, nil, "upstream", nil), http.StatusInternalServerError},
@@ -3243,8 +3243,8 @@ func TestReleaseMetadataRoutesHeadersAndMetrics(t *testing.T) {
 	}
 
 	// POST, PUT, unsupported API paths, and GET with body must fail cleanly.
-	if rec := proxyRequest(t, h, http.MethodPost, "/https://api.github.com/repos/o/r/releases/latest", nil, ""); rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST API: status=%d, want 400", rec.Code)
+	if rec := proxyRequest(t, h, http.MethodPost, "/https://api.github.com/repos/o/r/releases/latest", nil, ""); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST API: status=%d allow=%q, want 405 GET, HEAD", rec.Code, rec.Header().Get("Allow"))
 	}
 	if rec := proxyRequest(t, h, http.MethodPut, "/https://api.github.com/repos/o/r/releases/latest", nil, ""); rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("PUT API: status=%d, want 405", rec.Code)
@@ -4796,4 +4796,329 @@ func TestRepoPolicyBlocksDisallowedRedirects(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestRouteMethodMismatch405AndAllow(t *testing.T) {
+	tests := []struct {
+		name              string
+		method            string
+		path              string
+		enablePush        bool
+		enableRelease     bool
+		enableArchive     bool
+		enableRaw         bool
+		enableLFS         bool
+		enableReleaseMeta bool
+		wantAllow         string
+		wantBodyContains  string
+		forbid            []string
+	}{
+		{
+			name:             "post_info_refs_with_service",
+			method:           http.MethodPost,
+			path:             "/https://github.com/secret-org/secret-repo.git/info/refs?service=git-upload-pack",
+			wantAllow:        "GET",
+			wantBodyContains: "allowed: GET",
+			forbid:           []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:             "post_info_refs_without_service",
+			method:           http.MethodPost,
+			path:             "/https://github.com/secret-org/secret-repo.git/info/refs",
+			wantAllow:        "GET",
+			wantBodyContains: "allowed: GET",
+			forbid:           []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:             "get_upload_pack",
+			method:           http.MethodGet,
+			path:             "/https://github.com/secret-org/secret-repo.git/git-upload-pack",
+			wantAllow:        "POST",
+			wantBodyContains: "allowed: POST",
+			forbid:           []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:             "get_receive_pack_disabled",
+			method:           http.MethodGet,
+			path:             "/https://github.com/secret-org/secret-repo.git/git-receive-pack",
+			wantAllow:        "POST",
+			wantBodyContains: "allowed: POST",
+			forbid:           []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:             "get_receive_pack_enabled",
+			method:           http.MethodGet,
+			path:             "/https://github.com/secret-org/secret-repo.git/git-receive-pack",
+			enablePush:       true,
+			wantAllow:        "POST",
+			wantBodyContains: "allowed: POST",
+			forbid:           []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:             "get_lfs_batch_disabled",
+			method:           http.MethodGet,
+			path:             "/https://github.com/secret-org/secret-repo.git/info/lfs/objects/batch",
+			wantAllow:        "POST",
+			wantBodyContains: "allowed: POST",
+			forbid:           []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:             "get_lfs_batch_enabled",
+			method:           http.MethodGet,
+			path:             "/https://github.com/secret-org/secret-repo.git/info/lfs/objects/batch",
+			enableLFS:        true,
+			wantAllow:        "POST",
+			wantBodyContains: "allowed: POST",
+			forbid:           []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:             "post_lfs_storage_enabled",
+			method:           http.MethodPost,
+			path:             "/https://objects.githubusercontent.com/bucket/secret-object?sig=secret-sig",
+			enableLFS:        true,
+			wantAllow:        "GET",
+			wantBodyContains: "allowed: GET",
+			forbid:           []string{"secret-object", "secret-sig"},
+		},
+		{
+			name:             "post_release_disabled",
+			method:           http.MethodPost,
+			path:             "/https://github.com/secret-org/secret-repo/releases/download/v1/secret.zip",
+			wantAllow:        "GET",
+			wantBodyContains: "allowed: GET",
+			forbid:           []string{"secret-org", "secret-repo", "secret.zip"},
+		},
+		{
+			name:             "post_release_enabled",
+			method:           http.MethodPost,
+			path:             "/https://github.com/secret-org/secret-repo/releases/download/v1/secret.zip",
+			enableRelease:    true,
+			wantAllow:        "GET, HEAD",
+			wantBodyContains: "allowed: GET, HEAD",
+			forbid:           []string{"secret-org", "secret-repo", "secret.zip"},
+		},
+		{
+			name:             "post_archive_disabled",
+			method:           http.MethodPost,
+			path:             "/https://github.com/secret-org/secret-repo/archive/refs/heads/main.tar.gz",
+			wantAllow:        "GET",
+			wantBodyContains: "allowed: GET",
+			forbid:           []string{"secret-org", "secret-repo", "main.tar.gz"},
+		},
+		{
+			name:             "post_archive_enabled",
+			method:           http.MethodPost,
+			path:             "/https://github.com/secret-org/secret-repo/archive/refs/heads/main.tar.gz",
+			enableArchive:    true,
+			wantAllow:        "GET, HEAD",
+			wantBodyContains: "allowed: GET, HEAD",
+			forbid:           []string{"secret-org", "secret-repo", "main.tar.gz"},
+		},
+		{
+			name:             "post_github_raw_disabled",
+			method:           http.MethodPost,
+			path:             "/https://github.com/secret-org/secret-repo/raw/main/secret.txt",
+			wantAllow:        "GET",
+			wantBodyContains: "allowed: GET",
+			forbid:           []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
+			name:             "post_github_raw_enabled",
+			method:           http.MethodPost,
+			path:             "/https://github.com/secret-org/secret-repo/raw/main/secret.txt",
+			enableRaw:        true,
+			wantAllow:        "GET, HEAD",
+			wantBodyContains: "allowed: GET, HEAD",
+			forbid:           []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
+			name:             "post_raw_host_disabled",
+			method:           http.MethodPost,
+			path:             "/https://raw.githubusercontent.com/secret-org/secret-repo/main/secret.txt",
+			wantAllow:        "GET",
+			wantBodyContains: "allowed: GET",
+			forbid:           []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
+			name:             "post_raw_host_enabled",
+			method:           http.MethodPost,
+			path:             "/https://raw.githubusercontent.com/secret-org/secret-repo/main/secret.txt",
+			enableRaw:        true,
+			wantAllow:        "GET, HEAD",
+			wantBodyContains: "allowed: GET, HEAD",
+			forbid:           []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
+			name:             "post_api_metadata_disabled",
+			method:           http.MethodPost,
+			path:             "/https://api.github.com/repos/secret-org/secret-repo/releases/latest",
+			wantAllow:        "GET",
+			wantBodyContains: "allowed: GET",
+			forbid:           []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:              "post_api_metadata_enabled",
+			method:            http.MethodPost,
+			path:              "/https://api.github.com/repos/secret-org/secret-repo/releases/latest",
+			enableReleaseMeta: true,
+			wantAllow:         "GET, HEAD",
+			wantBodyContains:  "allowed: GET, HEAD",
+			forbid:            []string{"secret-org", "secret-repo"},
+		},
+	}
+
+	authHdr := http.Header{"Authorization": {sentinelAuthorization}, "Cookie": {"session=secret"}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.EnablePush = tt.enablePush
+			if tt.enablePush {
+				cfg.AuthPassthrough = true
+			}
+			cfg.EnableReleaseDownload = tt.enableRelease
+			cfg.EnableArchiveDownload = tt.enableArchive
+			cfg.EnableRawDownload = tt.enableRaw
+			cfg.EnableLFS = tt.enableLFS
+			cfg.EnableReleaseMetadata = tt.enableReleaseMeta
+
+			logger, logs := newTestLogger()
+			h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil), Logger: logger})
+
+			rec := proxyRequest(t, h, tt.method, tt.path, authHdr, "")
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("status=%d body=%q, want 405", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Allow"); got != tt.wantAllow {
+				t.Fatalf("Allow=%q, want %q", got, tt.wantAllow)
+			}
+			if !strings.Contains(rec.Body.String(), tt.wantBodyContains) {
+				t.Fatalf("body=%q missing %q", rec.Body.String(), tt.wantBodyContains)
+			}
+			logText := logs.String()
+			if !strings.Contains(logText, `"error_kind":"method_not_allowed"`) {
+				t.Fatalf("logs missing error_kind=method_not_allowed: %s", logText)
+			}
+			assertNoSentinel(t, logText, rec)
+			for _, forbidden := range tt.forbid {
+				if strings.Contains(rec.Body.String(), forbidden) || strings.Contains(logText, forbidden) {
+					t.Fatalf("leaked %q in body=%q or logs=%s", forbidden, rec.Body.String(), logText)
+				}
+			}
+
+			metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
+			if !strings.Contains(metrics.Body.String(), "gitrelay_rejected_method_total 1\n") {
+				t.Fatalf("metrics missing gitrelay_rejected_method_total 1:\n%s", metrics.Body.String())
+			}
+		})
+	}
+}
+
+func TestActionableURLHints400(t *testing.T) {
+	tests := []struct {
+		name          string
+		path          string
+		enablePush    bool
+		enableRelease bool
+		enableRaw     bool
+		enableLFS     bool
+		wantBody      string
+		forbid        []string
+	}{
+		{
+			name:     "bare_repo_default",
+			path:     "/https://github.com/secret-org/secret-repo",
+			wantBody: "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP endpoint after <owner>/<repo> (for example, /info/refs?service=git-upload-pack)\n",
+			forbid:   []string{"download", "LFS", "secret-org", "secret-repo"},
+		},
+		{
+			name:     "bare_repo_dotgit_default",
+			path:     "/https://github.com/secret-org/secret-repo.git",
+			wantBody: "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP endpoint after <owner>/<repo> (for example, /info/refs?service=git-upload-pack)\n",
+			forbid:   []string{"download", "LFS", "secret-org", "secret-repo"},
+		},
+		{
+			name:          "bare_repo_with_release_enabled",
+			path:          "/https://github.com/secret-org/secret-repo",
+			enableRelease: true,
+			wantBody:      "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP or enabled download endpoint after <owner>/<repo>\n",
+			forbid:        []string{"LFS", "secret-org", "secret-repo"},
+		},
+		{
+			name:      "bare_repo_with_lfs_enabled",
+			path:      "/https://github.com/secret-org/secret-repo",
+			enableLFS: true,
+			wantBody:  "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP or Git LFS endpoint after <owner>/<repo>\n",
+			forbid:    []string{"download", "secret-org", "secret-repo"},
+		},
+		{
+			name:     "blob_raw_disabled",
+			path:     "/https://github.com/secret-org/secret-repo/blob/main/private/file.txt",
+			wantBody: "GitHub web /blob/ pages are not proxied: use a Git Smart HTTP endpoint (for example, /info/refs?service=git-upload-pack)\n",
+			forbid:   []string{"/raw/", "raw.githubusercontent.com", "secret-org", "secret-repo", "private", "file.txt"},
+		},
+		{
+			name:      "blob_raw_enabled",
+			path:      "/https://github.com/secret-org/secret-repo/blob/main/private/file.txt",
+			enableRaw: true,
+			wantBody:  "GitHub web /blob/ pages are not proxied: use a /raw/ or https://raw.githubusercontent.com URL instead\n",
+			forbid:    []string{"secret-org", "secret-repo", "private", "file.txt"},
+		},
+		{
+			name:     "info_refs_missing_service_push_disabled",
+			path:     "/https://github.com/secret-org/secret-repo.git/info/refs",
+			wantBody: "missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack\n",
+			forbid:   []string{"git-receive-pack", "secret-org", "secret-repo"},
+		},
+		{
+			name:       "info_refs_missing_service_push_enabled",
+			path:       "/https://github.com/secret-org/secret-repo.git/info/refs",
+			enablePush: true,
+			wantBody:   "missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack or ?service=git-receive-pack\n",
+			forbid:     []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:     "info_refs_unknown_service_no_echo",
+			path:     "/https://github.com/secret-org/secret-repo.git/info/refs?service=secret-svc",
+			wantBody: "missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack\n",
+			forbid:   []string{"secret-svc", "secret-org", "secret-repo"},
+		},
+	}
+
+	authHdr := http.Header{"Authorization": {sentinelAuthorization}, "Cookie": {"session=secret"}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.EnablePush = tt.enablePush
+			if tt.enablePush {
+				cfg.AuthPassthrough = true
+			}
+			cfg.EnableReleaseDownload = tt.enableRelease
+			cfg.EnableRawDownload = tt.enableRaw
+			cfg.EnableLFS = tt.enableLFS
+
+			logger, logs := newTestLogger()
+			h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil), Logger: logger})
+
+			rec := proxyRequest(t, h, http.MethodGet, tt.path, authHdr, "")
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d body=%q, want 400", rec.Code, rec.Body.String())
+			}
+			if rec.Body.String() != tt.wantBody {
+				t.Fatalf("body=%q, want %q", rec.Body.String(), tt.wantBody)
+			}
+			if rec.Header().Get("Allow") != "" {
+				t.Fatalf("unexpected Allow header on 400: %q", rec.Header().Get("Allow"))
+			}
+			logText := logs.String()
+			if !strings.Contains(logText, `"error_kind":"invalid_target"`) {
+				t.Fatalf("logs missing error_kind=invalid_target: %s", logText)
+			}
+			assertNoSentinel(t, logText, rec)
+			for _, forbidden := range tt.forbid {
+				if strings.Contains(rec.Body.String(), forbidden) || strings.Contains(logText, forbidden) {
+					t.Fatalf("leaked %q in body=%q or logs=%s", forbidden, rec.Body.String(), logText)
+				}
+			}
+		})
+	}
 }
