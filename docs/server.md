@@ -87,7 +87,7 @@ systemctl status gitrelay --no-pager
 )
 ```
 
-服务默认监听 `127.0.0.1:8080`，无需额外环境变量即可启动。调整配置可参考 `deploy/gitrelay.env.example` 创建 `/etc/gitrelay/gitrelay.env`，修改后执行 `systemctl restart gitrelay`。`deploy/gitrelay.service` 已配置非 root 动态用户、只读根目录及低配资源上限（`GOMEMLIMIT=128MiB`、`MemoryHigh=128M`、`MemoryMax=192M`、`CPUQuota=100%`、`Nice=5`、`TasksMax=64`）。
+服务默认监听 `127.0.0.1:8080`，无需额外环境变量即可启动。调整配置可参考 `deploy/gitrelay.env.example` 创建 `/etc/gitrelay/gitrelay.env`，修改后建议先执行 `gitrelay check-config` 校验环境变量语法与跨字段约束（不会绑定 `LISTEN_ADDR` 或影响运行中的服务），确认通过后再执行 `systemctl restart gitrelay`。`deploy/gitrelay.service` 已配置非 root 动态用户、只读根目录及低配资源上限（`GOMEMLIMIT=128MiB`、`MemoryHigh=128M`、`MemoryMax=192M`、`CPUQuota=100%`、`Nice=5`、`TasksMax=64`）。
 
 ## 2. 接入宿主机 Caddy 2
 
@@ -337,7 +337,19 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 - 目标站点所属的 `apps.http.servers.<server>.logs` 未启用 `"log_credentials": true`（避免上游错误写入 `http.log.error` 时泄漏凭据）。
 - 目标站点通过 `apps.http.servers.<server>.logs.logger_names`（或未显式映射时的 `default_logger_name`）关联的全部日志器均使用 `format: "filter"`（包含 `wrap: json`），且将 `request>headers>Authorization`、`request>headers>Cookie`、`request>headers>Proxy-Authorization`、`resp_headers>Set-Cookie`（开启 `auth-passthrough` / `push` 时必需）以及 `request>uri`（开启 `lfs` 时必需，用于避免上游 5xx 错误日志记录 LFS 对象路径或预签名查询参数；JSON 输出中 `>` 转义为 `\u003e`）全部设为 `delete`。
 
-校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true`、`ENABLE_RAW_DOWNLOAD=true`、`ENABLE_LFS=true`、`ENABLE_RELEASE_METADATA=true` 或 `ENABLE_LANDING_PAGE=false`），执行 `systemctl restart gitrelay && ./scripts/ops.sh status` 确认 `[OK] features:` 与预期一致（若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`）。
+校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true`、`ENABLE_RAW_DOWNLOAD=true`、`ENABLE_LFS=true`、`ENABLE_RELEASE_METADATA=true` 或 `ENABLE_LANDING_PAGE=false`）。重启前先用 `gitrelay check-config` 离线预检配置，确认无误再重启服务：
+
+```sh
+(
+  set -a
+  [ -f /etc/gitrelay/gitrelay.env ] && . /etc/gitrelay/gitrelay.env
+  /usr/local/bin/gitrelay check-config
+)
+systemctl restart gitrelay
+./scripts/ops.sh status
+```
+
+`gitrelay check-config` 不会绑定 `LISTEN_ADDR` 或打开网络套接字：配置合法时向 `stdout` 打印生效的非敏感配置摘要（监听地址、限流/请求体上限、功能开关与仓库策略规则计数）并退出 `0`；存在任意非法配置时按固定顺序向 `stderr` 一次性列出全部出错变量及带引号的原始值并退出 `1`，便于一次修完再重启。重启后确认 `./scripts/ops.sh status` 输出中的 `[OK] features:` 与预期一致（若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`）。
 
 ## 6. 配置、日志与 `/metrics` 参考
 
@@ -375,9 +387,14 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 SKIP_CADDY_CHECK=true ./scripts/ops.sh status
 ```
 
-也可以分别手工查看：
+也可以分别手工查看或预检配置：
 
 ```sh
+(
+  set -a
+  [ -f /etc/gitrelay/gitrelay.env ] && . /etc/gitrelay/gitrelay.env
+  /usr/local/bin/gitrelay check-config
+)
 systemctl status gitrelay --no-pager
 journalctl -u gitrelay -n 50 --no-pager
 curl -s http://127.0.0.1:8080/metrics

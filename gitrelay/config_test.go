@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -217,16 +219,16 @@ func TestConfigurationValidation(t *testing.T) {
 			value   string
 			wantErr string
 		}{
-			{"GIT_REQUEST_MAX_BYTES", "", "GIT_REQUEST_MAX_BYTES must be a positive integer in bytes"},
-			{"GIT_REQUEST_MAX_BYTES", "0", "GIT_REQUEST_MAX_BYTES must be a positive integer in bytes"},
-			{"GIT_REQUEST_MAX_BYTES", "-1", "GIT_REQUEST_MAX_BYTES must be a positive integer in bytes"},
-			{"GIT_REQUEST_MAX_BYTES", "abc", "GIT_REQUEST_MAX_BYTES must be a positive integer in bytes"},
-			{"GIT_REQUEST_MAX_BYTES", "1073741825", "GIT_REQUEST_MAX_BYTES must be at most 1 GiB"},
-			{"GIT_PUSH_MAX_BYTES", "", "GIT_PUSH_MAX_BYTES must be a positive integer in bytes"},
-			{"GIT_PUSH_MAX_BYTES", "0", "GIT_PUSH_MAX_BYTES must be a positive integer in bytes"},
-			{"GIT_PUSH_MAX_BYTES", "-1", "GIT_PUSH_MAX_BYTES must be a positive integer in bytes"},
-			{"GIT_PUSH_MAX_BYTES", "abc", "GIT_PUSH_MAX_BYTES must be a positive integer in bytes"},
-			{"GIT_PUSH_MAX_BYTES", "1073741825", "GIT_PUSH_MAX_BYTES must be at most 1 GiB"},
+			{"GIT_REQUEST_MAX_BYTES", "", `GIT_REQUEST_MAX_BYTES must be a positive integer in bytes, got ""`},
+			{"GIT_REQUEST_MAX_BYTES", "0", `GIT_REQUEST_MAX_BYTES must be a positive integer in bytes, got "0"`},
+			{"GIT_REQUEST_MAX_BYTES", "-1", `GIT_REQUEST_MAX_BYTES must be a positive integer in bytes, got "-1"`},
+			{"GIT_REQUEST_MAX_BYTES", "abc", `GIT_REQUEST_MAX_BYTES must be a positive integer in bytes, got "abc"`},
+			{"GIT_REQUEST_MAX_BYTES", "1073741825", `GIT_REQUEST_MAX_BYTES must be at most 1 GiB, got "1073741825"`},
+			{"GIT_PUSH_MAX_BYTES", "", `GIT_PUSH_MAX_BYTES must be a positive integer in bytes, got ""`},
+			{"GIT_PUSH_MAX_BYTES", "0", `GIT_PUSH_MAX_BYTES must be a positive integer in bytes, got "0"`},
+			{"GIT_PUSH_MAX_BYTES", "-1", `GIT_PUSH_MAX_BYTES must be a positive integer in bytes, got "-1"`},
+			{"GIT_PUSH_MAX_BYTES", "abc", `GIT_PUSH_MAX_BYTES must be a positive integer in bytes, got "abc"`},
+			{"GIT_PUSH_MAX_BYTES", "1073741825", `GIT_PUSH_MAX_BYTES must be at most 1 GiB, got "1073741825"`},
 		} {
 			t.Run("invalid_"+tt.name+"="+tt.value, func(t *testing.T) {
 				t.Setenv(tt.name, tt.value)
@@ -395,6 +397,173 @@ func TestRepoPolicyConfig(t *testing.T) {
 					}
 				})
 			}
+		}
+	})
+}
+
+func TestConfigDiagnosticsQuotedValuesAndMultiErrorOrder(t *testing.T) {
+	t.Run("quoted_values_single_errors", func(t *testing.T) {
+		for _, tt := range []struct {
+			name    string
+			value   string
+			wantSub string
+		}{
+			{"LISTEN_ADDR", "bad-addr", `invalid LISTEN_ADDR "bad-addr":`},
+			{"LISTEN_ADDR", "127.0.0.1:99999", `LISTEN_ADDR port must be an integer from 1 to 65535, got "99999"`},
+			{"LISTEN_ADDR", "0.0.0.0:8080", `LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost), got "0.0.0.0"`},
+			{"MAX_CONCURRENT", " 0 ", `MAX_CONCURRENT must be an integer from 1 to 10000, got " 0 "`},
+			{"REQUESTS_PER_SECOND", "abc", `REQUESTS_PER_SECOND must be an integer from 1 to 10000, got "abc"`},
+			{"REQUEST_BURST", "10001", `REQUEST_BURST must be an integer from 1 to 10000, got "10001"`},
+			{"GIT_REQUEST_MAX_BYTES", "0", `GIT_REQUEST_MAX_BYTES must be a positive integer in bytes, got "0"`},
+			{"GIT_PUSH_MAX_BYTES", "1073741825", `GIT_PUSH_MAX_BYTES must be at most 1 GiB, got "1073741825"`},
+			{"ENABLE_AUTH_PASSTHROUGH", "yes", `ENABLE_AUTH_PASSTHROUGH must be a boolean (true or false), got "yes"`},
+			{"ENABLE_LANDING_PAGE", "nope", `ENABLE_LANDING_PAGE must be a boolean (true or false), got "nope"`},
+		} {
+			t.Run(tt.name+"="+tt.value, func(t *testing.T) {
+				cleanConfigEnv(t)
+				t.Setenv(tt.name, tt.value)
+				_, err := loadConfig()
+				if err == nil {
+					t.Fatalf("loadConfig() succeeded for invalid %s=%q", tt.name, tt.value)
+				}
+				var cfgErr *configError
+				if !errors.As(err, &cfgErr) {
+					t.Fatalf("expected *configError, got %T: %v", err, err)
+				}
+				if !strings.Contains(err.Error(), tt.wantSub) {
+					t.Fatalf("err = %q, want substring %q", err.Error(), tt.wantSub)
+				}
+			})
+		}
+	})
+
+	t.Run("deterministic_multi_error_aggregation", func(t *testing.T) {
+		cleanConfigEnv(t)
+		t.Setenv("LISTEN_ADDR", "0.0.0.0:99999")
+		t.Setenv("MAX_CONCURRENT", "0")
+		t.Setenv("REQUESTS_PER_SECOND", "-5")
+		t.Setenv("REQUEST_BURST", "10001")
+		t.Setenv("GIT_REQUEST_MAX_BYTES", "not-a-number")
+		t.Setenv("GIT_PUSH_MAX_BYTES", "1073741825")
+		t.Setenv("ENABLE_AUTH_PASSTHROUGH", "false")
+		t.Setenv("ENABLE_PUSH", "true")
+		t.Setenv("ENABLE_RELEASE_DOWNLOAD", "yes")
+		t.Setenv("ENABLE_LANDING_PAGE", "maybe")
+		t.Setenv("ALLOWED_REPOS", "bad1,org/..")
+		t.Setenv("BLOCKED_REPOS", "*/*")
+
+		want := strings.Join([]string{
+			`LISTEN_ADDR port must be an integer from 1 to 65535, got "99999"`,
+			`LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost), got "0.0.0.0"`,
+			`MAX_CONCURRENT must be an integer from 1 to 10000, got "0"`,
+			`REQUESTS_PER_SECOND must be an integer from 1 to 10000, got "-5"`,
+			`REQUEST_BURST must be an integer from 1 to 10000, got "10001"`,
+			`GIT_REQUEST_MAX_BYTES must be a positive integer in bytes, got "not-a-number"`,
+			`GIT_PUSH_MAX_BYTES must be at most 1 GiB, got "1073741825"`,
+			`ENABLE_RELEASE_DOWNLOAD must be a boolean (true or false), got "yes"`,
+			`ENABLE_LANDING_PAGE must be a boolean (true or false), got "maybe"`,
+			`ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true`,
+			`ALLOWED_REPOS contains invalid rule "bad1": expected owner/repo or owner/*`,
+			`ALLOWED_REPOS contains invalid repository in rule "org/..": expected owner/repo or owner/*`,
+			`BLOCKED_REPOS contains invalid owner in rule "*/*": expected owner/repo or owner/*`,
+		}, "\n")
+
+		for i := range 20 {
+			_, err := loadConfig()
+			if err == nil {
+				t.Fatalf("iteration %d: expected error, got nil", i)
+			}
+			if err.Error() != want {
+				t.Fatalf("iteration %d:\ngot:\n%s\n\nwant:\n%s", i, err.Error(), want)
+			}
+			var cfgErr *configError
+			if !errors.As(err, &cfgErr) || errors.Unwrap(cfgErr) == nil {
+				t.Fatalf("iteration %d: expected wrappable *configError, got %T", i, err)
+			}
+		}
+	})
+}
+
+func TestConfigSummary(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cleanConfigEnv(t)
+		c, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := strings.Join([]string{
+			"configuration valid",
+			"LISTEN_ADDR=127.0.0.1:8080",
+			"MAX_CONCURRENT=8",
+			"REQUESTS_PER_SECOND=10",
+			"REQUEST_BURST=20",
+			"GIT_REQUEST_MAX_BYTES=33554432",
+			"GIT_PUSH_MAX_BYTES=134217728",
+			"ENABLE_AUTH_PASSTHROUGH=false",
+			"ENABLE_PUSH=false",
+			"ENABLE_RELEASE_DOWNLOAD=false",
+			"ENABLE_ARCHIVE_DOWNLOAD=false",
+			"ENABLE_RAW_DOWNLOAD=false",
+			"ENABLE_LFS=false",
+			"ENABLE_RELEASE_METADATA=false",
+			"ENABLE_LANDING_PAGE=true",
+			"ALLOWED_REPOS=0 owners, 0 repos",
+			"BLOCKED_REPOS=0 owners, 0 repos",
+		}, "\n")
+		if got := c.summary(); got != want {
+			t.Fatalf("summary() =\n%s\n\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("overrides_and_policy_counts", func(t *testing.T) {
+		cleanConfigEnv(t)
+		t.Setenv("LISTEN_ADDR", "localhost:18080")
+		t.Setenv("MAX_CONCURRENT", "12")
+		t.Setenv("REQUESTS_PER_SECOND", "25")
+		t.Setenv("REQUEST_BURST", "50")
+		t.Setenv("GIT_REQUEST_MAX_BYTES", "1048576")
+		t.Setenv("GIT_PUSH_MAX_BYTES", "2097152")
+		t.Setenv("ENABLE_AUTH_PASSTHROUGH", "true")
+		t.Setenv("ENABLE_PUSH", "true")
+		t.Setenv("ENABLE_RELEASE_DOWNLOAD", "true")
+		t.Setenv("ENABLE_ARCHIVE_DOWNLOAD", "true")
+		t.Setenv("ENABLE_RAW_DOWNLOAD", "true")
+		t.Setenv("ENABLE_LFS", "true")
+		t.Setenv("ENABLE_RELEASE_METADATA", "true")
+		t.Setenv("ENABLE_LANDING_PAGE", "false")
+		t.Setenv("ALLOWED_REPOS", "my-org/*,golang/go,git/git")
+		t.Setenv("BLOCKED_REPOS", "blocked-org/*,my-org/secret")
+
+		c, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := c.summary()
+		for _, line := range []string{
+			"configuration valid",
+			"LISTEN_ADDR=localhost:18080",
+			"MAX_CONCURRENT=12",
+			"REQUESTS_PER_SECOND=25",
+			"REQUEST_BURST=50",
+			"GIT_REQUEST_MAX_BYTES=1048576",
+			"GIT_PUSH_MAX_BYTES=2097152",
+			"ENABLE_AUTH_PASSTHROUGH=true",
+			"ENABLE_PUSH=true",
+			"ENABLE_RELEASE_DOWNLOAD=true",
+			"ENABLE_ARCHIVE_DOWNLOAD=true",
+			"ENABLE_RAW_DOWNLOAD=true",
+			"ENABLE_LFS=true",
+			"ENABLE_RELEASE_METADATA=true",
+			"ENABLE_LANDING_PAGE=false",
+			"ALLOWED_REPOS=1 owners, 2 repos",
+			"BLOCKED_REPOS=1 owners, 1 repos",
+		} {
+			if !strings.Contains(got, line) {
+				t.Errorf("summary() missing %q:\n%s", line, got)
+			}
+		}
+		if strings.Contains(got, "my-org") || strings.Contains(got, "secret") {
+			t.Errorf("summary() should report counts rather than raw repo rules:\n%s", got)
 		}
 	})
 }

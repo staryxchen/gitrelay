@@ -54,6 +54,7 @@ func (p repoPolicy) allow(owner, repo string) bool {
 
 func parseRepoRules(envName, raw string) (map[string]struct{}, map[string]struct{}, error) {
 	var owners, repos map[string]struct{}
+	var errs []error
 	for segment := range strings.SplitSeq(raw, ",") {
 		entry := strings.TrimSpace(segment)
 		if entry == "" {
@@ -61,12 +62,14 @@ func parseRepoRules(envName, raw string) (map[string]struct{}, map[string]struct
 		}
 		owner, repo, ok := strings.Cut(entry, "/")
 		if !ok || strings.Contains(repo, "/") {
-			return nil, nil, fmt.Errorf("%s contains invalid rule %q: expected owner/repo or owner/*", envName, entry)
+			errs = append(errs, fmt.Errorf("%s contains invalid rule %q: expected owner/repo or owner/*", envName, entry))
+			continue
 		}
 		owner = strings.ToLower(owner)
 		repo = strings.ToLower(repo)
 		if !isValidOwner(owner) {
-			return nil, nil, fmt.Errorf("%s contains invalid owner in rule %q: expected owner/repo or owner/*", envName, entry)
+			errs = append(errs, fmt.Errorf("%s contains invalid owner in rule %q: expected owner/repo or owner/*", envName, entry))
+			continue
 		}
 		if repo == "*" {
 			if owners == nil {
@@ -77,14 +80,30 @@ func parseRepoRules(envName, raw string) (map[string]struct{}, map[string]struct
 		}
 		repo = strings.TrimSuffix(repo, ".git")
 		if !isValidRepo(repo) || repo == "." || repo == ".." || strings.HasSuffix(repo, ".git") {
-			return nil, nil, fmt.Errorf("%s contains invalid repository in rule %q: expected owner/repo or owner/*", envName, entry)
+			errs = append(errs, fmt.Errorf("%s contains invalid repository in rule %q: expected owner/repo or owner/*", envName, entry))
+			continue
 		}
 		if repos == nil {
 			repos = make(map[string]struct{})
 		}
 		repos[owner+"/"+repo] = struct{}{}
 	}
+	if len(errs) > 0 {
+		return nil, nil, errors.Join(errs...)
+	}
 	return owners, repos, nil
+}
+
+type configError struct {
+	err error
+}
+
+func (e *configError) Error() string {
+	return e.err.Error()
+}
+
+func (e *configError) Unwrap() error {
+	return e.err
 }
 
 type config struct {
@@ -105,6 +124,28 @@ type config struct {
 	RepoPolicy            repoPolicy
 }
 
+func (c config) summary() string {
+	return strings.Join([]string{
+		"configuration valid",
+		fmt.Sprintf("LISTEN_ADDR=%s", c.Listen),
+		fmt.Sprintf("MAX_CONCURRENT=%d", c.Concurrency),
+		fmt.Sprintf("REQUESTS_PER_SECOND=%d", c.RequestsPerSec),
+		fmt.Sprintf("REQUEST_BURST=%d", c.Burst),
+		fmt.Sprintf("GIT_REQUEST_MAX_BYTES=%d", c.GitRequestBytes),
+		fmt.Sprintf("GIT_PUSH_MAX_BYTES=%d", c.GitPushBytes),
+		fmt.Sprintf("ENABLE_AUTH_PASSTHROUGH=%t", c.AuthPassthrough),
+		fmt.Sprintf("ENABLE_PUSH=%t", c.EnablePush),
+		fmt.Sprintf("ENABLE_RELEASE_DOWNLOAD=%t", c.EnableReleaseDownload),
+		fmt.Sprintf("ENABLE_ARCHIVE_DOWNLOAD=%t", c.EnableArchiveDownload),
+		fmt.Sprintf("ENABLE_RAW_DOWNLOAD=%t", c.EnableRawDownload),
+		fmt.Sprintf("ENABLE_LFS=%t", c.EnableLFS),
+		fmt.Sprintf("ENABLE_RELEASE_METADATA=%t", c.EnableReleaseMetadata),
+		fmt.Sprintf("ENABLE_LANDING_PAGE=%t", c.EnableLandingPage),
+		fmt.Sprintf("ALLOWED_REPOS=%d owners, %d repos", len(c.RepoPolicy.allowedOwners), len(c.RepoPolicy.allowedRepos)),
+		fmt.Sprintf("BLOCKED_REPOS=%d owners, %d repos", len(c.RepoPolicy.blockedOwners), len(c.RepoPolicy.blockedRepos)),
+	}, "\n")
+}
+
 func loadConfig() (config, error) {
 	c := config{
 		Listen:            resolveListenAddr(),
@@ -114,6 +155,27 @@ func loadConfig() (config, error) {
 		GitRequestBytes:   32 << 20,
 		GitPushBytes:      128 << 20,
 		EnableLandingPage: true,
+	}
+	var errs []error
+	if _, _, err := validateListenAddr(c.Listen); err != nil {
+		errs = append(errs, err)
+	}
+	for _, limit := range []struct {
+		name string
+		dest *int
+	}{
+		{"MAX_CONCURRENT", &c.Concurrency},
+		{"REQUESTS_PER_SECOND", &c.RequestsPerSec},
+		{"REQUEST_BURST", &c.Burst},
+	} {
+		if value, ok := os.LookupEnv(limit.name); ok {
+			n, err := strconv.Atoi(value)
+			if err != nil || n <= 0 || n > 10000 {
+				errs = append(errs, fmt.Errorf("%s must be an integer from 1 to 10000, got %q", limit.name, value))
+				continue
+			}
+			*limit.dest = n
+		}
 	}
 	for _, limit := range []struct {
 		name string
@@ -125,24 +187,14 @@ func loadConfig() (config, error) {
 		if value, ok := os.LookupEnv(limit.name); ok {
 			n, err := strconv.ParseInt(value, 10, 64)
 			if err != nil || n <= 0 {
-				return c, fmt.Errorf("%s must be a positive integer in bytes", limit.name)
+				errs = append(errs, fmt.Errorf("%s must be a positive integer in bytes, got %q", limit.name, value))
+				continue
 			}
 			if n > 1<<30 {
-				return c, fmt.Errorf("%s must be at most 1 GiB", limit.name)
+				errs = append(errs, fmt.Errorf("%s must be at most 1 GiB, got %q", limit.name, value))
+				continue
 			}
 			*limit.dest = n
-		}
-	}
-	for name, dest := range map[string]*int{
-		"MAX_CONCURRENT": &c.Concurrency, "REQUESTS_PER_SECOND": &c.RequestsPerSec,
-		"REQUEST_BURST": &c.Burst,
-	} {
-		if value, ok := os.LookupEnv(name); ok {
-			n, err := strconv.Atoi(value)
-			if err != nil || n <= 0 || n > 10000 {
-				return c, fmt.Errorf("%s must be an integer from 1 to 10000", name)
-			}
-			*dest = n
 		}
 	}
 	for _, b := range []struct {
@@ -161,23 +213,24 @@ func loadConfig() (config, error) {
 		if value, ok := os.LookupEnv(b.name); ok {
 			enabled, err := strconv.ParseBool(value)
 			if err != nil {
-				return c, fmt.Errorf("%s must be a boolean (true or false)", b.name)
+				errs = append(errs, fmt.Errorf("%s must be a boolean (true or false), got %q", b.name, value))
+				continue
 			}
 			*b.dest = enabled
 		}
 	}
-	if _, _, err := validateListenAddr(c.Listen); err != nil {
-		return c, err
-	}
 	if c.EnablePush && !c.AuthPassthrough {
-		return c, errors.New("ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true")
+		errs = append(errs, errors.New("ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true"))
 	}
 	var err error
 	if c.RepoPolicy.allowedOwners, c.RepoPolicy.allowedRepos, err = parseRepoRules("ALLOWED_REPOS", os.Getenv("ALLOWED_REPOS")); err != nil {
-		return c, err
+		errs = append(errs, err)
 	}
 	if c.RepoPolicy.blockedOwners, c.RepoPolicy.blockedRepos, err = parseRepoRules("BLOCKED_REPOS", os.Getenv("BLOCKED_REPOS")); err != nil {
-		return c, err
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return c, &configError{err: errors.Join(errs...)}
 	}
 	return c, nil
 }
@@ -192,14 +245,18 @@ func resolveListenAddr() string {
 func validateListenAddr(addr string) (string, string, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid LISTEN_ADDR: %w", err)
+		return "", "", fmt.Errorf("invalid LISTEN_ADDR %q: %w", addr, err)
 	}
+	var errs []error
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return "", "", errors.New("LISTEN_ADDR port must be an integer from 1 to 65535")
+		errs = append(errs, fmt.Errorf("LISTEN_ADDR port must be an integer from 1 to 65535, got %q", portStr))
 	}
 	if !isLoopbackHost(host) {
-		return "", "", errors.New("LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost)")
+		errs = append(errs, fmt.Errorf("LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost), got %q", host))
+	}
+	if len(errs) > 0 {
+		return "", "", errors.Join(errs...)
 	}
 	return host, strconv.Itoa(port), nil
 }

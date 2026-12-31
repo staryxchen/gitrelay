@@ -140,6 +140,7 @@ func TestParseCommand(t *testing.T) {
 	}{
 		{nil, cmdServe, true},
 		{[]string{}, cmdServe, true},
+		{[]string{"check-config"}, cmdCheckConfig, true},
 		{[]string{"healthcheck"}, cmdHealthcheck, true},
 		{[]string{"--version"}, cmdVersion, true},
 		{[]string{"version"}, cmdVersion, true},
@@ -149,6 +150,7 @@ func TestParseCommand(t *testing.T) {
 		{[]string{"-h"}, cmdHelp, true},
 		{[]string{"help"}, cmdHelp, true},
 		{[]string{"serve"}, 0, false},
+		{[]string{"check-config", "extra"}, 0, false},
 		{[]string{"--version", "extra"}, 0, false},
 		{[]string{"version", "extra"}, 0, false},
 		{[]string{"healthcheck", "extra"}, 0, false},
@@ -170,9 +172,15 @@ func TestCLIHelpContent(t *testing.T) {
 	if strings.Contains(cliUsage, "Environment:") {
 		t.Fatalf("cliUsage should remain concise, got %q", cliUsage)
 	}
-	_, envSection, ok := strings.Cut(cliHelp, "\nEnvironment:\n")
+	if !strings.Contains(cliUsage, "check-config") {
+		t.Fatalf("cliUsage missing check-config: %q", cliUsage)
+	}
+	commandsPart, envSection, ok := strings.Cut(cliHelp, "\nEnvironment:\n")
 	if !ok {
 		t.Fatalf("cliHelp missing Environment section:\n%s", cliHelp)
+	}
+	if !strings.Contains(commandsPart, "check-config") {
+		t.Fatalf("cliHelp Commands section missing check-config:\n%s", commandsPart)
 	}
 	wantVars := []struct {
 		name   string
@@ -326,6 +334,7 @@ func TestRunCLI(t *testing.T) {
 			&outFlag,
 			&errFlag,
 			info,
+			func() (string, error) { return "", errors.New("unexpected check-config call") },
 			func() error { return checkHealth(resolveListenAddr()) },
 			func() error {
 				_, err := loadConfig()
@@ -342,6 +351,7 @@ func TestRunCLI(t *testing.T) {
 			&outSub,
 			&errSub,
 			info,
+			func() (string, error) { return "", errors.New("unexpected check-config call") },
 			func() error { return errors.New("unexpected healthcheck call") },
 			func() error { return errors.New("unexpected server call") },
 		)
@@ -360,6 +370,7 @@ func TestRunCLI(t *testing.T) {
 				&stdout,
 				&stderr,
 				info,
+				func() (string, error) { called = true; return "", nil },
 				func() error { called = true; return checkHealth(resolveListenAddr()) },
 				func() error {
 					called = true
@@ -374,7 +385,7 @@ func TestRunCLI(t *testing.T) {
 	})
 
 	t.Run("unknown arguments exit 2 and write stderr", func(t *testing.T) {
-		for _, args := range [][]string{{"--unknown"}, {"version", "extra"}, {"--help", "extra"}, {"-h", "extra"}, {"help", "extra"}} {
+		for _, args := range [][]string{{"--unknown"}, {"check-config", "extra"}, {"version", "extra"}, {"--help", "extra"}, {"-h", "extra"}, {"help", "extra"}} {
 			var stdout, stderr bytes.Buffer
 			called := false
 			code := runCLI(
@@ -382,6 +393,7 @@ func TestRunCLI(t *testing.T) {
 				&stdout,
 				&stderr,
 				info,
+				func() (string, error) { called = true; return "", nil },
 				func() error { called = true; return nil },
 				func() error { called = true; return nil },
 			)
@@ -391,25 +403,40 @@ func TestRunCLI(t *testing.T) {
 		}
 	})
 
-	t.Run("healthcheck and server propagate status codes", func(t *testing.T) {
+	t.Run("check-config, healthcheck, and server propagate status codes", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func() error { return nil }, func() error { return errors.New("boom") }); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
+		if code := runCLI([]string{"check-config"}, &stdout, &stderr, info, func() (string, error) { return "configuration valid", nil }, func() error { return errors.New("boom") }, func() error { return errors.New("boom") }); code != 0 || stdout.String() != "configuration valid\n" || stderr.Len() != 0 {
+			t.Fatalf("check-config ok = (code=%d, stdout=%q, stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"check-config"}, &stdout, &stderr, info, func() (string, error) { return "", &configError{err: errors.New("bad config")} }, func() error { return nil }, func() error { return nil }); code != 1 || stdout.Len() != 0 || stderr.String() != "bad config\n" {
+			t.Fatalf("check-config fail = (code=%d, stdout=%q, stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func() (string, error) { return "", errors.New("boom") }, func() error { return nil }, func() error { return errors.New("boom") }); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
 			t.Fatalf("healthcheck ok = (code=%d, stdout=%q, stderr=%q), want (0, \"\", \"\")", code, stdout.String(), stderr.String())
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func() error { return errors.New("down") }, func() error { return nil }); code != 1 || stdout.Len() != 0 || stderr.String() != "down\n" {
+		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func() (string, error) { return "", nil }, func() error { return errors.New("down") }, func() error { return nil }); code != 1 || stdout.Len() != 0 || stderr.String() != "down\n" {
 			t.Fatalf("healthcheck fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"down\\n\")", code, stdout.String(), stderr.String())
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI(nil, &stdout, &stderr, info, func() error { return errors.New("down") }, func() error { return nil }); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
+		if code := runCLI(nil, &stdout, &stderr, info, func() (string, error) { return "", errors.New("boom") }, func() error { return errors.New("down") }, func() error { return nil }); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
 			t.Fatalf("serve ok = (code=%d, stdout=%q, stderr=%q), want (0, \"\", \"\")", code, stdout.String(), stderr.String())
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI(nil, &stdout, &stderr, info, func() error { return nil }, func() error { return errors.New("bind failed") }); code != 1 || stdout.Len() != 0 || stderr.Len() != 0 {
-			t.Fatalf("serve fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"\")", code, stdout.String(), stderr.String())
+		if code := runCLI(nil, &stdout, &stderr, info, func() (string, error) { return "", nil }, func() error { return nil }, func() error { return errors.New("bind failed") }); code != 1 || stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("serve runtime fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"\")", code, stdout.String(), stderr.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(nil, &stdout, &stderr, info, func() (string, error) { return "", nil }, func() error { return nil }, func() error { return &configError{err: errors.New("invalid env")} }); code != 1 || stdout.Len() != 0 || stderr.String() != "invalid env\n" {
+			t.Fatalf("serve config fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"invalid env\\n\")", code, stdout.String(), stderr.String())
 		}
 	})
 }
@@ -480,9 +507,35 @@ func TestChildProcess(t *testing.T) {
 		t.Fatalf("healthcheck closed = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
 
+	busyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { busyLn.Close() })
+	code, stdout, stderr = runCoverChild(t, "check-config", []string{"LISTEN_ADDR=" + busyLn.Addr().String(), "MAX_CONCURRENT=12", "ALLOWED_REPOS=my-org/*,golang/go"}, nil)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "configuration valid\n") || !strings.Contains(stdout, "LISTEN_ADDR="+busyLn.Addr().String()+"\n") || !strings.Contains(stdout, "MAX_CONCURRENT=12\n") || !strings.Contains(stdout, "ALLOWED_REPOS=1 owners, 1 repos\n") {
+		t.Fatalf("check-config valid = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCoverChild(t, "check-config", []string{"LISTEN_ADDR=0.0.0.0:8080", "MAX_CONCURRENT=0", "REQUEST_BURST=10001", "ENABLE_PUSH=true"}, nil)
+	wantMultiErr := strings.Join([]string{
+		`LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost), got "0.0.0.0"`,
+		`MAX_CONCURRENT must be an integer from 1 to 10000, got "0"`,
+		`REQUEST_BURST must be an integer from 1 to 10000, got "10001"`,
+		`ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true`,
+	}, "\n") + "\n"
+	if code != 1 || stdout != "" || stderr != wantMultiErr {
+		t.Fatalf("check-config invalid = (code=%d, stdout=%q, stderr=%q), want stderr=%q", code, stdout, stderr, wantMultiErr)
+	}
+
 	code, stdout, stderr = runCoverChild(t, "", []string{"LISTEN_ADDR=0.0.0.0:8080"}, nil)
-	if code != 1 || !strings.Contains(stdout, "loopback") || stderr != "" {
+	if code != 1 || !strings.Contains(stdout, `"msg":"service stopped"`) || !strings.Contains(stdout, "loopback") || stderr != "LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost), got \"0.0.0.0\"\n" {
 		t.Fatalf("listen = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCoverChild(t, "", []string{"LISTEN_ADDR=0.0.0.0:8080", "MAX_CONCURRENT=0", "REQUEST_BURST=10001", "ENABLE_PUSH=true"}, nil)
+	if code != 1 || !strings.Contains(stdout, `"msg":"service stopped"`) || stderr != wantMultiErr {
+		t.Fatalf("serve multi-invalid = (code=%d, stdout=%q, stderr=%q), want stderr=%q", code, stdout, stderr, wantMultiErr)
 	}
 
 	addr := reserveLoopbackAddr(t)
