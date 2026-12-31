@@ -335,11 +335,13 @@ func TestParseTargetErrorMessages(t *testing.T) {
 		name                 string
 		method               string
 		path                 string
+		allowPush            bool
 		allowRelease         bool
 		allowArchive         bool
 		allowRaw             bool
 		allowLFS             bool
 		allowReleaseMetadata bool
+		wantAllow            string
 		wantErr              string
 		forbid               []string
 	}{
@@ -347,15 +349,40 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			name:    "bare_repo_url",
 			method:  http.MethodGet,
 			path:    "/https://github.com/torvalds/linux",
-			wantErr: "missing GitHub path suffix: expected a Git Smart HTTP or supported download endpoint after <owner>/<repo>",
-			forbid:  []string{"invalid owner or repository", "torvalds", "linux"},
+			wantErr: "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP endpoint after <owner>/<repo> (for example, /info/refs?service=git-upload-pack)",
+			forbid:  []string{"invalid owner or repository", "download", "LFS", "torvalds", "linux"},
 		},
 		{
 			name:    "bare_repo_url_with_dotgit",
 			method:  http.MethodGet,
 			path:    "/https://github.com/torvalds/linux.git",
-			wantErr: "missing GitHub path suffix: expected a Git Smart HTTP or supported download endpoint after <owner>/<repo>",
-			forbid:  []string{"invalid owner or repository", "torvalds", "linux"},
+			wantErr: "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP endpoint after <owner>/<repo> (for example, /info/refs?service=git-upload-pack)",
+			forbid:  []string{"invalid owner or repository", "download", "LFS", "torvalds", "linux"},
+		},
+		{
+			name:         "bare_repo_url_download_enabled",
+			method:       http.MethodGet,
+			path:         "/https://github.com/torvalds/linux",
+			allowRelease: true,
+			wantErr:      "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP or enabled download endpoint after <owner>/<repo>",
+			forbid:       []string{"LFS", "torvalds", "linux"},
+		},
+		{
+			name:     "bare_repo_url_lfs_enabled",
+			method:   http.MethodGet,
+			path:     "/https://github.com/torvalds/linux",
+			allowLFS: true,
+			wantErr:  "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP or Git LFS endpoint after <owner>/<repo>",
+			forbid:   []string{"download", "torvalds", "linux"},
+		},
+		{
+			name:     "bare_repo_url_download_and_lfs_enabled",
+			method:   http.MethodGet,
+			path:     "/https://github.com/torvalds/linux",
+			allowRaw: true,
+			allowLFS: true,
+			wantErr:  "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP, enabled download, or Git LFS endpoint after <owner>/<repo>",
+			forbid:   []string{"torvalds", "linux"},
 		},
 		{
 			name:    "owner_only_url",
@@ -504,12 +531,47 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			forbid:               []string{"evil.example"},
 		},
 		{
-			name:     "lfs_storage_wrong_method",
-			method:   http.MethodPost,
-			path:     "/https://objects.githubusercontent.com/bucket/item?sig=secret",
-			allowLFS: true,
-			wantErr:  "unsupported HTTP method for Git LFS object download",
-			forbid:   []string{"objects.githubusercontent.com", "secret"},
+			name:      "lfs_storage_wrong_method",
+			method:    http.MethodPost,
+			path:      "/https://objects.githubusercontent.com/bucket/item?sig=secret",
+			allowLFS:  true,
+			wantAllow: "GET",
+			wantErr:   "unsupported HTTP method for Git LFS object download; allowed: GET",
+			forbid:    []string{"objects.githubusercontent.com", "secret"},
+		},
+		{
+			name:                 "api_metadata_wrong_method_enabled",
+			method:               http.MethodPost,
+			path:                 "/https://api.github.com/repos/secret-org/secret-repo/releases/latest",
+			allowReleaseMetadata: true,
+			wantAllow:            "GET, HEAD",
+			wantErr:              "unsupported HTTP method for GitHub API metadata; allowed: GET, HEAD",
+			forbid:               []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:      "api_metadata_wrong_method_disabled",
+			method:    http.MethodPost,
+			path:      "/https://api.github.com/repos/secret-org/secret-repo/releases/latest",
+			wantAllow: "GET",
+			wantErr:   "unsupported HTTP method for GitHub API metadata; allowed: GET",
+			forbid:    []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:      "raw_host_wrong_method_enabled",
+			method:    http.MethodPost,
+			path:      "/https://raw.githubusercontent.com/secret-org/secret-repo/main/secret.txt",
+			allowRaw:  true,
+			wantAllow: "GET, HEAD",
+			wantErr:   "unsupported HTTP method for raw file download; allowed: GET, HEAD",
+			forbid:    []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
+			name:      "raw_host_wrong_method_disabled",
+			method:    http.MethodPost,
+			path:      "/https://raw.githubusercontent.com/secret-org/secret-repo/main/secret.txt",
+			wantAllow: "GET",
+			wantErr:   "unsupported HTTP method for raw file download; allowed: GET",
+			forbid:    []string{"secret-org", "secret-repo", "secret.txt"},
 		},
 		{
 			name:     "lfs_storage_unsafe_path",
@@ -524,15 +586,17 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			method:       http.MethodPost,
 			path:         "/https://github.com/secret-org/secret-repo/releases/download/v1/a.zip",
 			allowRelease: true,
-			wantErr:      "unsupported HTTP method for release download",
+			wantAllow:    "GET, HEAD",
+			wantErr:      "unsupported HTTP method for release download; allowed: GET, HEAD",
 			forbid:       []string{"secret-org", "secret-repo", "a.zip"},
 		},
 		{
-			name:    "release_wrong_method_disabled",
-			method:  http.MethodPost,
-			path:    "/https://github.com/secret-org/secret-repo/releases/download/v1/a.zip",
-			wantErr: "unsupported HTTP method for release download",
-			forbid:  []string{"secret-org", "secret-repo", "a.zip"},
+			name:      "release_wrong_method_disabled",
+			method:    http.MethodPost,
+			path:      "/https://github.com/secret-org/secret-repo/releases/download/v1/a.zip",
+			wantAllow: "GET",
+			wantErr:   "unsupported HTTP method for release download; allowed: GET",
+			forbid:    []string{"secret-org", "secret-repo", "a.zip"},
 		},
 		{
 			name:         "release_query_params_enabled",
@@ -584,15 +648,17 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			method:       http.MethodPost,
 			path:         "/https://github.com/secret-org/secret-repo/archive/refs/heads/main.tar.gz",
 			allowArchive: true,
-			wantErr:      "unsupported HTTP method for archive download",
+			wantAllow:    "GET, HEAD",
+			wantErr:      "unsupported HTTP method for archive download; allowed: GET, HEAD",
 			forbid:       []string{"secret-org", "secret-repo", "main.tar.gz"},
 		},
 		{
-			name:    "archive_wrong_method_disabled",
-			method:  http.MethodPost,
-			path:    "/https://github.com/secret-org/secret-repo/archive/refs/heads/main.tar.gz",
-			wantErr: "unsupported HTTP method for archive download",
-			forbid:  []string{"secret-org", "secret-repo", "main.tar.gz"},
+			name:      "archive_wrong_method_disabled",
+			method:    http.MethodPost,
+			path:      "/https://github.com/secret-org/secret-repo/archive/refs/heads/main.tar.gz",
+			wantAllow: "GET",
+			wantErr:   "unsupported HTTP method for archive download; allowed: GET",
+			forbid:    []string{"secret-org", "secret-repo", "main.tar.gz"},
 		},
 		{
 			name:         "archive_query_params_enabled",
@@ -640,19 +706,21 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			forbid:  []string{"secret-org", "secret-repo", "main.tar.gz"},
 		},
 		{
-			name:     "github_raw_wrong_method_enabled",
-			method:   http.MethodPost,
-			path:     "/https://github.com/secret-org/secret-repo/raw/main/secret.txt",
-			allowRaw: true,
-			wantErr:  "unsupported HTTP method for raw file download",
-			forbid:   []string{"secret-org", "secret-repo", "secret.txt"},
+			name:      "github_raw_wrong_method_enabled",
+			method:    http.MethodPost,
+			path:      "/https://github.com/secret-org/secret-repo/raw/main/secret.txt",
+			allowRaw:  true,
+			wantAllow: "GET, HEAD",
+			wantErr:   "unsupported HTTP method for raw file download; allowed: GET, HEAD",
+			forbid:    []string{"secret-org", "secret-repo", "secret.txt"},
 		},
 		{
-			name:    "github_raw_wrong_method_disabled",
-			method:  http.MethodPost,
-			path:    "/https://github.com/secret-org/secret-repo/raw/main/secret.txt",
-			wantErr: "unsupported HTTP method for raw file download",
-			forbid:  []string{"secret-org", "secret-repo", "secret.txt"},
+			name:      "github_raw_wrong_method_disabled",
+			method:    http.MethodPost,
+			path:      "/https://github.com/secret-org/secret-repo/raw/main/secret.txt",
+			wantAllow: "GET",
+			wantErr:   "unsupported HTTP method for raw file download; allowed: GET",
+			forbid:    []string{"secret-org", "secret-repo", "secret.txt"},
 		},
 		{
 			name:     "github_raw_query_params_enabled",
@@ -700,23 +768,129 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			forbid:  []string{"secret-org", "secret-repo", "secret.txt"},
 		},
 		{
+			name:      "info_refs_wrong_method",
+			method:    http.MethodPost,
+			path:      "/https://github.com/secret-org/secret-repo.git/info/refs?service=git-upload-pack",
+			wantAllow: "GET",
+			wantErr:   "unsupported HTTP method for Git Smart HTTP info/refs; allowed: GET",
+			forbid:    []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:    "info_refs_missing_service_push_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/secret-org/secret-repo.git/info/refs",
+			wantErr: "missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack",
+			forbid:  []string{"git-receive-pack", "secret-org", "secret-repo"},
+		},
+		{
+			name:      "info_refs_missing_service_push_enabled",
+			method:    http.MethodGet,
+			path:      "/https://github.com/secret-org/secret-repo.git/info/refs",
+			allowPush: true,
+			wantErr:   "missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack or ?service=git-receive-pack",
+			forbid:    []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:    "info_refs_invalid_service_no_echo",
+			method:  http.MethodGet,
+			path:    "/https://github.com/secret-org/secret-repo.git/info/refs?service=secret-svc",
+			wantErr: "missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack",
+			forbid:  []string{"secret-svc", "secret-org", "secret-repo"},
+		},
+		{
+			name:      "upload_pack_wrong_method",
+			method:    http.MethodGet,
+			path:      "/https://github.com/secret-org/secret-repo.git/git-upload-pack",
+			wantAllow: "POST",
+			wantErr:   "unsupported HTTP method for git-upload-pack; allowed: POST",
+			forbid:    []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:    "upload_pack_query_rejected",
+			method:  http.MethodPost,
+			path:    "/https://github.com/secret-org/secret-repo.git/git-upload-pack?token=supersecret",
+			wantErr: "query parameters are not supported for git-upload-pack",
+			forbid:  []string{"token", "supersecret", "secret-org", "secret-repo"},
+		},
+		{
+			name:      "receive_pack_wrong_method_disabled",
+			method:    http.MethodGet,
+			path:      "/https://github.com/secret-org/secret-repo.git/git-receive-pack",
+			wantAllow: "POST",
+			wantErr:   "unsupported HTTP method for git-receive-pack; allowed: POST",
+			forbid:    []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:      "receive_pack_wrong_method_enabled",
+			method:    http.MethodGet,
+			path:      "/https://github.com/secret-org/secret-repo.git/git-receive-pack",
+			allowPush: true,
+			wantAllow: "POST",
+			wantErr:   "unsupported HTTP method for git-receive-pack; allowed: POST",
+			forbid:    []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:      "lfs_batch_wrong_method_disabled",
+			method:    http.MethodGet,
+			path:      "/https://github.com/secret-org/secret-repo.git/info/lfs/objects/batch",
+			wantAllow: "POST",
+			wantErr:   "unsupported HTTP method for Git LFS batch API; allowed: POST",
+			forbid:    []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:      "lfs_batch_wrong_method_enabled",
+			method:    http.MethodGet,
+			path:      "/https://github.com/secret-org/secret-repo.git/info/lfs/objects/batch",
+			allowLFS:  true,
+			wantAllow: "POST",
+			wantErr:   "unsupported HTTP method for Git LFS batch API; allowed: POST",
+			forbid:    []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:    "blob_url_raw_disabled",
+			method:  http.MethodGet,
+			path:    "/https://github.com/secret-org/secret-repo/blob/main/secret-dir/README.md",
+			wantErr: "GitHub web /blob/ pages are not proxied: use a Git Smart HTTP endpoint (for example, /info/refs?service=git-upload-pack)",
+			forbid:  []string{"/raw/", "raw.githubusercontent.com", "secret-org", "secret-repo", "secret-dir", "README.md"},
+		},
+		{
+			name:     "blob_url_raw_enabled",
+			method:   http.MethodGet,
+			path:     "/https://github.com/secret-org/secret-repo/blob/main/secret-dir/README.md",
+			allowRaw: true,
+			wantErr:  "GitHub web /blob/ pages are not proxied: use a /raw/ or https://raw.githubusercontent.com URL instead",
+			forbid:   []string{"secret-org", "secret-repo", "secret-dir", "README.md"},
+		},
+		{
 			name:    "unsupported_github_path",
 			method:  http.MethodGet,
-			path:    "/https://github.com/o/r/blob/main/README.md",
+			path:    "/https://github.com/secret-org/secret-repo/tree/main/docs",
 			wantErr: "unsupported GitHub path or HTTP method: only Git Smart HTTP and enabled download or LFS endpoints are supported",
-			forbid:  []string{"README.md"},
+			forbid:  []string{"secret-org", "secret-repo", "docs"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := httptest.NewRequest(tt.method, tt.path, nil)
-			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, false, tt.allowRelease, tt.allowArchive, tt.allowRaw, tt.allowLFS, tt.allowReleaseMetadata)
+			_, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, tt.allowPush, tt.allowRelease, tt.allowArchive, tt.allowRaw, tt.allowLFS, tt.allowReleaseMetadata)
 			if err == nil {
 				t.Fatalf("expected error %q, got nil", tt.wantErr)
 			}
 			if errors.Is(err, errFeatureDisabled) {
-				t.Fatalf("expected 400 error %q, got errFeatureDisabled: %v", tt.wantErr, err)
+				t.Fatalf("expected error %q, got errFeatureDisabled: %v", tt.wantErr, err)
+			}
+			var methodErr methodNotAllowedError
+			gotMethodErr := errors.As(err, &methodErr)
+			if tt.wantAllow != "" {
+				if !gotMethodErr {
+					t.Fatalf("expected methodNotAllowedError with Allow=%q, got %T: %v", tt.wantAllow, err, err)
+				}
+				if methodErr.allow != tt.wantAllow {
+					t.Fatalf("allow=%q, want %q", methodErr.allow, tt.wantAllow)
+				}
+			} else if gotMethodErr {
+				t.Fatalf("expected 400 error %q, got methodNotAllowedError(%q): %v", tt.wantErr, methodErr.allow, err)
 			}
 			if err.Error() != tt.wantErr {
 				t.Fatalf("err=%q, want %q", err.Error(), tt.wantErr)
