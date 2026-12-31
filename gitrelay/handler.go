@@ -456,6 +456,14 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	target, err := parseTarget(r.Method, r.URL.EscapedPath(), r.URL.RawQuery, h.cfg.EnablePush, h.cfg.EnableReleaseDownload, h.cfg.EnableArchiveDownload, h.cfg.EnableRawDownload, h.cfg.EnableLFS, h.cfg.EnableReleaseMetadata)
 	if err != nil {
+		var methodErr methodNotAllowedError
+		if errors.As(err, &methodErr) {
+			h.stats.rejectedMethod.Add(1)
+			errorKind = "method_not_allowed"
+			w.Header().Set("Allow", methodErr.allow)
+			http.Error(w, methodErr.Error(), http.StatusMethodNotAllowed)
+			return
+		}
 		if errors.Is(err, errFeatureDisabled) {
 			errorKind = "feature_disabled"
 			if errors.Is(err, errLFSDisabled) {
@@ -973,7 +981,7 @@ func copyResponseHeaders(dst, src http.Header, statusCode int, action gitAction,
 			copyHeader(name)
 		}
 	case action == actionReleaseMetadata:
-		for _, name := range [...]string{"ETag", "Last-Modified", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After"} {
+		for _, name := range [...]string{"ETag", "Last-Modified", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After", "Link"} {
 			copyHeader(name)
 		}
 	default:
