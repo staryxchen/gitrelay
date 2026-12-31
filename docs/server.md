@@ -459,7 +459,7 @@ curl -s http://127.0.0.1:8080/metrics
 
 ## 7. 上线验收
 
-在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若服务端同时开启多项可选能力，需一并传入全部已开启能力对应的 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL`、`E2E_ARCHIVE_URL`、`E2E_RAW_URL`、`E2E_LFS_REPO` 与 `E2E_RELEASE_METADATA_REPO`，或仅做单项校验时附带 `--skip-disabled-checks`；若服务端设置了 `ENABLE_LANDING_PAGE=false`，需同时传入 `E2E_LANDING_PAGE=false` 或 `--landing-page-disabled`），确认全部用例通过：
+在白名单客户端机器按 [客户端使用指南](client.md) 执行 `./scripts/verify-e2e.sh https://relay.example.com`（若服务端同时开启多项可选能力，需一并传入全部已开启能力对应的 `E2E_PRIVATE_REPO`、`E2E_PUSH_REPO`、`E2E_RELEASE_URL`、`E2E_ARCHIVE_URL`、`E2E_RAW_URL`、`E2E_LFS_REPO` 与 `E2E_RELEASE_METADATA_REPO`（可搭配 `E2E_RELEASE_METADATA_TAG` 校验 `/releases/tags/<tag>` 及斜杠/`%2F` 标签），或仅做单项校验时附带 `--skip-disabled-checks`；若服务端设置了 `ENABLE_LANDING_PAGE=false`，需同时传入 `E2E_LANDING_PAGE=false` 或 `--landing-page-disabled`），确认全部用例通过：
 
 ```sh
 E2E_PRIVATE_REPO=OWNER/PRIVATE_REPO \
@@ -469,7 +469,23 @@ E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz \
 E2E_RAW_URL=https://raw.githubusercontent.com/OWNER/REPO/main/README.md \
 E2E_LFS_REPO=OWNER/LFS_REPO \
 E2E_RELEASE_METADATA_REPO=OWNER/REPO \
+E2E_RELEASE_METADATA_TAG=v1/sub/v1.0.0 \
   ./scripts/verify-e2e.sh https://relay.example.com
+```
+
+若服务端配置了 `ALLOWED_REPOS` 或 `BLOCKED_REPOS` 仓库访问策略，默认测试仓库（`staryxchen/gitrelay` 与 `golang/example`）会因未命中白名单返回 `403`；此时需通过 `E2E_REPO`、`E2E_LARGE_REPO`（或 `--skip-large`）指定白名单内的公开仓库，并可传入 `E2E_BLOCKED_REPO`（须与 `E2E_REPO` 不同）同时验证被拦截仓库返回 HTTP `403` 且响应体包含 `repository not allowed`：
+
+```sh
+# 白名单/黑名单策略中继验收（指定允许仓库与被拦截仓库）
+E2E_REPO=my-org/allowed-repo \
+E2E_LARGE_REPO=my-org/allowed-large-repo \
+E2E_BLOCKED_REPO=my-org/blocked-repo \
+  ./scripts/verify-e2e.sh https://relay.example.com
+
+# 白名单中仅放行单个公开仓库时，可用 --skip-large 跳过大仓库浅克隆
+E2E_REPO=my-org/allowed-repo \
+E2E_BLOCKED_REPO=my-org/blocked-repo \
+  ./scripts/verify-e2e.sh --skip-large https://relay.example.com
 ```
 
 同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。

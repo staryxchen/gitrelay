@@ -145,16 +145,31 @@ curl -fsS "https://relay.example.com/api.github.com/repos/OWNER/REPO/tags?per_pa
 
 服务端按 [服务端部署与运维](server.md) 开启可选能力后，可通过环境变量扩展同一脚本（填写不带 `.git` 后缀的 `OWNER/REPO`；脚本固定 `GIT_TERMINAL_PROMPT=0` 并复用本机 `credential.helper`）。默认情况下，凡是未设置的 `E2E_*` 变量都会触发对应的“默认关闭”边界断言；因此当服务端同时开启多项可选能力时，需一次性传入全部已开启能力对应的 `E2E_*` 变量，或添加 `--skip-disabled-checks` 仅校验目标单项能力：
 
+- `E2E_REPO=OWNER/REPO`：覆盖默认公开克隆测试仓库（默认 `staryxchen/gitrelay`）；当服务端配置了 `ALLOWED_REPOS` / `BLOCKED_REPOS` 时，请设为白名单内的公开仓库。
+- `E2E_LARGE_REPO=OWNER/REPO`（或传入 `--skip-large`）：覆盖第 3 步浅克隆测试仓库（默认 `golang/example`）；在 `ALLOWED_REPOS` 中继上可改为白名单内仓库，或传入 `--skip-large` 跳过浅克隆校验。
+- `E2E_BLOCKED_REPO=OWNER/REPO`：验证 `ALLOWED_REPOS` / `BLOCKED_REPOS` 仓库拦截策略（须与 `E2E_REPO` 不同，大小写不敏感）；脚本会探测 `GET /https://github.com/<E2E_BLOCKED_REPO>.git/info/refs?service=git-upload-pack`，仅当返回 HTTP `403` 且响应体包含 `repository not allowed` 时通过。
 - `E2E_PRIVATE_REPO=OWNER/REPO`：验证无凭据探针返回 `401` 与 `WWW-Authenticate`，随后完成浅克隆与 `fetch --prune`；未设置 `E2E_PUSH_REPO` 且未传 `--skip-disabled-checks` 时还会检查推送被只读边界拒绝。
 - `E2E_PUSH_REPO=OWNER/REPO`：验证 `git push`，须与公开测试仓库 `E2E_REPO` 不同（可与 `E2E_PRIVATE_REPO` 指向同一可写私密测试仓库）。脚本会创建临时空提交并推送至 `refs/heads/gitrelay-e2e-<随机后缀>`，拉取确认后自动删除该分支；设置后仅向 `E2E_PUSH_REPO` 发送 `git-receive-pack`。
 - `E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/...`：验证开启 `ENABLE_RELEASE_DOWNLOAD=true` 后的公开 Release 资产流式下载（支持多段斜杠标签如 `v1/sub/v1.0.0` 与 `%2F` 编码标签；不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`Range: bytes=0-63` 的 `206` 断点续传与携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
 - `E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/...`：验证开启 `ENABLE_ARCHIVE_DOWNLOAD=true` 后的公开 Archive 源码包流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`GET 200` 非空流与携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
 - `E2E_RAW_URL=https://raw.githubusercontent.com/OWNER/REPO/REF/PATH`（或 `https://github.com/OWNER/REPO/raw/REF/PATH`）：验证开启 `ENABLE_RAW_DOWNLOAD=true` 后的公开 Raw 文件流式下载（不开启客户端 `-L` 重定向，依次校验服务端跟随后的 `HEAD 200`、`GET 200` 非空响应或 `Range: bytes=0-63` 的 `206` 断点续传，以及携带查询参数返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
 - `E2E_LFS_REPO=OWNER/REPO`：验证开启 `ENABLE_LFS=true` 后的只读 Git LFS 行为（校验 `upload` batch 返回 `403`、携带查询参数返回 `400`、`download` batch 返回 `200` 且将 `href` 改写为中继地址，以及白名单对象存储流式下载）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
-- `E2E_RELEASE_METADATA_REPO=OWNER/REPO`：验证开启 `ENABLE_RELEASE_METADATA=true` 后的公开只读 Release/Tag 元数据 API（依次校验 `/releases/latest` 的 `HEAD 200` 与 `GET 200` 非空响应、`/tags?per_page=1&page=1` 的 `GET 200` 非空响应、`/issues` 与带查询参数的 `/releases/latest?extra=1` 返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
+- `E2E_RELEASE_METADATA_REPO=OWNER/REPO`：验证开启 `ENABLE_RELEASE_METADATA=true` 后的公开只读 Release/Tag 元数据 API（依次校验 `/releases/latest` 的 `HEAD 200` 与 `GET 200` 非空响应、`/tags?per_page=1&page=1` 的 `GET 200` 非空响应、路径穿越标签 `/releases/tags/v1%2F..%2Fv2` 返回 `400`、`/issues` 与带查询参数的 `/releases/latest?extra=1` 返回 `400`）；未设置且未传 `--skip-disabled-checks` 时会检查默认关闭返回 `403`。
+- `E2E_RELEASE_METADATA_TAG=TAG`：与 `E2E_RELEASE_METADATA_REPO` 配合使用，验证 `/releases/tags/<TAG>` 返回 `GET 200` 非空响应（支持多段斜杠标签如 `v1/sub/v1.0.0` 与 `%2F` 编码标签如 `v1%2Fsub%2Fv1.0.0`，发请求前按服务端边界校验最多 16 段总路径、512 字节路径上限、单段 255 字节及禁止空段/点穿越）。
 - `E2E_LANDING_PAGE=false`（或传入 `--landing-page-disabled`）：默认校验 `GET /` 返回 `200`、`text/plain` 与 `service: gitrelay` / `capabilities:` 标记；当服务端设置了 `ENABLE_LANDING_PAGE=false` 时，设为 `false` 或传入 `--landing-page-disabled` 以改为断言 `GET /` 返回 `400`。
 
 ```sh
+# 服务端配置 ALLOWED_REPOS / BLOCKED_REPOS 时，覆盖默认仓库并校验策略拦截
+E2E_REPO=my-org/allowed-repo \
+E2E_LARGE_REPO=my-org/allowed-large-repo \
+E2E_BLOCKED_REPO=my-org/blocked-repo \
+  ./scripts/verify-e2e.sh https://relay.example.com
+
+# 若白名单仅放行单个公开仓库，可附带 --skip-large 跳过大仓库浅克隆
+E2E_REPO=my-org/allowed-repo \
+E2E_BLOCKED_REPO=my-org/blocked-repo \
+  ./scripts/verify-e2e.sh --skip-large https://relay.example.com
+
 # 服务端同时开启多项可选能力时，一并传入全部已开启能力对应的 E2E_* 变量
 E2E_PRIVATE_REPO=OWNER/PRIVATE_REPO \
 E2E_PUSH_REPO=OWNER/PUSH_REPO \
@@ -163,6 +178,7 @@ E2E_ARCHIVE_URL=https://github.com/OWNER/REPO/archive/refs/heads/main.tar.gz \
 E2E_RAW_URL=https://raw.githubusercontent.com/OWNER/REPO/main/README.md \
 E2E_LFS_REPO=OWNER/LFS_REPO \
 E2E_RELEASE_METADATA_REPO=OWNER/REPO \
+E2E_RELEASE_METADATA_TAG=v1/sub/v1.0.0 \
   ./scripts/verify-e2e.sh https://relay.example.com
 
 # 仅针对多能力中继执行单项校验时，使用 --skip-disabled-checks 跳过其余默认关闭断言
