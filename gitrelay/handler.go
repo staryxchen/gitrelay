@@ -866,7 +866,7 @@ func isLFSBatchRoute(r *http.Request) bool {
 }
 
 func isRawDownloadRoute(escapedPath string) bool {
-	if isPublicDownloadRoute(escapedPath, "raw") {
+	if isPublicDownloadRoute(escapedPath, "raw") || isPublicDownloadRoute(escapedPath, "blob") {
 		return true
 	}
 	raw := normalizeUpstreamPrefix(escapedPath)
@@ -1053,6 +1053,7 @@ func renderLandingPage(cfg config) string {
 	if cfg.EnableRawDownload {
 		b.WriteString("  raw_download: https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>\n")
 		b.WriteString("  raw_github: https://relay.example.com/https://github.com/<owner>/<repo>/raw/<ref>/<path>\n")
+		b.WriteString("  raw_blob: https://relay.example.com/https://github.com/<owner>/<repo>/blob/<ref>/<path> (rewritten to raw.githubusercontent.com)\n")
 	}
 	if cfg.EnableLFS {
 		b.WriteString("  lfs_batch: POST https://relay.example.com/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)\n")

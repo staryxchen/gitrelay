@@ -27,7 +27,7 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 
 ## 核心特性
 
-- **协议与路径兼容**：支持 Git Smart HTTP v0/v2、`gzip` 请求体，兼容带/不带 `.git` 后缀写法以及改名仓库的 `info/refs` 安全重定向；可选支持公开 Release 资产（`HEAD` 与 `Range` 断点续传）、公开 Archive 源码包（`.tar.gz` / `.zip`）与公开 Raw 文件（`raw.githubusercontent.com` 及 `github.com/.../raw/...`）受限 2 跳服务端流式下载、只读 Git LFS batch 改写与白名单对象存储流式拉取，以及公开 Release/Tag 元数据 API（`ENABLE_RELEASE_METADATA`，`api.github.com` 5 个只读端点，支持 `304` 条件缓存）。
+- **协议与路径兼容**：支持 Git Smart HTTP v0/v2、`gzip` 请求体，兼容带/不带 `.git` 后缀写法以及改名仓库的 `info/refs` 安全重定向；可选支持公开 Release 资产（`HEAD` 与 `Range` 断点续传）、公开 Archive 源码包（`.tar.gz` / `.zip`）与公开 Raw 文件（`raw.githubusercontent.com`、`github.com/.../raw/...` 及直接改写至 `raw.githubusercontent.com` 的 `github.com/.../blob/...`）受限 2 跳服务端流式下载、只读 Git LFS batch 改写与白名单对象存储流式拉取，以及公开 Release/Tag 元数据 API（`ENABLE_RELEASE_METADATA`，`api.github.com` 5 个只读端点，支持 `304` 条件缓存）。
 - **零依赖低配裁剪**：仅使用 Go 标准库实现，无本地磁盘缓存，固定 32 KiB 缓冲池流式转发并原样透传压缩流。
 - **分层安全隔离**：进程强制仅监听本机回环地址，TLS 与公网访问控制（源 IP 白名单、mTLS 等）统一交由宿主机反代（Caddy / Nginx）。
 - **零服务端凭据**：不保存常驻 PAT，私密仓库与 `git push` 均通过默认关闭的显式开关按需透传客户端凭据；公开 Release / Archive / Raw 下载、LFS 对象存储下载及公开 Release/Tag 元数据 API（`ENABLE_RELEASE_METADATA`）绝不透传 `Authorization` 或 `Cookie`。
@@ -42,7 +42,7 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 | `git push` 推送 | `ENABLE_PUSH` | `false` | 放行 `git-receive-pack`（启动时要求同时开启 `ENABLE_AUTH_PASSTHROUGH=true`） |
 | 公开 Release 资产下载 | `ENABLE_RELEASE_DOWNLOAD` | `false` | 放行 `GET`/`HEAD`，支持 `Range` 断点续传与最多 2 跳白名单域名流式跟随，零凭据透传 |
 | 公开 Archive 源码包下载 | `ENABLE_ARCHIVE_DOWNLOAD` | `false` | 放行 `GET`/`HEAD`（`.tar.gz`/`.zip`），最多 2 跳跟随至 `codeload.github.com`，零凭据透传 |
-| 公开 Raw 文件下载 | `ENABLE_RAW_DOWNLOAD` | `false` | 放行 `GET`/`HEAD` 访问 `raw.githubusercontent.com` 与 `github.com/.../raw/...`，支持 `Range` 与最多 2 跳跟随，零凭据透传 |
+| 公开 Raw 文件下载 | `ENABLE_RAW_DOWNLOAD` | `false` | 放行 `GET`/`HEAD` 访问 `raw.githubusercontent.com`、`github.com/.../raw/...` 与 `github.com/.../blob/...`（直接改写至 `raw.githubusercontent.com`，不代理 HTML），支持 `Range` 与最多 2 跳跟随，零凭据透传 |
 | 只读 Git LFS 拉取 | `ENABLE_LFS` | `false` | 放行 LFS batch 下载并改写 `href` 至中继，流式代理白名单对象存储下载（零存储凭据透传） |
 | 公开 Release/Tag 元数据 API | `ENABLE_RELEASE_METADATA` | `false` | 放行 `GET`/`HEAD` 查询 `api.github.com` 5 个只读 Release/Tag 端点（`4 MiB` 上限，零凭据透传，支持 `304` 条件缓存） |
 | 根路径纯文本用法与能力页 | `ENABLE_LANDING_PAGE` | `true` | 在 `GET /` 返回 `text/plain` 用法模板与当前实例已开启的能力清单；设为 `false` 时返回 `400` |
@@ -85,7 +85,7 @@ git clone https://relay.example.com/https://github.com/OWNER/REPO.git
 ## 不支持
 
 - 客户端直接访问除 `github.com` 以外的任意域名（服务端仅在显式开启对应开关时，按隔离白名单放行 Release/Archive 重定向、`ENABLE_RAW_DOWNLOAD=true` 时的 `raw.githubusercontent.com`、`ENABLE_LFS=true` 时的 GitHub LFS 对象存储主机，或 `ENABLE_RELEASE_METADATA=true` 时 `api.github.com` 的 5 个只读 Release/Tag 元数据端点）。
-- 私有仓库的 Release 附件、源码 Archive 或 Raw 文件、GitHub `/blob/` 网页路径和 GitHub 网页镜像。
+- 私有仓库的 Release 附件、源码 Archive 或 Raw 文件和 GitHub 网页镜像（`/blob/` 仅在 `ENABLE_RAW_DOWNLOAD=true` 时直接改写为 `raw.githubusercontent.com` 原始文件拉取，不代理 HTML 页面）。
 - HTTP `CONNECT` 正向隧道、Git LFS 对象上传（`PUT`）与非 GitHub 第三方 LFS 服务器。
 - 本地磁盘缓存与服务端常驻 GitHub 凭据存储。
 
