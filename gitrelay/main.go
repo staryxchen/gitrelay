@@ -26,20 +26,22 @@ type cliCommand uint8
 
 const (
 	cmdServe cliCommand = iota + 1
+	cmdCheckConfig
 	cmdHealthcheck
 	cmdVersion
 	cmdHelp
 )
 
-const cliUsage = "usage: gitrelay [healthcheck | --version | version | --help | -h | help]"
+const cliUsage = "usage: gitrelay [check-config | healthcheck | --version | version | --help | -h | help]"
 
 const cliHelp = cliUsage + `
 
 Commands:
-  (none)       Start the gitrelay HTTP server
-  healthcheck  Check the /healthz endpoint on LISTEN_ADDR (default 127.0.0.1:8080)
-  version      Print version and build metadata (--version)
-  help         Show this help message (--help, -h)
+  (none)        Start the gitrelay HTTP server
+  check-config  Validate environment configuration without starting the server
+  healthcheck   Check the /healthz endpoint on LISTEN_ADDR (default 127.0.0.1:8080)
+  version       Print version and build metadata (--version)
+  help          Show this help message (--help, -h)
 
 Environment:
   LISTEN_ADDR              Loopback listen address (default 127.0.0.1:8080; 127.0.0.1, ::1, or localhost; port 1-65535)
@@ -75,6 +77,8 @@ func parseCommand(args []string) (cliCommand, error) {
 		return cmdServe, nil
 	case 1:
 		switch args[0] {
+		case "check-config":
+			return cmdCheckConfig, nil
 		case "healthcheck":
 			return cmdHealthcheck, nil
 		case "--version", "version":
@@ -134,7 +138,15 @@ func readBuildInfo() *debug.BuildInfo {
 	return info
 }
 
-func runCLI(args []string, stdout, stderr io.Writer, info buildInfo, runHealthcheck func() error, runServer func() error) int {
+func checkConfig() (string, error) {
+	c, err := loadConfig()
+	if err != nil {
+		return "", err
+	}
+	return c.summary(), nil
+}
+
+func runCLI(args []string, stdout, stderr io.Writer, info buildInfo, runCheckConfig func() (string, error), runHealthcheck func() error, runServer func() error) int {
 	cmd, err := parseCommand(args)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -147,6 +159,14 @@ func runCLI(args []string, stdout, stderr io.Writer, info buildInfo, runHealthch
 	case cmdVersion:
 		fmt.Fprintln(stdout, info.String())
 		return 0
+	case cmdCheckConfig:
+		summary, err := runCheckConfig()
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, summary)
+		return 0
 	case cmdHealthcheck:
 		if err := runHealthcheck(); err != nil {
 			fmt.Fprintln(stderr, err)
@@ -155,6 +175,10 @@ func runCLI(args []string, stdout, stderr io.Writer, info buildInfo, runHealthch
 		return 0
 	default:
 		if err := runServer(); err != nil {
+			var cfgErr *configError
+			if errors.As(err, &cfgErr) {
+				fmt.Fprintln(stderr, cfgErr)
+			}
 			return 1
 		}
 		return 0
@@ -173,6 +197,7 @@ func main() {
 		os.Stdout,
 		os.Stderr,
 		info,
+		checkConfig,
 		func() error { return checkHealth(resolveListenAddr()) },
 		func() error {
 			err := run(log, info)
