@@ -1051,7 +1051,7 @@ cmd_status() {
 
     local metrics_url="http://${listen_addr}/metrics"
     local metrics_body metrics_summary
-    if metrics_body="$("$CURL_CMD" -fsS --max-time 5 "$metrics_url" 2>/dev/null)" \
+    if metrics_body="$("$CURL_CMD" -fsS --max-time 5 --noproxy '*' "$metrics_url" 2>/dev/null)" \
       && metrics_summary="$(awk '
         /^gitrelay_requests_total[ \t]+/          && NF == 2 && $2 ~ /^[0-9]+$/ { req = $2; has_req = 1 }
         /^gitrelay_active_requests[ \t]+/         && NF == 2 && $2 ~ /^[0-9]+$/ { act = $2; has_act = 1 }
