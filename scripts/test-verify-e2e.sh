@@ -26,6 +26,30 @@ fi
 
 case "${1:-}" in
   clone)
+    clone_url=""
+    for arg in "$@"; do
+      if [[ "$arg" == http://* || "$arg" == https://* ]]; then
+        clone_url="$arg"
+      fi
+    done
+    case "${STUB_GIT_CLONE_MODE:-ok}" in
+      fail_403)
+        echo "remote: repository not allowed" >&2
+        echo "fatal: unable to access '${clone_url}': The requested URL returned error: 403" >&2
+        exit 1
+        ;;
+      fail_large_403)
+        if [[ "$clone_url" == *"/${STUB_GIT_CLONE_FAIL_REPO:-golang/example}"* ]]; then
+          echo "remote: repository not allowed" >&2
+          echo "fatal: unable to access '${clone_url}': The requested URL returned error: 403" >&2
+          exit 1
+        fi
+        ;;
+      fail_502)
+        echo "fatal: unable to access '${clone_url}': The requested URL returned error: 502" >&2
+        exit 1
+        ;;
+    esac
     target="${*: -1}"
     mkdir -p "${target}/.git"
     exit 0
@@ -209,6 +233,19 @@ case "$url" in
     emit_code "$code"
     exit 0
     ;;
+  */api.github.com/repos/*/releases/tags/*..*|*/api.github.com/repos/*/releases/tags/*%2[Ee]%2[Ee]*)
+    emit_code "${STUB_RMETA_BAD_TAG_CODE:-400}"
+    exit 0
+    ;;
+  */api.github.com/repos/*/releases/tags/*)
+    code="${STUB_RMETA_TAG_CODE:-200}"
+    if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      default_tag_body='{"tag_name":"v1/sub/v1.0.0"}'
+      printf '%s' "${STUB_RMETA_TAG_BODY-$default_tag_body}" > "$out_file"
+    fi
+    emit_code "$code"
+    exit 0
+    ;;
   */api.github.com/repos/*/tags*)
     code="${STUB_RMETA_TAGS_CODE:-200}"
     if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
@@ -248,6 +285,14 @@ case "$url" in
     exit 0
     ;;
   */info/refs\?service=git-upload-pack)
+    if [[ -n "${STUB_BLOCKED_REPO:-}" && "$url" == *"/${STUB_BLOCKED_REPO}.git/info/refs?service=git-upload-pack" ]]; then
+      code="${STUB_BLOCKED_CODE:-403}"
+      if [[ -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+        printf '%s\n' "${STUB_BLOCKED_BODY-repository not allowed}" > "$out_file"
+      fi
+      emit_code "$code"
+      exit 0
+    fi
     if [[ -n "$dump_hdr" ]]; then
       printf 'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="GitHub"\r\n\r\n' > "$dump_hdr"
     fi
@@ -279,7 +324,9 @@ test_help_documents_skip_disabled_checks() {
   grep -q -- '--landing-page-disabled' <<< "$out"
   grep -q 'E2E_RAW_URL' <<< "$out"
   grep -q 'E2E_LANDING_PAGE' <<< "$out"
+  grep -q 'E2E_BLOCKED_REPO' <<< "$out"
   grep -q 'E2E_RELEASE_METADATA_REPO' <<< "$out"
+  grep -q 'E2E_RELEASE_METADATA_TAG' <<< "$out"
 }
 
 test_default_readonly_relay_head_405_then_get_403() {
@@ -469,12 +516,14 @@ test_release_metadata_enabled_checks() {
   grep -q '^\[PASS\] release metadata HEAD (staryxchen/gitrelay): HTTP 200 ' <<< "$out"
   grep -q '^\[PASS\] release metadata GET latest (staryxchen/gitrelay): HTTP 200, ' <<< "$out"
   grep -q '^\[PASS\] release metadata GET tags (staryxchen/gitrelay): HTTP 200, ' <<< "$out"
+  grep -q '^\[PASS\] release metadata traversal tag rejected (HTTP 400)$' <<< "$out"
   grep -q '^\[PASS\] release metadata disallowed API path rejected (HTTP 400)$' <<< "$out"
   grep -q '^\[PASS\] release metadata disallowed query parameter rejected (HTTP 400)$' <<< "$out"
-  grep -q '^Summary: 10/10 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 11/11 passed, 0 failed$' <<< "$out"
 
   grep -q '^HEAD https://relay\.example\.com/https://api\.github\.com/repos/staryxchen/gitrelay/releases/latest$' "$curl_log"
   grep -q '^GET https://relay\.example\.com/https://api\.github\.com/repos/staryxchen/gitrelay/tags?per_page=1&page=1$' "$curl_log"
+  grep -q '^GET https://relay\.example\.com/https://api\.github\.com/repos/staryxchen/gitrelay/releases/tags/v1%2F\.\.%2Fv2$' "$curl_log"
 }
 
 test_raw_download_enabled_both_hosts() {
@@ -662,6 +711,230 @@ test_slashed_and_encoded_release_tag_validation() {
   fi
 }
 
+test_clone_403_recovery_hints() {
+  local dir="$1"
+  make_stubs "$dir"
+
+  local out=""
+  if out="$(
+    STUB_GIT_CLONE_MODE=fail_403 \
+    run_verify "$dir" --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] clone (no \.git) failed: .*E2E_REPO' <<< "$out"
+  grep -q '^\[FAIL\] clone (\.git) failed: .*E2E_REPO' <<< "$out"
+  grep -q '^\[FAIL\] shallow clone (golang/example) failed: .*E2E_LARGE_REPO.*--skip-large' <<< "$out"
+
+  out=""
+  if out="$(
+    STUB_GIT_CLONE_MODE=fail_large_403 \
+    E2E_REPO="my-org/allowed-repo" \
+    run_verify "$dir" --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[PASS\] clone (no \.git) + fetch --prune: ' <<< "$out"
+  grep -q '^\[PASS\] clone (\.git): ' <<< "$out"
+  grep -q '^\[FAIL\] shallow clone (golang/example) failed: .*E2E_LARGE_REPO.*--skip-large' <<< "$out"
+
+  out=""
+  if out="$(
+    STUB_GIT_CLONE_MODE=fail_502 \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  if grep -q 'ALLOWED_REPOS' <<< "$out"; then
+    echo "unexpected ALLOWED_REPOS hint on non-403 clone failure" >&2
+    return 1
+  fi
+}
+
+test_blocked_repo_policy_checks() {
+  local dir="$1"
+  make_stubs "$dir"
+  local curl_log="${dir}/curl.log"
+
+  local out
+  out="$(
+    STUB_CURL_LOG="$curl_log" \
+    STUB_BLOCKED_REPO="my-org/blocked-repo" \
+    STUB_BLOCKED_CODE=403 \
+    STUB_BLOCKED_BODY="repository not allowed" \
+    E2E_REPO="my-org/allowed-repo" \
+    E2E_BLOCKED_REPO="my-org/blocked-repo" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+  grep -q '^\[PASS\] blocked repo rejected (my-org/blocked-repo): HTTP 403 repository not allowed$' <<< "$out"
+  grep -q '^Summary: 6/6 passed, 0 failed$' <<< "$out"
+  grep -q '^GET https://relay\.example\.com/https://github\.com/my-org/blocked-repo\.git/info/refs?service=git-upload-pack$' "$curl_log"
+
+  out="$(
+    STUB_LANDING_CODE=400 \
+    STUB_BLOCKED_REPO="my-org/blocked-repo" \
+    STUB_BLOCKED_CODE=403 \
+    STUB_BLOCKED_BODY="repository not allowed" \
+    E2E_REPO="my-org/allowed-repo" \
+    E2E_BLOCKED_REPO="my-org/blocked-repo" \
+    run_verify "$dir" --skip-large --skip-disabled-checks --landing-page-disabled https://relay.example.com 2>&1
+  )"
+  grep -q '^\[PASS\] landing page disabled (GET /): HTTP 400$' <<< "$out"
+  grep -q '^\[PASS\] blocked repo rejected (my-org/blocked-repo): HTTP 403 repository not allowed$' <<< "$out"
+  grep -q '^Summary: 6/6 passed, 0 failed$' <<< "$out"
+
+  if out="$(
+    STUB_BLOCKED_REPO="my-org/blocked-repo" \
+    STUB_BLOCKED_CODE=200 \
+    STUB_BLOCKED_BODY="" \
+    E2E_REPO="my-org/allowed-repo" \
+    E2E_BLOCKED_REPO="my-org/blocked-repo" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] blocked repo (my-org/blocked-repo): expected HTTP 403 with '\''repository not allowed'\'', got HTTP 200 ' <<< "$out"
+
+  if out="$(
+    STUB_BLOCKED_REPO="my-org/blocked-repo" \
+    STUB_BLOCKED_CODE=403 \
+    STUB_BLOCKED_BODY="authentication passthrough is disabled on this relay" \
+    E2E_REPO="my-org/allowed-repo" \
+    E2E_BLOCKED_REPO="my-org/blocked-repo" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] blocked repo (my-org/blocked-repo): expected HTTP 403 with '\''repository not allowed'\'', got HTTP 403 with body: authentication passthrough is disabled on this relay[[:space:]]*$' <<< "$out"
+
+  if E2E_REPO="my-org/demo" E2E_BLOCKED_REPO="MY-ORG/DEMO" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+    echo "expected validation failure when E2E_BLOCKED_REPO matches E2E_REPO case-insensitively" >&2
+    return 1
+  fi
+
+  if E2E_BLOCKED_REPO="my-org/blocked-repo.git" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+    echo "expected validation failure for .git suffix in E2E_BLOCKED_REPO" >&2
+    return 1
+  fi
+}
+
+test_release_metadata_tag_checks_and_validation() {
+  local dir="$1"
+  make_stubs "$dir"
+  local curl_log="${dir}/curl.log"
+
+  local out valid_tag
+  for valid_tag in \
+    "v1.0.0" \
+    "v1/sub/v1.0.0" \
+    "v1%2Fsub%2fv1.0.0" \
+    "t1/t2/t3/t4/t5/t6/t7/t8/t9/t10/t11"; do
+    : > "$curl_log"
+    out="$(
+      STUB_CURL_LOG="$curl_log" \
+      STUB_RMETA_HEAD_CODE=200 \
+      STUB_RMETA_GET_CODE=200 \
+      STUB_RMETA_TAGS_CODE=200 \
+      STUB_RMETA_TAG_CODE=200 \
+      E2E_RELEASE_METADATA_REPO="my-org/demo" \
+      E2E_RELEASE_METADATA_TAG="$valid_tag" \
+      run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+    )"
+    grep -q "^\[PASS\] release metadata GET tag (my-org/demo ${valid_tag}): HTTP 200, " <<< "$out"
+    grep -q '^\[PASS\] release metadata traversal tag rejected (HTTP 400)$' <<< "$out"
+    grep -q '^Summary: 12/12 passed, 0 failed$' <<< "$out"
+    grep -Fq "GET https://relay.example.com/https://api.github.com/repos/my-org/demo/releases/tags/${valid_tag}" "$curl_log"
+  done
+
+  if out="$(
+    STUB_RMETA_HEAD_CODE=200 \
+    STUB_RMETA_GET_CODE=200 \
+    STUB_RMETA_TAGS_CODE=200 \
+    STUB_RMETA_TAG_CODE=404 \
+    E2E_RELEASE_METADATA_REPO="my-org/demo" \
+    E2E_RELEASE_METADATA_TAG="v1/sub/v1.0.0" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] release metadata GET tag (my-org/demo v1/sub/v1\.0\.0) failed: expected HTTP 200 with non-empty body, got HTTP 404 ' <<< "$out"
+
+  if out="$(
+    STUB_RMETA_HEAD_CODE=200 \
+    STUB_RMETA_GET_CODE=200 \
+    STUB_RMETA_TAGS_CODE=200 \
+    STUB_RMETA_TAG_CODE=200 \
+    STUB_RMETA_TAG_BODY="" \
+    E2E_RELEASE_METADATA_REPO="my-org/demo" \
+    E2E_RELEASE_METADATA_TAG="v1/sub/v1.0.0" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] release metadata GET tag (my-org/demo v1/sub/v1\.0\.0) failed: expected HTTP 200 with non-empty body, got HTTP 200 (rc=0, bytes=0)' <<< "$out"
+
+  if out="$(
+    STUB_RMETA_HEAD_CODE=200 \
+    STUB_RMETA_GET_CODE=200 \
+    STUB_RMETA_TAGS_CODE=200 \
+    STUB_RMETA_BAD_TAG_CODE=200 \
+    E2E_RELEASE_METADATA_REPO="my-org/demo" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] expected HTTP 400 for release metadata traversal tag, got 200$' <<< "$out"
+
+  : > "$curl_log"
+  if STUB_CURL_LOG="$curl_log" E2E_RELEASE_METADATA_TAG="v1.0.0" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+    echo "expected validation failure when E2E_RELEASE_METADATA_TAG is set without E2E_RELEASE_METADATA_REPO" >&2
+    return 1
+  fi
+  if [[ -s "$curl_log" ]]; then
+    echo "expected no network requests when E2E_RELEASE_METADATA_TAG fails validation" >&2
+    return 1
+  fi
+
+  local seg200 seg256 bad_tag
+  seg200="$(printf 'a%.0s' {1..200})"
+  seg256="$(printf 'b%.0s' {1..256})"
+  for bad_tag in \
+    "t1/t2/t3/t4/t5/t6/t7/t8/t9/t10/t11/t12" \
+    "t1%2Ft2%2Ft3%2Ft4%2Ft5%2Ft6%2Ft7%2Ft8%2Ft9%2Ft10%2Ft11%2Ft12" \
+    "${seg200}/${seg200}/${seg200}" \
+    "${seg256}" \
+    "." \
+    ".." \
+    "v1/../v2" \
+    "v1%2F..%2Fv2" \
+    "v1%2F%2e%2e%2Fv2" \
+    "/v1" \
+    "v1/" \
+    "v1//v2" \
+    "%2Fv1" \
+    "v1%2F" \
+    "v1%2F%2Fv2" \
+    "v1?extra=1" \
+    "v1#frag" \
+    "v1%252Fv2" \
+    "v1%5Cv2" \
+    "v1%00v2"; do
+    : > "$curl_log"
+    if STUB_CURL_LOG="$curl_log" E2E_RELEASE_METADATA_REPO="my-org/demo" E2E_RELEASE_METADATA_TAG="$bad_tag" \
+      run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
+      echo "expected validation failure for E2E_RELEASE_METADATA_TAG=${bad_tag}" >&2
+      return 1
+    fi
+    if [[ -s "$curl_log" ]]; then
+      echo "expected no network requests for invalid E2E_RELEASE_METADATA_TAG=${bad_tag}" >&2
+      return 1
+    fi
+  done
+}
+
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
 run_test "help documents --skip-disabled-checks, --landing-page-disabled, and overrides" test_help_documents_skip_disabled_checks
 run_test "default read-only relay checks landing page and HEAD 405 then GET 403 and passes" test_default_readonly_relay_head_405_then_get_403
@@ -674,5 +947,8 @@ run_test "--skip-disabled-checks runs enabled raw checks for both raw.githubuser
 run_test "E2E_RAW_URL validation rejects malformed, over-limit, dot-traversal, and %2F paths" test_raw_url_validation_rejections
 run_test "landing page check validates GET / enabled and disabled modes" test_landing_page_enabled_and_disabled
 run_test "E2E_RELEASE_URL accepts bounded slashed and %2F tags while rejecting over-limit and traversal paths" test_slashed_and_encoded_release_tag_validation
+run_test "clone 403 failures emit E2E_REPO, E2E_LARGE_REPO, and --skip-large recovery hints" test_clone_403_recovery_hints
+run_test "E2E_BLOCKED_REPO verifies HTTP 403 repository not allowed and rejects invalid or mismatched responses" test_blocked_repo_policy_checks
+run_test "E2E_RELEASE_METADATA_TAG verifies slashed/%2F tags and rejects invalid or traversal inputs" test_release_metadata_tag_checks_and_validation
 
 finish_tests

@@ -22,6 +22,7 @@ Examples:
 Environment overrides:
   E2E_REPO                   Public GitHub OWNER/REPO for clone/fetch/push checks (default: staryxchen/gitrelay)
   E2E_LARGE_REPO             Public GitHub OWNER/REPO for shallow streaming check (default: golang/example)
+  E2E_BLOCKED_REPO           Optional disallowed/blocked GitHub OWNER/REPO (must differ from E2E_REPO) for HTTP 403 policy rejection check
   E2E_PRIVATE_REPO           Optional private GitHub OWNER/REPO for 401 probe, clone, and fetch via existing credential.helper
   E2E_PUSH_REPO              Optional writable GitHub OWNER/REPO (must differ from E2E_REPO) for ephemeral branch push/fetch/delete
   E2E_RELEASE_URL            Optional public GitHub Release asset URL (https://github.com/OWNER/REPO/releases/...) for HEAD and Range checks
@@ -29,6 +30,7 @@ Environment overrides:
   E2E_RAW_URL                Optional public GitHub Raw file URL (https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH) for HEAD and GET checks
   E2E_LFS_REPO               Optional public GitHub OWNER/REPO with Git LFS objects for upload 403 rejection and read-only download checks
   E2E_RELEASE_METADATA_REPO  Optional public GitHub OWNER/REPO for read-only api.github.com release/tag metadata checks
+  E2E_RELEASE_METADATA_TAG   Optional release tag (slashed or %2F-encoded) for /releases/tags/<tag> check (requires E2E_RELEASE_METADATA_REPO)
   E2E_LANDING_PAGE           Whether GET / landing page is expected to be enabled: true or false (default: true)
   E2E_TIMEOUT                Per-request curl timeout in seconds (default: 15)
 EOF
@@ -266,6 +268,55 @@ validate_raw_url() {
   fi
 }
 
+validate_release_metadata_tag() {
+  local var_name="$1" rel_repo="$2" value="$3"
+  local LC_ALL=C
+  local tag_re="^${github_url_seg}(/${github_url_seg})*\$"
+  local bad_pct_re='%([01][0-9A-Fa-f]|7[Ff]|25|5[Cc])'
+
+  if [[ ! "$value" =~ $tag_re ]] || [[ "$value" =~ $bad_pct_re ]]; then
+    echo "error: ${var_name} must be a valid release tag without query, fragment, empty segments, or disallowed escapes" >&2
+    exit 1
+  fi
+
+  local -a raw_parts=()
+  IFS='/' read -r -a raw_parts <<<"$value"
+  if (( 5 + ${#raw_parts[@]} > 16 )); then
+    echo "error: ${var_name} has too many path segments" >&2
+    exit 1
+  fi
+
+  local prefix="/repos/${rel_repo}/releases/tags"
+  local total_len=${#prefix}
+  local tag_seg_count=0
+  local raw_tag norm_tag sub sub_len
+  local -a sub_parts=()
+  for raw_tag in "${raw_parts[@]}"; do
+    norm_tag="${raw_tag//%2F/\/}"
+    norm_tag="${norm_tag//%2f/\/}"
+    if [[ "$norm_tag" == /* || "$norm_tag" == */ || "$norm_tag" == *//* ]]; then
+      echo "error: ${var_name} must not contain empty tag segments" >&2
+      exit 1
+    fi
+    IFS='/' read -r -a sub_parts <<<"$norm_tag"
+    tag_seg_count=$(( tag_seg_count + ${#sub_parts[@]} ))
+    if (( tag_seg_count > 11 )); then
+      echo "error: ${var_name} has too many path segments" >&2
+      exit 1
+    fi
+    for sub in "${sub_parts[@]}"; do
+      reject_dot_traversal "$var_name" "$sub"
+      sub_len="$(decoded_segment_len "$var_name" "$sub")"
+      total_len=$(( total_len + 1 + sub_len ))
+    done
+  done
+
+  if (( total_len > 512 )); then
+    echo "error: ${var_name} path exceeds 512 bytes" >&2
+    exit 1
+  fi
+}
+
 lower_ascii() {
   printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
@@ -368,6 +419,7 @@ fi
 
 repo="${E2E_REPO:-staryxchen/gitrelay}"
 large_repo="${E2E_LARGE_REPO:-golang/example}"
+blocked_repo="${E2E_BLOCKED_REPO:-}"
 private_repo="${E2E_PRIVATE_REPO:-}"
 push_repo="${E2E_PUSH_REPO:-}"
 release_url="${E2E_RELEASE_URL:-}"
@@ -375,6 +427,7 @@ archive_url="${E2E_ARCHIVE_URL:-}"
 raw_url="${E2E_RAW_URL:-}"
 lfs_repo="${E2E_LFS_REPO:-}"
 release_metadata_repo="${E2E_RELEASE_METADATA_REPO:-}"
+release_metadata_tag="${E2E_RELEASE_METADATA_TAG:-}"
 landing_page="${E2E_LANDING_PAGE-true}"
 
 if [[ "$landing_page" != "true" && "$landing_page" != "false" ]]; then
@@ -387,6 +440,13 @@ fi
 
 validate_repo "E2E_REPO" "$repo"
 validate_repo "E2E_LARGE_REPO" "$large_repo"
+if [[ -n "$blocked_repo" ]]; then
+  validate_repo "E2E_BLOCKED_REPO" "$blocked_repo"
+  if [[ "$(lower_ascii "$blocked_repo")" == "$(lower_ascii "$repo")" ]]; then
+    echo "error: E2E_BLOCKED_REPO must differ from E2E_REPO (${repo})" >&2
+    exit 1
+  fi
+fi
 if [[ -n "$private_repo" ]]; then
   validate_repo "E2E_PRIVATE_REPO" "$private_repo"
 fi
@@ -409,8 +469,15 @@ fi
 if [[ -n "$lfs_repo" ]]; then
   validate_repo "E2E_LFS_REPO" "$lfs_repo"
 fi
+if [[ -n "$release_metadata_tag" && -z "$release_metadata_repo" ]]; then
+  echo "error: E2E_RELEASE_METADATA_TAG requires E2E_RELEASE_METADATA_REPO to be set" >&2
+  exit 1
+fi
 if [[ -n "$release_metadata_repo" ]]; then
   validate_repo "E2E_RELEASE_METADATA_REPO" "$release_metadata_repo"
+  if [[ -n "$release_metadata_tag" ]]; then
+    validate_release_metadata_tag "E2E_RELEASE_METADATA_TAG" "$release_metadata_repo" "$release_metadata_tag"
+  fi
 fi
 
 export GIT_TERMINAL_PROMPT=0
@@ -539,6 +606,14 @@ check_push_rejected() {
   fi
 }
 
+clone_403_hint() {
+  local err_file="$1"
+  local guidance="$2"
+  if [[ -f "$err_file" ]] && grep -qiE '403|repository not allowed' "$err_file"; then
+    printf ' (if this relay restricts repositories via ALLOWED_REPOS/BLOCKED_REPOS, %s)' "$guidance"
+  fi
+}
+
 echo "Target: ${relay_url} (mode=${mode}, repo=${repo})"
 
 # 1. Clone without .git and fetch --prune
@@ -555,7 +630,7 @@ if git clone --quiet "${relay_url}/https://github.com/${repo}" "${tmp_dir}/repo"
     fail "fetch --prune failed: $(read_err "${tmp_dir}/fetch.err")"
   fi
 else
-  fail "clone (no .git) failed: $(read_err "${tmp_dir}/clone1.err")"
+  fail "clone (no .git) failed: $(read_err "${tmp_dir}/clone1.err")$(clone_403_hint "${tmp_dir}/clone1.err" "set E2E_REPO to an allowlisted OWNER/REPO")"
 fi
 
 # 2. Clone with .git suffix
@@ -572,7 +647,7 @@ if git clone --quiet "${relay_url}/https://github.com/${repo}.git" "${tmp_dir}/r
     fail "clone (.git) HEAD unrelated to initial clone: ${head2} vs ${head1}"
   fi
 else
-  fail "clone (.git) failed: $(read_err "${tmp_dir}/clone2.err")"
+  fail "clone (.git) failed: $(read_err "${tmp_dir}/clone2.err")$(clone_403_hint "${tmp_dir}/clone2.err" "set E2E_REPO to an allowlisted OWNER/REPO")"
 fi
 
 # 3. Shallow streaming clone of larger multi-branch repo
@@ -583,7 +658,7 @@ if [[ "$skip_large" == "false" ]]; then
     dt=$(( $(now_ms) - t0 ))
     pass "shallow clone (${large_repo}): HEAD=${large_head} (${dt}ms)"
   else
-    fail "shallow clone (${large_repo}) failed: $(read_err "${tmp_dir}/large.err")"
+    fail "shallow clone (${large_repo}) failed: $(read_err "${tmp_dir}/large.err")$(clone_403_hint "${tmp_dir}/large.err" "set E2E_LARGE_REPO to an allowlisted OWNER/REPO or pass --skip-large")"
   fi
 fi
 
@@ -1019,6 +1094,29 @@ if [[ -n "$release_metadata_repo" ]]; then
     fail "release metadata GET tags (${release_metadata_repo}) failed: expected HTTP 200 with non-empty body, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${rmeta_tags_bytes}) $(read_err "$rmeta_tags_err")"
   fi
 
+  if [[ -n "$release_metadata_tag" ]]; then
+    rmeta_tag_url="${relay_url}/https://api.github.com/repos/${release_metadata_repo}/releases/tags/${release_metadata_tag}"
+    rmeta_tag_body="${tmp_dir}/rmeta-tag.json"
+    rmeta_tag_err="${tmp_dir}/rmeta-tag.err"
+    t0="$(now_ms)"
+    http_probe "$rmeta_tag_body" "$rmeta_tag_err" "$rmeta_tag_url"
+    rmeta_tag_bytes="$(wc -c <"$rmeta_tag_body" 2>/dev/null | tr -d ' ' || echo 0)"
+    if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )) && (( rmeta_tag_bytes > 0 )); then
+      dt=$(( $(now_ms) - t0 ))
+      pass "release metadata GET tag (${release_metadata_repo} ${release_metadata_tag}): HTTP 200, ${rmeta_tag_bytes} bytes (${dt}ms)"
+    else
+      fail "release metadata GET tag (${release_metadata_repo} ${release_metadata_tag}) failed: expected HTTP 200 with non-empty body, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${rmeta_tag_bytes}) $(read_err "$rmeta_tag_err")"
+    fi
+  fi
+
+  rmeta_bad_tag_url="${relay_url}/https://api.github.com/repos/${release_metadata_repo}/releases/tags/v1%2F..%2Fv2"
+  rmeta_bad_tag_code="$(http_status "$rmeta_bad_tag_url")"
+  if [[ "$rmeta_bad_tag_code" == "400" ]]; then
+    pass "release metadata traversal tag rejected (HTTP 400)"
+  else
+    fail "expected HTTP 400 for release metadata traversal tag, got ${rmeta_bad_tag_code}"
+  fi
+
   rmeta_bad_path_code="$(http_status "$rmeta_bad_path_url")"
   if [[ "$rmeta_bad_path_code" == "400" ]]; then
     pass "release metadata disallowed API path rejected (HTTP 400)"
@@ -1068,6 +1166,21 @@ if [[ -n "$raw_url" ]]; then
     pass "raw query parameter rejected (HTTP 400)"
   else
     fail "expected HTTP 400 for raw URL with query, got ${raw_query_code}"
+  fi
+fi
+
+# 15. Optional repository policy rejection check (E2E_BLOCKED_REPO -> HTTP 403 "repository not allowed")
+if [[ -n "$blocked_repo" ]]; then
+  blocked_probe_url="${relay_url}/https://github.com/${blocked_repo}.git/info/refs?service=git-upload-pack"
+  blocked_body="${tmp_dir}/blocked-repo.body"
+  blocked_err="${tmp_dir}/blocked-repo.err"
+  http_probe "$blocked_body" "$blocked_err" "$blocked_probe_url"
+  if [[ "$probe_code" == "403" ]] && (( probe_rc == 0 )) && [[ -f "$blocked_body" ]] && tr -d '\r' <"$blocked_body" | grep -q 'repository not allowed'; then
+    pass "blocked repo rejected (${blocked_repo}): HTTP 403 repository not allowed"
+  elif [[ "$probe_code" == "403" ]] && (( probe_rc == 0 )); then
+    fail "blocked repo (${blocked_repo}): expected HTTP 403 with 'repository not allowed', got HTTP 403 with body: $(read_err "$blocked_body")"
+  else
+    fail "blocked repo (${blocked_repo}): expected HTTP 403 with 'repository not allowed', got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$blocked_err")"
   fi
 fi
 
