@@ -1142,15 +1142,115 @@ check_systemd_unit() {
   return 1
 }
 
+read_latest_startup_log_line() {
+  local window="${1:-500}"
+  if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
+    return 0
+  fi
+  local j_out=""
+  if ! j_out="$("$JOURNALCTL_CMD" -u gitrelay -n "$window" --no-pager -o cat 2>/dev/null)"; then
+    return 0
+  fi
+  grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true
+}
+
+extract_startup_log_bool() {
+  local started_line="$1"
+  local log_key="$2"
+  if [[ "$started_line" != *"\"${log_key}\":"* ]]; then
+    return 1
+  fi
+  if [[ "$started_line" == *"\"${log_key}\":true"* ]]; then
+    printf 'true'
+  elif [[ "$started_line" == *"\"${log_key}\":false"* ]]; then
+    printf 'false'
+  else
+    printf 'unknown'
+  fi
+  return 0
+}
+
+check_feature_runtime_drift() {
+  local started_line="$1"
+  load_env_feature_state "$ENV_FILE"
+
+  local mismatches=""
+  local i log_key def_val disk_val running_val
+  for (( i = 0; i < ${#FEATURE_CLI_NAMES[@]}; i++ )); do
+    disk_val="${ENV_FEAT_VALS[$i]}"
+    if [[ "$disk_val" == "invalid" ]]; then
+      continue
+    fi
+    log_key="${FEATURE_LOG_KEYS[$i]}"
+    def_val="${FEATURE_DEFAULTS[$i]}"
+
+    if running_val="$(extract_startup_log_bool "$started_line" "$log_key")"; then
+      if [[ "$running_val" != "$disk_val" ]]; then
+        mismatches="${mismatches:+${mismatches}, }${log_key}(disk=${disk_val}, running=${running_val})"
+      fi
+    elif [[ "$disk_val" != "$def_val" ]]; then
+      mismatches="${mismatches:+${mismatches}, }${log_key}(disk=${disk_val}, running=absent)"
+    fi
+  done
+
+  if [[ -n "$mismatches" ]]; then
+    printf 'runtime drift: %s; run systemctl restart gitrelay' "$mismatches"
+  fi
+}
+
+check_repo_policy_runtime_drift() {
+  local started_line="$1"
+  load_env_repo_policy_raw "$ENV_FILE"
+
+  local allow_parsed block_parsed allow_st allow_val block_st block_val
+  allow_parsed="$(parse_repo_policy_list_csv "$ENV_ALLOW_REPOS_RAW")"
+  block_parsed="$(parse_repo_policy_list_csv "$ENV_BLOCK_REPOS_RAW")"
+  IFS=$'\t' read -r allow_st allow_val <<< "$allow_parsed"
+  IFS=$'\t' read -r block_st block_val <<< "$block_parsed"
+
+  local mismatches=""
+  local disk_bool running_val
+
+  if [[ "$allow_st" == "ok" ]]; then
+    disk_bool="false"
+    [[ -n "$allow_val" ]] && disk_bool="true"
+    if running_val="$(extract_startup_log_bool "$started_line" "repo_allowlist_enabled")"; then
+      if [[ "$running_val" != "$disk_bool" ]]; then
+        mismatches="${mismatches:+${mismatches}, }repo_allowlist_enabled(disk=${disk_bool}, running=${running_val})"
+      fi
+    elif [[ "$disk_bool" != "false" ]]; then
+      mismatches="${mismatches:+${mismatches}, }repo_allowlist_enabled(disk=${disk_bool}, running=absent)"
+    fi
+  fi
+
+  if [[ "$block_st" == "ok" ]]; then
+    disk_bool="false"
+    [[ -n "$block_val" ]] && disk_bool="true"
+    if running_val="$(extract_startup_log_bool "$started_line" "repo_blocklist_enabled")"; then
+      if [[ "$running_val" != "$disk_bool" ]]; then
+        mismatches="${mismatches:+${mismatches}, }repo_blocklist_enabled(disk=${disk_bool}, running=${running_val})"
+      fi
+    elif [[ "$disk_bool" != "false" ]]; then
+      mismatches="${mismatches:+${mismatches}, }repo_blocklist_enabled(disk=${disk_bool}, running=absent)"
+    fi
+  fi
+
+  if [[ -n "$mismatches" ]]; then
+    printf 'runtime drift: %s; run systemctl restart gitrelay' "$mismatches"
+  fi
+}
+
 cmd_status() {
   local log_lines="$1"
   local skip_caddy_check="${2:-false}"
   local fail_count=0
   local warn_count=0
   local caddy_issue=false
+  local gitrelay_active=true
 
   if ! check_systemd_unit gitrelay; then
     fail_count=$((fail_count + 1))
+    gitrelay_active=false
   fi
 
   if [[ "$skip_caddy_check" == true ]]; then
@@ -1183,9 +1283,25 @@ cmd_status() {
   fi
 
   if [[ "$env_readable" == true ]]; then
-    local feat_line feat_status feat_summary feat_reason
+    local startup_log_line=""
+    if [[ "$gitrelay_active" == true ]]; then
+      local startup_window=500
+      if (( log_lines > startup_window )); then
+        startup_window="$log_lines"
+      fi
+      startup_log_line="$(read_latest_startup_log_line "$startup_window")"
+    fi
+
+    local feat_line feat_status feat_summary feat_reason feat_drift
     feat_line="$(resolve_feature_flags)"
     IFS=$'\t' read -r feat_status feat_summary feat_reason <<< "$feat_line"
+    if [[ -n "$startup_log_line" ]]; then
+      feat_drift="$(check_feature_runtime_drift "$startup_log_line")"
+      if [[ -n "$feat_drift" ]]; then
+        feat_status="warn"
+        feat_reason="${feat_reason:+${feat_reason}; }${feat_drift}"
+      fi
+    fi
     if [[ "$feat_status" == "ok" ]]; then
       printf '[OK] features: %s\n' "$feat_summary"
     else
@@ -1193,9 +1309,16 @@ cmd_status() {
       warn_count=$((warn_count + 1))
     fi
 
-    local policy_line policy_status policy_summary policy_reason
+    local policy_line policy_status policy_summary policy_reason policy_drift
     policy_line="$(resolve_repo_policy)"
     IFS=$'\t' read -r policy_status policy_summary policy_reason <<< "$policy_line"
+    if [[ -n "$startup_log_line" ]]; then
+      policy_drift="$(check_repo_policy_runtime_drift "$startup_log_line")"
+      if [[ -n "$policy_drift" ]]; then
+        policy_status="warn"
+        policy_reason="${policy_reason:+${policy_reason}; }${policy_drift}"
+      fi
+    fi
     if [[ "$policy_status" == "ok" ]]; then
       printf '[OK] repo_policy: %s\n' "$policy_summary"
     else

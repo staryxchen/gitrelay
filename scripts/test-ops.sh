@@ -3494,6 +3494,244 @@ test_status_metrics_bypasses_proxy_env() {
   done
 }
 
+test_status_runtime_drift_matching_and_feature_drift() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  local jfile="${dir}/journal.log"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
+
+  # 1. Latest startup log matches disk flags (even when an older startup line differed)
+  cat > "$envf" <<'EOF'
+ENABLE_AUTH_PASSTHROUGH=true
+ENABLE_PUSH=true
+ENABLE_LANDING_PAGE=false
+EOF
+  cat > "$jfile" <<'EOF'
+{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false}
+{"level":"INFO","msg":"service started","auth_passthrough":true,"push_enabled":true,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":false,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false}
+EOF
+  local out
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] features: ' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty)$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
+
+  # 2. Disk feature edits not yet applied to running daemon emit [WARN] with restart hint
+  cat > "$jfile" <<'EOF'
+{"level":"INFO","msg":"service started","auth_passthrough":true,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false}
+EOF
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq '[WARN] features: ' <<< "$out"
+  grep -Fq 'runtime drift: push_enabled(disk=true, running=false), landing_page_enabled(disk=false, running=true); run systemctl restart gitrelay' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty)$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+
+  # 3. Invalid feature boolean is skipped for drift while valid drifted flag is still reported
+  cat > "$envf" <<'EOF'
+ENABLE_AUTH_PASSTHROUGH=true
+ENABLE_PUSH=true
+ENABLE_LANDING_PAGE=notabool
+EOF
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq 'invalid boolean for ENABLE_LANDING_PAGE; runtime drift: push_enabled(disk=true, running=false); run systemctl restart gitrelay' <<< "$out"
+  if grep -Fq 'landing_page_enabled(' <<< "$out"; then
+    echo "did not expect invalid landing_page flag in drift list" >&2
+    return 1
+  fi
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+}
+
+test_status_runtime_drift_policy_enable_and_disable() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  local jfile="${dir}/journal.log"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
+
+  # 1. Policy enabled on disk while running daemon has allowlist disabled
+  cat > "$envf" <<'EOF'
+ALLOWED_REPOS=my-org/*
+EOF
+  cat > "$jfile" <<'EOF'
+{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false}
+EOF
+  local out
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] features: ' <<< "$out"
+  grep -Fq '[WARN] repo_policy: allow=my-org/* block=(empty) (runtime drift: repo_allowlist_enabled(disk=true, running=false); run systemctl restart gitrelay)' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+
+  # 2. Policy cleared on disk while running daemon still has allowlist and blocklist enabled
+  printf 'LISTEN_ADDR=127.0.0.1:8080\n' > "$envf"
+  cat > "$jfile" <<'EOF'
+{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":true,"repo_blocklist_enabled":true}
+EOF
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq '[WARN] repo_policy: allow=(empty) block=(empty) (runtime drift: repo_allowlist_enabled(disk=false, running=true), repo_blocklist_enabled(disk=false, running=true); run systemctl restart gitrelay)' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+
+  # 3. Malformed ALLOWED_REPOS is skipped for drift while valid BLOCKED_REPOS drift is still reported
+  cat > "$envf" <<'EOF'
+ALLOWED_REPOS=*/*
+BLOCKED_REPOS=good/repo
+EOF
+  cat > "$jfile" <<'EOF'
+{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false}
+EOF
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq '[WARN] repo_policy: allow=invalid block=good/repo (invalid rule in ALLOWED_REPOS: */*; runtime drift: repo_blocklist_enabled(disk=true, running=false); run systemctl restart gitrelay)' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+}
+
+test_status_runtime_drift_absent_logs_and_inactive_unit() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  local jfile="${dir}/journal.log"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
+
+  cat > "$envf" <<'EOF'
+ENABLE_RELEASE_DOWNLOAD=true
+ALLOWED_REPOS=my-org/*
+EOF
+
+  # 1. Journal has no "service started" entry -> no false drift warning
+  cat > "$jfile" <<'EOF'
+{"level":"INFO","msg":"request completed","status":200}
+EOF
+  local out
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] features: ' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty)$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
+
+  # 2. journalctl failure -> no false drift warning on features or repo_policy
+  local fail_jctl="${dir}/stubs/journalctl-fail"
+  cat > "$fail_jctl" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+  chmod 0755 "$fail_jctl"
+  out="$(
+    CURL_BIN="$curl_stub" \
+    JOURNALCTL_BIN="$fail_jctl" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] features: ' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty)$' <<< "$out"
+  grep -q '^\[WARN\] failed to read journalctl for gitrelay$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+
+  # 3. gitrelay systemd unit inactive -> drift check skipped even when startup log mismatches
+  local inactive_sc="${dir}/stubs/systemctl-inactive"
+  cat > "$inactive_sc" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "is-active" ]]; then
+  echo "inactive"
+  exit 3
+fi
+exit 0
+EOF
+  chmod 0755 "$inactive_sc"
+  cat > "$jfile" <<'EOF'
+{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false}
+EOF
+  if out="$(
+    CURL_BIN="$curl_stub" \
+    SYSTEMCTL_BIN="$inactive_sc" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"; then
+    echo "expected status to fail when gitrelay is inactive" >&2
+    return 1
+  fi
+  grep -q '^\[FAIL\] systemd gitrelay: inactive$' <<< "$out"
+  grep -q '^\[OK\] features: ' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty)$' <<< "$out"
+  grep -q '^Summary: failures=1, warnings=0$' <<< "$out"
+}
+
+test_status_runtime_drift_older_binary_compatibility() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  local jfile="${dir}/journal_old.log"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
+
+  # Older binary omits raw_download_enabled, landing_page_enabled, repo_allowlist_enabled, repo_blocklist_enabled
+  cat > "$jfile" <<'EOF'
+{"level":"INFO","msg":"service started","auth_passthrough":false,"push_enabled":false,"release_download_enabled":true,"archive_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false}
+EOF
+
+  # 1. Disk values at defaults for omitted keys -> no false warning
+  cat > "$envf" <<'EOF'
+ENABLE_RELEASE_DOWNLOAD=true
+EOF
+  local out
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] features: ' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty)$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
+
+  # 2. Disk values differ from defaults for omitted keys -> [WARN] with running=absent
+  cat > "$envf" <<'EOF'
+ENABLE_RELEASE_DOWNLOAD=true
+ENABLE_RAW_DOWNLOAD=true
+ENABLE_LANDING_PAGE=false
+ALLOWED_REPOS=my-org/*
+EOF
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq '[WARN] features: ' <<< "$out"
+  grep -Fq 'runtime drift: raw_download_enabled(disk=true, running=absent), landing_page_enabled(disk=false, running=absent); run systemctl restart gitrelay' <<< "$out"
+  grep -Fq '[WARN] repo_policy: allow=my-org/* block=(empty) (runtime drift: repo_allowlist_enabled(disk=true, running=absent); run systemctl restart gitrelay)' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=2$' <<< "$out"
+}
+
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
 run_test "help documents new commands and flags" test_help_output
 run_test "upgrade succeeds on x86_64/amd64 with backup and atomic swap" test_upgrade_success_amd64
@@ -3555,5 +3793,9 @@ run_test "policy rejects malformed repository rules before touching env file or 
 run_test "policy honors FLOCK_BIN, skips Caddy checks, and rejects unsupported flags" test_policy_lock_no_caddy_and_flag_validation
 run_test "policy rolls back env file on restart, healthcheck, or startup log mismatch" test_policy_rollback_on_restart_healthcheck_and_log_mismatch
 run_test "status reports repo_policy state/warnings and rejected_repo_policy metric" test_status_reports_repo_policy_and_rejected_metric
+run_test "status detects runtime feature drift against startup logs and stays OK when matching" test_status_runtime_drift_matching_and_feature_drift
+run_test "status detects runtime repo_policy enable and disable drift against startup logs" test_status_runtime_drift_policy_enable_and_disable
+run_test "status skips runtime drift warnings when startup logs are absent or gitrelay is inactive" test_status_runtime_drift_absent_logs_and_inactive_unit
+run_test "status runtime drift tolerates absent default flags on older binaries and warns on non-default disk values" test_status_runtime_drift_older_binary_compatibility
 
 finish_tests
