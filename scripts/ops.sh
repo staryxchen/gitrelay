@@ -1036,6 +1036,110 @@ parse_repo_policy_list_csv() {
   '
 }
 
+analyze_repo_policy_csv() {
+  local allow_csv="$1"
+  local block_csv="$2"
+  LC_ALL=C REPO_ALLOW_LIST="$allow_csv" REPO_BLOCK_LIST="$block_csv" awk '
+    BEGIN {
+      n_allow = split(ENVIRON["REPO_ALLOW_LIST"], a_parts, ",")
+      allow_cnt = 0
+      for (i = 1; i <= n_allow; i++) {
+        if (a_parts[i] == "") continue
+        allow_cnt++
+        allow_rules[allow_cnt] = a_parts[i]
+      }
+
+      n_block = split(ENVIRON["REPO_BLOCK_LIST"], b_parts, ",")
+      block_cnt = 0
+      for (i = 1; i <= n_block; i++) {
+        if (b_parts[i] == "") continue
+        block_cnt++
+        rule = b_parts[i]
+        slash = index(rule, "/")
+        owner = substr(rule, 1, slash - 1)
+        repo = substr(rule, slash + 1)
+        if (repo == "*") {
+          blocked_owners[owner] = 1
+        } else {
+          blocked_repos[rule] = 1
+        }
+      }
+
+      s_cnt = 0
+      if (allow_cnt > 0 && block_cnt > 0) {
+        for (i = 1; i <= allow_cnt; i++) {
+          rule = allow_rules[i]
+          slash = index(rule, "/")
+          owner = substr(rule, 1, slash - 1)
+          repo = substr(rule, slash + 1)
+          if (repo == "*") {
+            if (owner in blocked_owners) {
+              s_cnt++
+              shad_allow[s_cnt] = rule
+              shad_block[s_cnt] = owner "/*"
+            }
+          } else {
+            if (owner in blocked_owners) {
+              s_cnt++
+              shad_allow[s_cnt] = rule
+              shad_block[s_cnt] = owner "/*"
+            } else if (rule in blocked_repos) {
+              s_cnt++
+              shad_allow[s_cnt] = rule
+              shad_block[s_cnt] = rule
+            }
+          }
+        }
+      }
+
+      for (i = 2; i <= s_cnt; i++) {
+        key_a = shad_allow[i]
+        key_b = shad_block[i]
+        j = i - 1
+        while (j >= 1 && shad_allow[j] > key_a) {
+          shad_allow[j + 1] = shad_allow[j]
+          shad_block[j + 1] = shad_block[j]
+          j--
+        }
+        shad_allow[j + 1] = key_a
+        shad_block[j + 1] = key_b
+      }
+
+      if (allow_cnt == 0 && block_cnt == 0) {
+        mode = "unrestricted"
+      } else if (allow_cnt > 0 && block_cnt == 0) {
+        mode = "allowlist-only"
+      } else if (allow_cnt == 0 && block_cnt > 0) {
+        mode = "blocklist-only"
+      } else if (s_cnt == allow_cnt) {
+        mode = "deny-all"
+      } else {
+        mode = "allowlist-with-blocklist"
+      }
+
+      printf "mode\t%s\n", mode
+      for (i = 1; i <= s_cnt; i++) {
+        printf "shadow\t%s\t%s\n", shad_allow[i], shad_block[i]
+      }
+    }
+  '
+}
+
+print_repo_policy_warnings() {
+  local analysis="$1"
+  local kind col1 col2 mode=""
+  while IFS=$'\t' read -r kind col1 col2; do
+    if [[ "$kind" == "mode" ]]; then
+      mode="$col1"
+    elif [[ "$kind" == "shadow" ]]; then
+      printf 'warning: ALLOWED_REPOS rule %s is shadowed by BLOCKED_REPOS rule %s\n' "$col1" "$col2"
+    fi
+  done <<< "$analysis"
+  if [[ "$mode" == "deny-all" ]]; then
+    printf 'warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories\n'
+  fi
+}
+
 resolve_repo_policy() {
   load_env_repo_policy_raw "$ENV_FILE"
   local allow_parsed block_parsed allow_st allow_val block_st block_val
@@ -1047,6 +1151,7 @@ resolve_repo_policy() {
   local status="ok"
   local reasons=""
   local allow_disp block_disp
+  local policy_mode="invalid"
   if [[ "$allow_st" == "ok" ]]; then
     allow_disp="${allow_val:-(empty)}"
   else
@@ -1062,7 +1167,24 @@ resolve_repo_policy() {
     reasons="${reasons:+${reasons}; }invalid rule in BLOCKED_REPOS: ${block_val}"
   fi
 
-  printf '%s\tallow=%s block=%s\t%s\n' "$status" "$allow_disp" "$block_disp" "$reasons"
+  if [[ "$allow_st" == "ok" && "$block_st" == "ok" ]]; then
+    local analysis kind col1 col2
+    analysis="$(analyze_repo_policy_csv "$allow_val" "$block_val")"
+    while IFS=$'\t' read -r kind col1 col2; do
+      if [[ "$kind" == "mode" ]]; then
+        policy_mode="$col1"
+      elif [[ "$kind" == "shadow" ]]; then
+        status="warn"
+        reasons="${reasons:+${reasons}; }ALLOWED_REPOS rule ${col1} is shadowed by BLOCKED_REPOS rule ${col2}"
+      fi
+    done <<< "$analysis"
+    if [[ "$policy_mode" == "deny-all" ]]; then
+      status="warn"
+      reasons="${reasons:+${reasons}; }all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories"
+    fi
+  fi
+
+  printf '%s\tallow=%s block=%s mode=%s\t%s\n' "$status" "$allow_disp" "$block_disp" "$policy_mode" "$reasons"
 }
 
 validate_loopback_listen_addr() {
@@ -2935,6 +3057,16 @@ cmd_policy_list() {
   else
     printf 'BLOCKED_REPOS=%s (invalid: %s)\n' "$ENV_BLOCK_REPOS_RAW" "$block_val"
   fi
+  if [[ "$allow_st" == "ok" && "$block_st" == "ok" ]]; then
+    local analysis first_line _kind policy_mode=""
+    analysis="$(analyze_repo_policy_csv "$allow_val" "$block_val")"
+    first_line="${analysis%%$'\n'*}"
+    IFS=$'\t' read -r _kind policy_mode <<< "$first_line"
+    printf 'REPO_POLICY_MODE=%s\n' "$policy_mode"
+    print_repo_policy_warnings "$analysis"
+  else
+    printf 'REPO_POLICY_MODE=invalid\n'
+  fi
   return 0
 }
 
@@ -3150,6 +3282,17 @@ cmd_policy_modify() {
       printf 'cleared: %s (%s)\n' "$target_key" "$ENV_FILE"
       ;;
   esac
+  if [[ "$other_st" == "ok" ]]; then
+    local final_allow_val="$other_val"
+    local final_block_val="$new_val"
+    if [[ "$list_kind" == "allow" ]]; then
+      final_allow_val="$new_val"
+      final_block_val="$other_val"
+    fi
+    local analysis
+    analysis="$(analyze_repo_policy_csv "$final_allow_val" "$final_block_val")"
+    print_repo_policy_warnings "$analysis"
+  fi
   return 0
 }
 

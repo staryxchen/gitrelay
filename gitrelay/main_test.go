@@ -513,8 +513,18 @@ func TestChildProcess(t *testing.T) {
 	}
 	t.Cleanup(func() { busyLn.Close() })
 	code, stdout, stderr = runCoverChild(t, "check-config", []string{"LISTEN_ADDR=" + busyLn.Addr().String(), "MAX_CONCURRENT=12", "ALLOWED_REPOS=my-org/*,golang/go"}, nil)
-	if code != 0 || stderr != "" || !strings.Contains(stdout, "configuration valid\n") || !strings.Contains(stdout, "LISTEN_ADDR="+busyLn.Addr().String()+"\n") || !strings.Contains(stdout, "MAX_CONCURRENT=12\n") || !strings.Contains(stdout, "ALLOWED_REPOS=1 owners, 1 repos\n") {
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "configuration valid\n") || !strings.Contains(stdout, "LISTEN_ADDR="+busyLn.Addr().String()+"\n") || !strings.Contains(stdout, "MAX_CONCURRENT=12\n") || !strings.Contains(stdout, "ALLOWED_REPOS=1 owners, 1 repos\n") || !strings.Contains(stdout, "REPO_POLICY_MODE=allowlist-only\n") {
 		t.Fatalf("check-config valid = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCoverChild(t, "check-config", []string{"ALLOWED_REPOS=my-org/app", "BLOCKED_REPOS=my-org/*"}, nil)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "REPO_POLICY_MODE=deny-all\n") || !strings.Contains(stdout, "warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/*\n") || !strings.Contains(stdout, "warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories\n") {
+		t.Fatalf("check-config shadowed deny-all = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCoverChild(t, "check-config", []string{"ALLOWED_REPOS=my-org/*", "BLOCKED_REPOS=my-org/secret"}, nil)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "REPO_POLICY_MODE=allowlist-with-blocklist\n") || strings.Contains(stdout, "warning:") {
+		t.Fatalf("check-config valid exception = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
 
 	code, stdout, stderr = runCoverChild(t, "check-config", []string{"LISTEN_ADDR=0.0.0.0:8080", "MAX_CONCURRENT=0", "REQUEST_BURST=10001", "ENABLE_PUSH=true"}, nil)
