@@ -847,21 +847,6 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			forbid:    []string{"secret-org", "secret-repo"},
 		},
 		{
-			name:    "blob_url_raw_disabled",
-			method:  http.MethodGet,
-			path:    "/https://github.com/secret-org/secret-repo/blob/main/secret-dir/README.md",
-			wantErr: "GitHub web /blob/ pages are not proxied: use a Git Smart HTTP endpoint (for example, /info/refs?service=git-upload-pack)",
-			forbid:  []string{"/raw/", "raw.githubusercontent.com", "secret-org", "secret-repo", "secret-dir", "README.md"},
-		},
-		{
-			name:     "blob_url_raw_enabled",
-			method:   http.MethodGet,
-			path:     "/https://github.com/secret-org/secret-repo/blob/main/secret-dir/README.md",
-			allowRaw: true,
-			wantErr:  "GitHub web /blob/ pages are not proxied: use a /raw/ or https://raw.githubusercontent.com URL instead",
-			forbid:   []string{"secret-org", "secret-repo", "secret-dir", "README.md"},
-		},
-		{
 			name:    "unsupported_github_path",
 			method:  http.MethodGet,
 			path:    "/https://github.com/secret-org/secret-repo/tree/main/docs",
@@ -1000,6 +985,8 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodGet, "/raw.githubusercontent.com/o/r/main/a.txt", "raw downloads are disabled on this relay"},
 		{http.MethodGet, "/https://github.com/o/r/raw/main/a.txt", "raw downloads are disabled on this relay"},
 		{http.MethodGet, "/github.com/o/r/raw/refs/heads/main/dir/a.txt", "raw downloads are disabled on this relay"},
+		{http.MethodGet, "/https://github.com/o/r/blob/main/a.txt", "raw downloads are disabled on this relay"},
+		{http.MethodGet, "/github.com/o/r/blob/refs/heads/main/dir/a.txt", "raw downloads are disabled on this relay"},
 		{http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch", "git lfs is disabled on this relay"},
 		{http.MethodPost, "/https://github.com/o/r/info/lfs/objects/batch", "git lfs is disabled on this relay"},
 		{http.MethodGet, "/https://api.github.com/repos/o/r/releases", "release metadata proxy is disabled on this relay"},
@@ -1041,7 +1028,7 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodPost, "/https://github.com/o/r/archive/refs/heads/main.tar.gz"},
 		{http.MethodGet, "/https://github.com/o/r.git/info/refs?service=git-receive-pack&extra=1"},
 		{http.MethodPost, "/https://github.com/o/r.git/git-receive-pack?extra=1"},
-		{http.MethodGet, "/https://github.com/o/r/blob/main/README.md"},
+		{http.MethodGet, "/https://github.com/o/r/tree/main"},
 		{http.MethodGet, "/https://raw.githubusercontent.com/o/r/main/a.txt?token=1"},
 		{http.MethodGet, "/https://raw.githubusercontent.com/o/r.git/main/a.txt"},
 		{http.MethodGet, "/https://raw.githubusercontent.com/o/r/main"},
@@ -1051,6 +1038,11 @@ func TestParseTargetFeatureDisabled(t *testing.T) {
 		{http.MethodGet, "/https://github.com/o/r/raw/main"},
 		{http.MethodGet, "/https://github.com/o/r/raw/main/../a.txt"},
 		{http.MethodPost, "/https://github.com/o/r/raw/main/a.txt"},
+		{http.MethodGet, "/https://github.com/o/r/blob/main/a.txt?plain=1"},
+		{http.MethodGet, "/https://github.com/o/r.git/blob/main/a.txt"},
+		{http.MethodGet, "/https://github.com/o/r/blob/main"},
+		{http.MethodGet, "/https://github.com/o/r/blob/main/../a.txt"},
+		{http.MethodPost, "/https://github.com/o/r/blob/main/a.txt"},
 		{http.MethodGet, "/https://github.com/o/r.git/info/lfs/objects/batch"},
 		{http.MethodPost, "/https://github.com/o/r.git/info/lfs/objects/batch?extra=1"},
 		{http.MethodGet, "/https://objects.githubusercontent.com/github-production-lfs-object-1/abc"},
@@ -1141,10 +1133,15 @@ func TestParseRawTargetBoundaries(t *testing.T) {
 	tooManyRawHostSegs := exactRawHostSegs + "/b"
 	exactGitHubRawSegs := "/https://github.com/o/r/raw/main" + strings.Repeat("/a", maxRawPathSegments-4)
 	tooManyGitHubRawSegs := exactGitHubRawSegs + "/b"
+	exactGitHubBlobSegs := "/https://github.com/o/r/blob/main" + strings.Repeat("/a", maxRawPathSegments-4)
+	tooManyGitHubBlobSegs := exactGitHubBlobSegs + "/b"
 	tooLongRawHostPath := "/https://raw.githubusercontent.com/o/r/main/" +
 		strings.Repeat("a", 250) + "/" + strings.Repeat("b", 250) + "/" +
 		strings.Repeat("c", 250) + "/" + strings.Repeat("d", 250) + "/" + strings.Repeat("e", 50)
 	tooLongGitHubRawPath := "/https://github.com/o/r/raw/main/" +
+		strings.Repeat("a", 250) + "/" + strings.Repeat("b", 250) + "/" +
+		strings.Repeat("c", 250) + "/" + strings.Repeat("d", 250) + "/" + strings.Repeat("e", 50)
+	tooLongGitHubBlobPath := "/https://github.com/o/r/blob/main/" +
 		strings.Repeat("a", 250) + "/" + strings.Repeat("b", 250) + "/" +
 		strings.Repeat("c", 250) + "/" + strings.Repeat("d", 250) + "/" + strings.Repeat("e", 50)
 
@@ -1161,12 +1158,18 @@ func TestParseRawTargetBoundaries(t *testing.T) {
 		{"GET", "/raw.githubusercontent.com/o/r/main/README.md", false, false, true, ""},
 		{"GET", "/https://github.com/o/r/raw/main/README.md", false, false, true, ""},
 		{"HEAD", "/https://github.com/o/r/raw/main/README.md", false, false, true, ""},
+		{"GET", "/https://github.com/o/r/blob/main/README.md", false, false, true, ""},
+		{"HEAD", "/https://github.com/o/r/blob/main/README.md", false, false, true, ""},
+		{"GET", "/github.com/o/r/blob/main/README.md", false, false, true, ""},
 		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md?token=1", false, false, false, ""},
 		{"GET", "/https://raw.githubusercontent.com/o/r.git/main/README.md", false, false, false, ""},
 		{"GET", "/https://raw.githubusercontent.com/o/r/main", false, false, false, ""},
 		{"GET", "/https://github.com/o/r/raw/main/README.md?token=1", false, false, false, ""},
 		{"GET", "/https://github.com/o/r.git/raw/main/README.md", false, false, false, ""},
 		{"GET", "/https://github.com/o/r/raw/main", false, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/README.md?plain=1", false, false, false, ""},
+		{"GET", "/https://github.com/o/r.git/blob/main/README.md", false, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main", false, false, false, ""},
 
 		// Valid raw.githubusercontent.com forms.
 		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md", true, true, false, "https://raw.githubusercontent.com/o/r/main/README.md"},
@@ -1182,18 +1185,28 @@ func TestParseRawTargetBoundaries(t *testing.T) {
 		{"GET", "/HTTPS://GitHub.com/o/r/raw/main/README.md", true, true, false, "https://github.com/o/r/raw/main/README.md"},
 		{"GET", exactGitHubRawSegs, true, true, false, "https://github.com/o/r/raw/main" + strings.Repeat("/a", maxRawPathSegments-4)},
 
-		// Invalid methods, queries, ports, userinfo, schemes, and blob paths.
+		// Valid github.com/<owner>/<repo>/blob/... forms rewritten directly to raw.githubusercontent.com.
+		{"GET", "/https://github.com/o/r/blob/main/README.md", true, true, false, "https://raw.githubusercontent.com/o/r/main/README.md"},
+		{"HEAD", "/https:/github.com/o/r/blob/refs/tags/v1.0.0/scripts/install.sh", true, true, false, "https://raw.githubusercontent.com/o/r/refs/tags/v1.0.0/scripts/install.sh"},
+		{"GET", "/github.com/o/r/blob/main/dir/file%2B1.txt", true, true, false, "https://raw.githubusercontent.com/o/r/main/dir/file+1.txt"},
+		{"GET", "/HTTPS://GitHub.com/o/r/blob/main/dir/my%20file.txt", true, true, false, "https://raw.githubusercontent.com/o/r/main/dir/my%20file.txt"},
+		{"GET", exactGitHubBlobSegs, true, true, false, "https://raw.githubusercontent.com/o/r/main" + strings.Repeat("/a", maxRawPathSegments-4)},
+
+		// Invalid methods, queries, ports, userinfo, schemes, and unsupported web paths.
 		{"POST", "/https://raw.githubusercontent.com/o/r/main/README.md", true, false, false, ""},
 		{"POST", "/https://github.com/o/r/raw/main/README.md", true, false, false, ""},
+		{"POST", "/https://github.com/o/r/blob/main/README.md", true, false, false, ""},
 		{"GET", "/https://raw.githubusercontent.com/o/r/main/README.md?token=1", true, false, false, ""},
 		{"GET", "/https://github.com/o/r/raw/main/README.md?token=1", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/README.md?plain=1", true, false, false, ""},
 		{"GET", "/https://raw.githubusercontent.com:443/o/r/main/README.md", true, false, false, ""},
 		{"GET", "/https://raw.githubusercontent.com:8443/o/r/main/README.md", true, false, false, ""},
 		{"GET", "/https://u:p@raw.githubusercontent.com/o/r/main/README.md", true, false, false, ""},
 		{"GET", "/http://raw.githubusercontent.com/o/r/main/README.md", true, false, false, ""},
 		{"GET", "/https://raw.githubusercontent.com.evil.test/o/r/main/README.md", true, false, false, ""},
-		{"GET", "/https://github.com/o/r/blob/main/README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/tree/main", true, false, false, ""},
 		{"GET", "/https://github.com/o/r/RAW/main/README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/BLOB/main/README.md", true, false, false, ""},
 
 		// Invalid segment counts, .git suffix, traversal, encoded slashes/backslashes, control chars, length limits.
 		{"GET", "/https://raw.githubusercontent.com/o/r/main", true, false, false, ""},
@@ -1219,8 +1232,20 @@ func TestParseRawTargetBoundaries(t *testing.T) {
 		{"GET", "/https://github.com/o/r/raw/main/bad%1Ffile.txt", true, false, false, ""},
 		{"GET", tooManyRawHostSegs, true, false, false, ""},
 		{"GET", tooManyGitHubRawSegs, true, false, false, ""},
+		{"GET", tooManyGitHubBlobSegs, true, false, false, ""},
 		{"GET", tooLongRawHostPath, true, false, false, ""},
 		{"GET", tooLongGitHubRawPath, true, false, false, ""},
+		{"GET", tooLongGitHubBlobPath, true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/", true, false, false, ""},
+		{"GET", "/https://github.com/o/r.git/blob/main/README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main//README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/../README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/%2e%2e/README.md", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/dir%2Ffile.txt", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/dir%252Ffile.txt", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/dir%5Cfile.txt", true, false, false, ""},
+		{"GET", "/https://github.com/o/r/blob/main/bad%1Ffile.txt", true, false, false, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.method+"_"+tt.path, func(t *testing.T) {

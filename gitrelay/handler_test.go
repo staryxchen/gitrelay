@@ -345,7 +345,7 @@ func TestEndpointsMethodsMetricsAndLimits(t *testing.T) {
 	if out := proxyRequest(t, h, "GET", "/https://github.com/o/r/archive/refs/heads/main.zip", nil, ""); out.Code != http.StatusForbidden {
 		t.Fatalf("disabled archive path returned %d, want 403", out.Code)
 	}
-	if out := proxyRequest(t, h, "GET", "/https://github.com/o/r/blob/main/README.md", nil, ""); out.Code != http.StatusBadRequest {
+	if out := proxyRequest(t, h, "GET", "/https://github.com/o/r/tree/main", nil, ""); out.Code != http.StatusBadRequest {
 		t.Fatalf("unsupported path returned %d, want 400", out.Code)
 	}
 	now = now.Add(42 * time.Second)
@@ -827,7 +827,7 @@ func TestSentinelCredentialAbsentFromLogsAndErrors(t *testing.T) {
 		client                                  *http.Client
 		want                                    int
 	}{
-		{"400", "/https://github.com/o/r/blob/main/README.md", "GitHub web /blob/ pages are not proxied: use a Git Smart HTTP endpoint (for example, /info/refs?service=git-upload-pack)\n", `"error_kind":"invalid_target"`, "", "", noUpstream, http.StatusBadRequest},
+		{"400", "/https://github.com/o/r/tree/main", "unsupported GitHub path or HTTP method: only Git Smart HTTP and enabled download or LFS endpoints are supported\n", `"error_kind":"invalid_target"`, "", "", noUpstream, http.StatusBadRequest},
 		{"403", "/https://github.com/o/r/archive/refs/heads/main.zip", "archive downloads are disabled on this relay\n", `"error_kind":"feature_disabled"`, "", "", noUpstream, http.StatusForbidden},
 		{"401", infoRefsPath, "", "", "", "", scriptUpstream(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {`Basic realm="GitHub"`}}, "unauthorized", nil), http.StatusUnauthorized},
 		{"500", infoRefsPath, "", `"msg":"upstream error response"`, "", "", scriptUpstream(http.StatusInternalServerError, nil, "upstream", nil), http.StatusInternalServerError},
@@ -1761,6 +1761,7 @@ func TestRawDownloadStreaming(t *testing.T) {
 		partialBody = "#!/bin/sh"
 		rawHostPath = "/https://raw.githubusercontent.com/o/r/main/scripts/install.sh"
 		ghRawPath   = "/https://github.com/o/r/raw/main/scripts/install.sh"
+		ghBlobPath  = "/https://github.com/o/r/blob/main/scripts/install.sh"
 	)
 
 	upstream := &http.Client{
@@ -1862,7 +1863,7 @@ func TestRawDownloadStreaming(t *testing.T) {
 		Client: noUpstreamClient(t, nil),
 		Logger: disabledLogger,
 	})
-	for _, p := range []string{rawHostPath, ghRawPath} {
+	for _, p := range []string{rawHostPath, ghRawPath, ghBlobPath} {
 		r := proxyRequest(t, disabled, http.MethodGet, p, nil, "")
 		if r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "raw downloads are disabled on this relay") {
 			t.Fatalf("disabled GET %s status=%d body=%q, want 403 feature_disabled", p, r.Code, r.Body.String())
@@ -1874,7 +1875,14 @@ func TestRawDownloadStreaming(t *testing.T) {
 	if !strings.Contains(disabledLogs.String(), `"error_kind":"feature_disabled"`) {
 		t.Fatalf("disabled raw logs missing feature_disabled:\n%s", disabledLogs.String())
 	}
-	for _, p := range []string{rawHostPath + "?token=1", "/https://raw.githubusercontent.com/o/r/main", "/https://github.com/o/r/raw/main"} {
+	for _, p := range []string{
+		rawHostPath + "?token=1",
+		"/https://raw.githubusercontent.com/o/r/main",
+		"/https://github.com/o/r/raw/main",
+		ghBlobPath + "?plain=1",
+		"/https://github.com/o/r/blob/main",
+		"/https://github.com/o/r.git/blob/main/scripts/install.sh",
+	} {
 		if r := proxyRequest(t, disabled, http.MethodGet, p, nil, ""); r.Code != http.StatusBadRequest {
 			t.Fatalf("disabled malformed GET %s status=%d, want 400", p, r.Code)
 		}
@@ -1913,8 +1921,30 @@ func TestRawDownloadStreaming(t *testing.T) {
 		t.Fatalf("raw host Range status=%d body=%q cr=%q", part.Code, part.Body.String(), part.Header().Get("Content-Range"))
 	}
 
-	// HEAD on both raw.githubusercontent.com and github.com /raw/ (1-hop redirect).
-	for _, p := range []string{rawHostPath, ghRawPath} {
+	// Direct /blob/ rewrite to raw.githubusercontent.com: GET 200 (0 redirect hops, credentials stripped) and Range 206.
+	blobRec := proxyRequest(t, h, http.MethodGet, ghBlobPath, http.Header{
+		"Authorization": {"Bearer " + secretPAT},
+		"Cookie":        {"gh_sess=secret"},
+	}, "")
+	if blobRec.Code != http.StatusOK || blobRec.Body.String() != rawBody {
+		t.Fatalf("blob GET status=%d body=%q", blobRec.Code, blobRec.Body.String())
+	}
+	if blobRec.Header().Get("ETag") != `"raw-etag"` ||
+		blobRec.Header().Get("Accept-Ranges") != "bytes" ||
+		blobRec.Header().Get("Set-Cookie") != "" ||
+		blobRec.Header().Get("WWW-Authenticate") != "" {
+		t.Fatalf("unexpected blob headers: %+v", blobRec.Header())
+	}
+	blobPart := proxyRequest(t, h, http.MethodGet, ghBlobPath, http.Header{
+		"Range":    {"bytes=0-8"},
+		"If-Range": {`"raw-etag"`},
+	}, "")
+	if blobPart.Code != http.StatusPartialContent || blobPart.Body.String() != partialBody || blobPart.Header().Get("Content-Range") != "bytes 0-8/25" {
+		t.Fatalf("blob Range status=%d body=%q cr=%q", blobPart.Code, blobPart.Body.String(), blobPart.Header().Get("Content-Range"))
+	}
+
+	// HEAD on raw.githubusercontent.com, github.com /raw/ (1-hop redirect), and github.com /blob/ (direct rewrite).
+	for _, p := range []string{rawHostPath, ghRawPath, ghBlobPath} {
 		head := proxyRequest(t, h, http.MethodHead, p, nil, "")
 		if head.Code != http.StatusOK || head.Body.Len() != 0 {
 			t.Fatalf("raw HEAD %s status=%d len=%d", p, head.Code, head.Body.Len())
@@ -1952,7 +1982,8 @@ func TestRawDownloadStreaming(t *testing.T) {
 		"/https://github.com/o/r.git/info/refs?service=git-upload-pack",
 		"/https://github.com/o/r/releases/download/v1/a.bin",
 		"/https://github.com/o/r/archive/refs/heads/main.tar.gz",
-		"/https://github.com/o/r/blob/main/scripts/install.sh",
+		"/https://github.com/o/r/tree/main",
+		"/https://github.com/o/r/BLOB/main/scripts/install.sh",
 	} {
 		if r := proxyRequest(t, h, http.MethodHead, p, nil, ""); r.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("HEAD %s when only raw enabled: status=%d, want 405", p, r.Code)
@@ -1960,9 +1991,41 @@ func TestRawDownloadStreaming(t *testing.T) {
 	}
 
 	metrics := proxyRequest(t, h, http.MethodGet, "/metrics", nil, "")
-	if !strings.Contains(metrics.Body.String(), "gitrelay_raw_downloads_total 9\n") {
-		t.Fatalf("metrics missing raw_downloads_total 9:\n%s", metrics.Body.String())
+	if !strings.Contains(metrics.Body.String(), "gitrelay_raw_downloads_total 12\n") {
+		t.Fatalf("metrics missing raw_downloads_total 12:\n%s", metrics.Body.String())
 	}
+
+	t.Run("blob_repo_policy", func(t *testing.T) {
+		policyCfg := testConfig()
+		policyCfg.EnableRawDownload = true
+		allowedOwners, allowedRepos, err := parseRepoRules("ALLOWED_REPOS", "o/*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		blockedOwners, blockedRepos, err := parseRepoRules("BLOCKED_REPOS", "o/blocked")
+		if err != nil {
+			t.Fatal(err)
+		}
+		policyCfg.RepoPolicy = repoPolicy{
+			allowedOwners: allowedOwners,
+			allowedRepos:  allowedRepos,
+			blockedOwners: blockedOwners,
+			blockedRepos:  blockedRepos,
+		}
+		ph := newHandler(policyCfg, handlerOptions{Client: upstream})
+		if rec := proxyRequest(t, ph, http.MethodGet, ghBlobPath, nil, ""); rec.Code != http.StatusOK || rec.Body.String() != rawBody {
+			t.Fatalf("allowed blob GET status=%d body=%q", rec.Code, rec.Body.String())
+		}
+		for _, denied := range []string{
+			"/https://github.com/o/blocked/blob/main/scripts/install.sh",
+			"/https://github.com/other/r/blob/main/scripts/install.sh",
+		} {
+			rec := proxyRequest(t, ph, http.MethodGet, denied, nil, "")
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "repository not allowed") {
+				t.Fatalf("denied blob GET %s status=%d body=%q, want 403 repository not allowed", denied, rec.Code, rec.Body.String())
+			}
+		}
+	})
 
 	logText := logs.String()
 	for _, secret := range []string{secretPAT, "gh_sess", "install.sh", "raw.githubusercontent.com", "codeload.github.com", "token=secret"} {
@@ -3693,6 +3756,7 @@ func TestLandingPage(t *testing.T) {
 			"archive_download: https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz (or .zip)",
 			"raw_download: https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
 			"raw_github: https://relay.example.com/https://github.com/<owner>/<repo>/raw/<ref>/<path>",
+			"raw_blob: https://relay.example.com/https://github.com/<owner>/<repo>/blob/<ref>/<path> (rewritten to raw.githubusercontent.com)",
 			"lfs_batch: POST https://relay.example.com/https://github.com/<owner>/<repo>.git/info/lfs/objects/batch (operation: download only)",
 			"release_metadata_list: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases[?per_page=<n>&page=<n>]",
 			"release_metadata_latest: https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest",
@@ -5403,19 +5467,6 @@ func TestActionableURLHints400(t *testing.T) {
 			enableLFS: true,
 			wantBody:  "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP or Git LFS endpoint after <owner>/<repo>\n",
 			forbid:    []string{"download", "secret-org", "secret-repo"},
-		},
-		{
-			name:     "blob_raw_disabled",
-			path:     "/https://github.com/secret-org/secret-repo/blob/main/private/file.txt",
-			wantBody: "GitHub web /blob/ pages are not proxied: use a Git Smart HTTP endpoint (for example, /info/refs?service=git-upload-pack)\n",
-			forbid:   []string{"/raw/", "raw.githubusercontent.com", "secret-org", "secret-repo", "private", "file.txt"},
-		},
-		{
-			name:      "blob_raw_enabled",
-			path:      "/https://github.com/secret-org/secret-repo/blob/main/private/file.txt",
-			enableRaw: true,
-			wantBody:  "GitHub web /blob/ pages are not proxied: use a /raw/ or https://raw.githubusercontent.com URL instead\n",
-			forbid:    []string{"secret-org", "secret-repo", "private", "file.txt"},
 		},
 		{
 			name:     "info_refs_missing_service_push_disabled",

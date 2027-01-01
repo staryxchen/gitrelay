@@ -71,13 +71,6 @@ func bareRepoURLError(allowRelease, allowArchive, allowRaw, allowLFS bool) error
 	}
 }
 
-func blobURLError(allowRaw bool) error {
-	if allowRaw {
-		return errors.New("GitHub web /blob/ pages are not proxied: use a /raw/ or https://raw.githubusercontent.com URL instead")
-	}
-	return errors.New("GitHub web /blob/ pages are not proxied: use a Git Smart HTTP endpoint (for example, /info/refs?service=git-upload-pack)")
-}
-
 func infoRefsQueryError(allowPush bool) error {
 	if allowPush {
 		return errors.New("missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack or ?service=git-receive-pack")
@@ -458,6 +451,26 @@ func parseGitHubRawPath(owner, repo string, escapedParts []string) (string, bool
 	return path, true
 }
 
+func parseGitHubBlobPath(owner, repo string, escapedParts []string) (string, bool) {
+	if len(escapedParts) < 5 || len(escapedParts) > maxRawPathSegments ||
+		escapedParts[0] != owner || escapedParts[1] != repo || escapedParts[2] != "blob" {
+		return "", false
+	}
+	segs := make([]string, 0, len(escapedParts)-3)
+	for _, raw := range escapedParts[3:] {
+		seg, ok := decodePathSegment(raw)
+		if !ok {
+			return "", false
+		}
+		segs = append(segs, seg)
+	}
+	path := "/" + owner + "/" + repo + "/" + strings.Join(segs, "/")
+	if len(path) > maxRawPathBytes {
+		return "", false
+	}
+	return path, true
+}
+
 func isPositiveASCIIInt(s string) bool {
 	if len(s) == 0 || len(s) > 20 || s[0] == '0' {
 		return false
@@ -727,7 +740,12 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 	case "raw":
 		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", parseGitHubRawPath, allowRaw, errRawDisabled, actionRawDownload)
 	case "blob":
-		return target{}, blobURLError(allowRaw)
+		t, err := parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", parseGitHubBlobPath, allowRaw, errRawDisabled, actionRawDownload)
+		if err != nil {
+			return target{}, err
+		}
+		t.UpstreamURL.Host = rawUpstreamHost
+		return t, nil
 	}
 	return target{}, errors.New("unsupported GitHub path or HTTP method: only Git Smart HTTP and enabled download or LFS endpoints are supported")
 }
@@ -878,7 +896,8 @@ func parseDownloadRedirectTarget(action gitAction, current *url.URL, statusCode 
 	switch {
 	case u.Host == allowedUpstreamHost:
 		next, err := parseUpstreamURL(http.MethodGet, u, false, action == actionReleaseDownload, action == actionArchiveDownload, action == actionRawDownload, false, false)
-		if err != nil || next.Action != action || !policy.allow(next.Owner, next.Repo) {
+		// Reject /blob/ redirects on github.com; only client requests rewrite /blob/ to raw.githubusercontent.com.
+		if err != nil || next.Action != action || next.UpstreamURL.Host != allowedUpstreamHost || !policy.allow(next.Owner, next.Repo) {
 			return nil, errUnsupportedRedirect
 		}
 		nextURL = next.UpstreamURL
