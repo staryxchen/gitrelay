@@ -1170,6 +1170,7 @@ EOF
   local mode
   mode="$(stat -c '%a' "$envf")"
   [[ "$mode" == "640" ]]
+  [[ -z "$(find "$(dirname "$envf")" -maxdepth 1 \( -name 'gitrelay.env.tmp.*' -o -name 'gitrelay.env.bak.*' \))" ]]
 
   # Case 2: Newly created ENV_FILE is removed on restart failure
   local new_env="${dir}/fresh/gitrelay.env"
@@ -1178,6 +1179,7 @@ EOF
     return 1
   fi
   [[ ! -e "$new_env" ]]
+  [[ -z "$(find "$(dirname "$new_env")" -maxdepth 1 \( -name 'gitrelay.env.tmp.*' -o -name 'gitrelay.env.bak.*' \))" ]]
 }
 
 assert_feature_startup_log_mismatch_rollback() {
@@ -3381,6 +3383,7 @@ test_policy_rollback_on_restart_healthcheck_and_log_mismatch() {
   fi
   grep -q 'policy change failed; rolling back' <<< "$err_out"
   [[ "$(cat "$envf")" == "$before" ]]
+  [[ -z "$(find "$(dirname "$envf")" -maxdepth 1 \( -name 'gitrelay.env.tmp.*' -o -name 'gitrelay.env.bak.*' \))" ]]
 
   # 2. Existing env file rolled back on startup log policy mismatch
   local bad_journal="${dir}/bad-journal.log"
@@ -3395,6 +3398,7 @@ test_policy_rollback_on_restart_healthcheck_and_log_mismatch() {
   grep -q 'startup log policy flags do not match expected state: repo_blocklist_enabled(expected=true)' <<< "$err_out"
   grep -q 'rolled back .* and gitrelay is healthy' <<< "$err_out"
   [[ "$(cat "$envf")" == "$before" ]]
+  [[ -z "$(find "$(dirname "$envf")" -maxdepth 1 \( -name 'gitrelay.env.tmp.*' -o -name 'gitrelay.env.bak.*' \))" ]]
 
   # 3. Newly created env file is removed on rollback when restart fails
   local new_env="${dir}/created.env"
@@ -3407,6 +3411,7 @@ test_policy_rollback_on_restart_healthcheck_and_log_mismatch() {
   fi
   grep -q 'policy change failed; rolling back' <<< "$err_out"
   [[ ! -e "$new_env" ]]
+  [[ -z "$(find "$(dirname "$new_env")" -maxdepth 1 \( -name 'created.env.tmp.*' -o -name 'created.env.bak.*' \))" ]]
 }
 
 test_status_reports_repo_policy_and_rejected_metric() {

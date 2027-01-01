@@ -2576,15 +2576,15 @@ update_env_file_keys() {
   ' "$src_file"
 }
 
-verify_startup_log_flags() {
-  local since_ts="$1"
-  local modified_csv="$2"
-  shift 2
-  local exp_vals=("$@")
+STARTUP_LOG_STARTED_LINE=""
+
+fetch_startup_log_started_line() {
+  local since_ts="${1:-}"
+  STARTUP_LOG_STARTED_LINE=""
 
   if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
     printf '[WARN] journalctl command not found; skipped startup log verification\n'
-    return 0
+    return 1
   fi
 
   local j_args=(-u gitrelay -n 50 --no-pager -o cat)
@@ -2598,7 +2598,7 @@ verify_startup_log_flags() {
   for attempt in 1 2 3 4 5; do
     if ! j_out="$("$JOURNALCTL_CMD" "${j_args[@]}" 2>/dev/null)"; then
       printf '[WARN] failed to read journalctl; skipped startup log verification\n'
-      return 0
+      return 1
     fi
     started_line="$(grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true)"
     if [[ -n "$started_line" ]]; then
@@ -2611,8 +2611,114 @@ verify_startup_log_flags() {
 
   if [[ -z "$started_line" ]]; then
     printf '[WARN] no "service started" entry found in recent journalctl output\n'
+    return 1
+  fi
+
+  STARTUP_LOG_STARTED_LINE="$started_line"
+  return 0
+}
+
+with_env_file_lock() {
+  local callback="$1"
+  shift
+
+  local env_dir
+  env_dir="$(dirname "$ENV_FILE")"
+  mkdir -p "$env_dir"
+
+  if [[ -e "$ENV_FILE" && ( ! -r "$ENV_FILE" || ! -w "$ENV_FILE" ) ]]; then
+    echo "error: env file must be readable and writable: ${ENV_FILE}" >&2
+    return 1
+  fi
+
+  local tmp_env=""
+  local src_empty=""
+  local backup_env=""
+  cleanup_env_file_lock() {
+    rm -f "${tmp_env:-}" "${src_empty:-}" "${backup_env:-}"
+    release_ops_lock
+    trap - RETURN EXIT
+  }
+  trap cleanup_env_file_lock RETURN EXIT
+
+  if ! acquire_ops_lock "${ENV_FILE}.ops.lock"; then
+    return 1
+  fi
+
+  "$callback" "$@"
+}
+
+apply_env_update_with_rollback() {
+  local change_label="$1"
+  local listen_addr="$2"
+  local kv_spec="$3"
+  local verify_fn="$4"
+  shift 4
+
+  local had_env_file=false
+  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
+  if [[ -f "$ENV_FILE" ]]; then
+    had_env_file=true
+    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")"
+    cp -p "$ENV_FILE" "$backup_env"
+    chown --reference="$ENV_FILE" "$backup_env" 2>/dev/null || true
+    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
+    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
+    chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
+  else
+    src_empty="$(mktemp)"
+    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env"
+    chmod 0644 "$tmp_env"
+  fi
+
+  mv -f "$tmp_env" "$ENV_FILE"
+  tmp_env=""
+
+  local restart_since
+  restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+  local update_ok=true
+  if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
+    update_ok=false
+  elif ! "$verify_fn" "$restart_since" "$@"; then
+    update_ok=false
+  fi
+
+  if [[ "$update_ok" == false ]]; then
+    echo "warn: ${change_label} change failed; rolling back ${ENV_FILE}" >&2
+    local restored=false
+    if [[ "$had_env_file" == true ]]; then
+      if mv -f "$backup_env" "$ENV_FILE"; then
+        backup_env=""
+        restored=true
+      fi
+    else
+      if rm -f "$ENV_FILE"; then
+        restored=true
+      fi
+    fi
+    if [[ "$restored" == true ]] \
+      && restart_gitrelay_and_wait "$listen_addr"; then
+      echo "warn: rolled back ${ENV_FILE} and gitrelay is healthy" >&2
+    else
+      echo "error: failed to roll back ${ENV_FILE} and recover gitrelay; manual intervention required" >&2
+    fi
+    return 1
+  fi
+
+  return 0
+}
+
+verify_startup_log_flags() {
+  local since_ts="$1"
+  local modified_csv="$2"
+  shift 2
+  local exp_vals=("$@")
+
+  if ! fetch_startup_log_started_line "$since_ts"; then
     return 0
   fi
+  local started_line="$STARTUP_LOG_STARTED_LINE"
 
   local mismatches=""
   local verified=""
@@ -2711,28 +2817,18 @@ cmd_feature_modify() {
     fi
   fi
 
-  local env_dir
-  env_dir="$(dirname "$ENV_FILE")"
-  mkdir -p "$env_dir"
+  with_env_file_lock _cmd_feature_modify_locked \
+    "$action" "$feature_name" "$target_idx" "$target_key" "$push_max_bytes" "$with_auth_passthrough" "$listen_addr"
+}
 
-  if [[ -e "$ENV_FILE" && ( ! -r "$ENV_FILE" || ! -w "$ENV_FILE" ) ]]; then
-    echo "error: env file must be readable and writable: ${ENV_FILE}" >&2
-    return 1
-  fi
-
-  local tmp_env=""
-  local src_empty=""
-  local backup_env=""
-  cleanup_feature() {
-    rm -f "$tmp_env" "$src_empty" "$backup_env"
-    release_ops_lock
-    trap - RETURN
-  }
-  trap cleanup_feature RETURN
-
-  if ! acquire_ops_lock "${ENV_FILE}.ops.lock"; then
-    return 1
-  fi
+_cmd_feature_modify_locked() {
+  local action="$1"
+  local feature_name="$2"
+  local target_idx="$3"
+  local target_key="$4"
+  local push_max_bytes="$5"
+  local with_auth_passthrough="$6"
+  local listen_addr="$7"
 
   load_env_feature_state "$ENV_FILE"
   local cur_vals=("${ENV_FEAT_VALS[@]}")
@@ -2798,56 +2894,8 @@ cmd_feature_modify() {
     return 0
   fi
 
-  local had_env_file=false
-  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
-  if [[ -f "$ENV_FILE" ]]; then
-    had_env_file=true
-    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")"
-    cp -p "$ENV_FILE" "$backup_env"
-    chown --reference="$ENV_FILE" "$backup_env" 2>/dev/null || true
-    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
-    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
-    chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
-  else
-    src_empty="$(mktemp)"
-    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env"
-    chmod 0644 "$tmp_env"
-  fi
-
-  mv -f "$tmp_env" "$ENV_FILE"
-  tmp_env=""
-
-  local restart_since
-  restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-
-  local feature_ok=true
-  if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
-    feature_ok=false
-  elif ! verify_startup_log_flags "$restart_since" "$modified_csv" "${exp_vals[@]}"; then
-    feature_ok=false
-  fi
-
-  if [[ "$feature_ok" == false ]]; then
-    echo "warn: feature change failed; rolling back ${ENV_FILE}" >&2
-    local restored=false
-    if [[ "$had_env_file" == true ]]; then
-      if mv -f "$backup_env" "$ENV_FILE"; then
-        backup_env=""
-        restored=true
-      fi
-    else
-      if rm -f "$ENV_FILE"; then
-        restored=true
-      fi
-    fi
-    if [[ "$restored" == true ]] \
-      && restart_gitrelay_and_wait "$listen_addr"; then
-      echo "warn: rolled back ${ENV_FILE} and gitrelay is healthy" >&2
-    else
-      echo "error: failed to roll back ${ENV_FILE} and recover gitrelay; manual intervention required" >&2
-    fi
-    return 1
-  fi
+  apply_env_update_with_rollback "feature" "$listen_addr" "$kv_spec" \
+    verify_startup_log_flags "$modified_csv" "${exp_vals[@]}"
 
   if [[ "$action" == "enable" ]]; then
     printf 'enabled: %s (%s)\n' "$feature_name" "$ENV_FILE"
@@ -2862,37 +2910,10 @@ verify_startup_log_policy_flags() {
   local exp_allowlist="$2"
   local exp_blocklist="$3"
 
-  if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
-    printf '[WARN] journalctl command not found; skipped startup log verification\n'
+  if ! fetch_startup_log_started_line "$since_ts"; then
     return 0
   fi
-
-  local j_args=(-u gitrelay -n 50 --no-pager -o cat)
-  if [[ -n "$since_ts" ]]; then
-    j_args+=(--since "$since_ts")
-  fi
-
-  local j_out=""
-  local started_line=""
-  local attempt
-  for attempt in 1 2 3 4 5; do
-    if ! j_out="$("$JOURNALCTL_CMD" "${j_args[@]}" 2>/dev/null)"; then
-      printf '[WARN] failed to read journalctl; skipped startup log verification\n'
-      return 0
-    fi
-    started_line="$(grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true)"
-    if [[ -n "$started_line" ]]; then
-      break
-    fi
-    if (( attempt < 5 )) && [[ "$HC_INTERVAL" != "0" ]]; then
-      sleep 0.2
-    fi
-  done
-
-  if [[ -z "$started_line" ]]; then
-    printf '[WARN] no "service started" entry found in recent journalctl output\n'
-    return 0
-  fi
+  local started_line="$STARTUP_LOG_STARTED_LINE"
 
   local mismatches=""
   if [[ "$started_line" != *"\"repo_allowlist_enabled\":${exp_allowlist}"* ]]; then
@@ -2961,28 +2982,16 @@ cmd_policy_modify() {
     return 1
   fi
 
-  local env_dir
-  env_dir="$(dirname "$ENV_FILE")"
-  mkdir -p "$env_dir"
+  with_env_file_lock _cmd_policy_modify_locked \
+    "$list_kind" "$action" "$target_key" "$norm_rule" "$listen_addr"
+}
 
-  if [[ -e "$ENV_FILE" && ( ! -r "$ENV_FILE" || ! -w "$ENV_FILE" ) ]]; then
-    echo "error: env file must be readable and writable: ${ENV_FILE}" >&2
-    return 1
-  fi
-
-  local tmp_env=""
-  local src_empty=""
-  local backup_env=""
-  cleanup_policy() {
-    rm -f "$tmp_env" "$src_empty" "$backup_env"
-    release_ops_lock
-    trap - RETURN
-  }
-  trap cleanup_policy RETURN
-
-  if ! acquire_ops_lock "${ENV_FILE}.ops.lock"; then
-    return 1
-  fi
+_cmd_policy_modify_locked() {
+  local list_kind="$1"
+  local action="$2"
+  local target_key="$3"
+  local norm_rule="$4"
+  local listen_addr="$5"
 
   load_env_repo_policy_raw "$ENV_FILE"
 
@@ -3088,56 +3097,8 @@ cmd_policy_modify() {
 
   local kv_spec="${target_key}=${new_val}"
 
-  local had_env_file=false
-  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
-  if [[ -f "$ENV_FILE" ]]; then
-    had_env_file=true
-    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")"
-    cp -p "$ENV_FILE" "$backup_env"
-    chown --reference="$ENV_FILE" "$backup_env" 2>/dev/null || true
-    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
-    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
-    chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
-  else
-    src_empty="$(mktemp)"
-    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env"
-    chmod 0644 "$tmp_env"
-  fi
-
-  mv -f "$tmp_env" "$ENV_FILE"
-  tmp_env=""
-
-  local restart_since
-  restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-
-  local policy_ok=true
-  if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
-    policy_ok=false
-  elif ! verify_startup_log_policy_flags "$restart_since" "$exp_allowlist" "$exp_blocklist"; then
-    policy_ok=false
-  fi
-
-  if [[ "$policy_ok" == false ]]; then
-    echo "warn: policy change failed; rolling back ${ENV_FILE}" >&2
-    local restored=false
-    if [[ "$had_env_file" == true ]]; then
-      if mv -f "$backup_env" "$ENV_FILE"; then
-        backup_env=""
-        restored=true
-      fi
-    else
-      if rm -f "$ENV_FILE"; then
-        restored=true
-      fi
-    fi
-    if [[ "$restored" == true ]] \
-      && restart_gitrelay_and_wait "$listen_addr"; then
-      echo "warn: rolled back ${ENV_FILE} and gitrelay is healthy" >&2
-    else
-      echo "error: failed to roll back ${ENV_FILE} and recover gitrelay; manual intervention required" >&2
-    fi
-    return 1
-  fi
+  apply_env_update_with_rollback "policy" "$listen_addr" "$kv_spec" \
+    verify_startup_log_policy_flags "$exp_allowlist" "$exp_blocklist"
 
   case "$action" in
     add)
