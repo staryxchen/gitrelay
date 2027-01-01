@@ -147,8 +147,33 @@ func (c config) summary() string {
 }
 
 func loadConfig() (config, error) {
+	return loadConfigFromLookup(os.LookupEnv)
+}
+
+func loadConfigFromEnvFile(path string) (config, error) {
+	envMap, parseErr := parseEnvFile(path)
+	if parseErr != nil {
+		var cfgErr *configError
+		if !errors.As(parseErr, &cfgErr) {
+			return config{}, parseErr
+		}
+	}
+	c, cfgErr := loadConfigFromLookup(func(key string) (string, bool) {
+		v, ok := envMap[key]
+		return v, ok
+	})
+	if parseErr != nil && cfgErr != nil {
+		return c, &configError{err: errors.Join(parseErr, cfgErr)}
+	}
+	if parseErr != nil {
+		return c, parseErr
+	}
+	return c, cfgErr
+}
+
+func loadConfigFromLookup(lookup func(string) (string, bool)) (config, error) {
 	c := config{
-		Listen:            resolveListenAddr(),
+		Listen:            resolveListenAddrFromLookup(lookup),
 		Concurrency:       8,
 		RequestsPerSec:    10,
 		Burst:             20,
@@ -168,7 +193,7 @@ func loadConfig() (config, error) {
 		{"REQUESTS_PER_SECOND", &c.RequestsPerSec},
 		{"REQUEST_BURST", &c.Burst},
 	} {
-		if value, ok := os.LookupEnv(limit.name); ok {
+		if value, ok := lookup(limit.name); ok {
 			n, err := strconv.Atoi(value)
 			if err != nil || n <= 0 || n > 10000 {
 				errs = append(errs, fmt.Errorf("%s must be an integer from 1 to 10000, got %q", limit.name, value))
@@ -184,7 +209,7 @@ func loadConfig() (config, error) {
 		{"GIT_REQUEST_MAX_BYTES", &c.GitRequestBytes},
 		{"GIT_PUSH_MAX_BYTES", &c.GitPushBytes},
 	} {
-		if value, ok := os.LookupEnv(limit.name); ok {
+		if value, ok := lookup(limit.name); ok {
 			n, err := strconv.ParseInt(value, 10, 64)
 			if err != nil || n <= 0 {
 				errs = append(errs, fmt.Errorf("%s must be a positive integer in bytes, got %q", limit.name, value))
@@ -210,7 +235,7 @@ func loadConfig() (config, error) {
 		{"ENABLE_RELEASE_METADATA", &c.EnableReleaseMetadata},
 		{"ENABLE_LANDING_PAGE", &c.EnableLandingPage},
 	} {
-		if value, ok := os.LookupEnv(b.name); ok {
+		if value, ok := lookup(b.name); ok {
 			enabled, err := strconv.ParseBool(value)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s must be a boolean (true or false), got %q", b.name, value))
@@ -222,11 +247,13 @@ func loadConfig() (config, error) {
 	if c.EnablePush && !c.AuthPassthrough {
 		errs = append(errs, errors.New("ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true"))
 	}
+	allowedRaw, _ := lookup("ALLOWED_REPOS")
+	blockedRaw, _ := lookup("BLOCKED_REPOS")
 	var err error
-	if c.RepoPolicy.allowedOwners, c.RepoPolicy.allowedRepos, err = parseRepoRules("ALLOWED_REPOS", os.Getenv("ALLOWED_REPOS")); err != nil {
+	if c.RepoPolicy.allowedOwners, c.RepoPolicy.allowedRepos, err = parseRepoRules("ALLOWED_REPOS", allowedRaw); err != nil {
 		errs = append(errs, err)
 	}
-	if c.RepoPolicy.blockedOwners, c.RepoPolicy.blockedRepos, err = parseRepoRules("BLOCKED_REPOS", os.Getenv("BLOCKED_REPOS")); err != nil {
+	if c.RepoPolicy.blockedOwners, c.RepoPolicy.blockedRepos, err = parseRepoRules("BLOCKED_REPOS", blockedRaw); err != nil {
 		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
@@ -236,7 +263,22 @@ func loadConfig() (config, error) {
 }
 
 func resolveListenAddr() string {
-	if value, ok := os.LookupEnv("LISTEN_ADDR"); ok {
+	return resolveListenAddrFromLookup(os.LookupEnv)
+}
+
+func resolveListenAddrFromEnvFile(path string) (string, error) {
+	envMap, err := parseEnvFile(path)
+	if err != nil {
+		return "", err
+	}
+	return resolveListenAddrFromLookup(func(key string) (string, bool) {
+		v, ok := envMap[key]
+		return v, ok
+	}), nil
+}
+
+func resolveListenAddrFromLookup(lookup func(string) (string, bool)) string {
+	if value, ok := lookup("LISTEN_ADDR"); ok {
 		return value
 	}
 	return defaultListenAddr

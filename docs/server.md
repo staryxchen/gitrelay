@@ -77,17 +77,18 @@ systemctl daemon-reload
 systemctl enable --now gitrelay
 systemctl status gitrelay --no-pager
 (
-  if [ -f /etc/gitrelay/gitrelay.env ]; then set -a; . /etc/gitrelay/gitrelay.env; fi
+  set --
+  if [ -f /etc/gitrelay/gitrelay.env ]; then set -- --env-file /etc/gitrelay/gitrelay.env; fi
   ok=0
   for _ in $(seq 1 20); do
-    if /usr/local/bin/gitrelay healthcheck; then ok=1; break; fi
+    if /usr/local/bin/gitrelay healthcheck "$@"; then ok=1; break; fi
     sleep 0.5
   done
   [ "$ok" -eq 1 ]
 )
 ```
 
-服务默认监听 `127.0.0.1:8080`，无需额外环境变量即可启动。调整配置可参考 `deploy/gitrelay.env.example` 创建 `/etc/gitrelay/gitrelay.env`，修改后建议先执行 `gitrelay check-config` 校验环境变量语法与跨字段约束（不会绑定 `LISTEN_ADDR` 或影响运行中的服务），确认通过后再执行 `systemctl restart gitrelay`。`deploy/gitrelay.service` 已配置非 root 动态用户、只读根目录及低配资源上限（`GOMEMLIMIT=128MiB`、`MemoryHigh=128M`、`MemoryMax=192M`、`CPUQuota=100%`、`Nice=5`、`TasksMax=64`）。
+服务默认监听 `127.0.0.1:8080`，无需额外环境变量即可启动。调整配置可参考 `deploy/gitrelay.env.example` 创建 `/etc/gitrelay/gitrelay.env`，修改后建议先执行 `gitrelay check-config --env-file /etc/gitrelay/gitrelay.env` 校验环境变量语法、未知配置键与跨字段约束（不会绑定 `LISTEN_ADDR` 或影响运行中的服务），确认通过后再执行 `systemctl restart gitrelay`。`deploy/gitrelay.service` 已配置非 root 动态用户、只读根目录及低配资源上限（`GOMEMLIMIT=128MiB`、`MemoryHigh=128M`、`MemoryMax=192M`、`CPUQuota=100%`、`Nice=5`、`TasksMax=64`）。
 
 ## 2. 接入宿主机 Caddy 2
 
@@ -243,10 +244,11 @@ journalctl --disk-usage
   mv -f /usr/local/bin/gitrelay.new /usr/local/bin/gitrelay
   systemctl restart gitrelay
   (
-    if [ -f /etc/gitrelay/gitrelay.env ]; then set -a; . /etc/gitrelay/gitrelay.env; fi
+    set --
+    if [ -f /etc/gitrelay/gitrelay.env ]; then set -- --env-file /etc/gitrelay/gitrelay.env; fi
     ok=0
     for _ in $(seq 1 20); do
-      if /usr/local/bin/gitrelay healthcheck; then ok=1; break; fi
+      if /usr/local/bin/gitrelay healthcheck "$@"; then ok=1; break; fi
       sleep 0.5
     done
     [ "$ok" -eq 1 ]
@@ -261,10 +263,11 @@ install -m 0755 /usr/local/bin/gitrelay.bak /usr/local/bin/gitrelay.rollback
 mv -f /usr/local/bin/gitrelay.rollback /usr/local/bin/gitrelay
 systemctl restart gitrelay
 (
-  if [ -f /etc/gitrelay/gitrelay.env ]; then set -a; . /etc/gitrelay/gitrelay.env; fi
+  set --
+  if [ -f /etc/gitrelay/gitrelay.env ]; then set -- --env-file /etc/gitrelay/gitrelay.env; fi
   ok=0
   for _ in $(seq 1 20); do
-    if /usr/local/bin/gitrelay healthcheck; then ok=1; break; fi
+    if /usr/local/bin/gitrelay healthcheck "$@"; then ok=1; break; fi
     sleep 0.5
   done
   [ "$ok" -eq 1 ]
@@ -340,11 +343,7 @@ caddy adapt --config /etc/caddy/Caddyfile --pretty
 校验无误后执行 `systemctl reload caddy`（若有 `listener_wrappers` 插件，按第 2 节复查 `ss -tlnp | grep :443`）。随后按需编辑 `/etc/gitrelay/gitrelay.env`（参考 `deploy/gitrelay.env.example`，如设置 `ENABLE_AUTH_PASSTHROUGH=true`、`ENABLE_PUSH=true`、`GIT_PUSH_MAX_BYTES=134217728`、`ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true`、`ENABLE_RAW_DOWNLOAD=true`、`ENABLE_LFS=true`、`ENABLE_RELEASE_METADATA=true` 或 `ENABLE_LANDING_PAGE=false`）。重启前先用 `gitrelay check-config` 离线预检配置，确认无误再重启服务：
 
 ```sh
-(
-  set -a
-  [ -f /etc/gitrelay/gitrelay.env ] && . /etc/gitrelay/gitrelay.env
-  /usr/local/bin/gitrelay check-config
-)
+/usr/local/bin/gitrelay check-config --env-file /etc/gitrelay/gitrelay.env
 systemctl restart gitrelay
 ./scripts/ops.sh status
 ```
@@ -433,11 +432,7 @@ SKIP_CADDY_CHECK=true ./scripts/ops.sh status
 也可以分别手工查看或预检配置：
 
 ```sh
-(
-  set -a
-  [ -f /etc/gitrelay/gitrelay.env ] && . /etc/gitrelay/gitrelay.env
-  /usr/local/bin/gitrelay check-config
-)
+/usr/local/bin/gitrelay check-config --env-file /etc/gitrelay/gitrelay.env
 systemctl status gitrelay --no-pager
 journalctl -u gitrelay -n 50 --no-pager
 curl -s http://127.0.0.1:8080/metrics

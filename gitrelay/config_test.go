@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -564,6 +565,76 @@ func TestConfigSummary(t *testing.T) {
 		}
 		if strings.Contains(got, "my-org") || strings.Contains(got, "secret") {
 			t.Errorf("summary() should report counts rather than raw repo rules:\n%s", got)
+		}
+	})
+}
+
+func TestLoadConfigFromEnvFileIsolationAndValidation(t *testing.T) {
+	t.Run("isolated_from_ambient_process_env", func(t *testing.T) {
+		cleanConfigEnv(t)
+		t.Setenv("LISTEN_ADDR", "0.0.0.0:99999")
+		t.Setenv("MAX_CONCURRENT", "0")
+		t.Setenv("ENABLE_PUSH", "true")
+		t.Setenv("ALLOWED_REPOS", "bad-rule")
+
+		path := filepath.Join(t.TempDir(), "gitrelay.env")
+		content := strings.Join([]string{
+			"# systemd env file",
+			"LISTEN_ADDR=127.0.0.1:18080",
+			"ALLOWED_REPOS=my-org/*,golang/go",
+			"GOMEMLIMIT=128MiB",
+			"GOMAXPROCS=2",
+		}, "\n") + "\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		c, err := loadConfigFromEnvFile(path)
+		if err != nil {
+			t.Fatalf("loadConfigFromEnvFile() unexpected err = %v", err)
+		}
+		if c.Listen != "127.0.0.1:18080" || c.Concurrency != 8 || c.EnablePush {
+			t.Fatalf("unexpected config (ambient env leaked?): %+v", c)
+		}
+		if !c.RepoPolicy.allow("my-org", "any-repo") || !c.RepoPolicy.allow("golang", "go") || c.RepoPolicy.allow("other", "repo") {
+			t.Fatalf("unexpected repo policy: %+v", c.RepoPolicy)
+		}
+	})
+
+	t.Run("combines_unknown_key_and_value_errors", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "bad.env")
+		content := "ENABLE_RAW=true\nMAX_CONCURRENT=0\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := loadConfigFromEnvFile(path)
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !strings.Contains(err.Error(), `unknown configuration key "ENABLE_RAW"`) || !strings.Contains(err.Error(), `MAX_CONCURRENT must be an integer`) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+
+	t.Run("resolveListenAddrFromEnvFile", func(t *testing.T) {
+		dir := t.TempDir()
+		setPath := filepath.Join(dir, "set.env")
+		if err := os.WriteFile(setPath, []byte("LISTEN_ADDR=127.0.0.1:19090\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		addr, err := resolveListenAddrFromEnvFile(setPath)
+		if err != nil || addr != "127.0.0.1:19090" {
+			t.Fatalf("resolveListenAddrFromEnvFile(set) = (%q, %v)", addr, err)
+		}
+
+		unsetPath := filepath.Join(dir, "unset.env")
+		if err := os.WriteFile(unsetPath, []byte("MAX_CONCURRENT=4\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("LISTEN_ADDR", "127.0.0.1:29999")
+		addr, err = resolveListenAddrFromEnvFile(unsetPath)
+		if err != nil || addr != defaultListenAddr {
+			t.Fatalf("resolveListenAddrFromEnvFile(unset) = (%q, %v), want %q", addr, err, defaultListenAddr)
 		}
 	})
 }
