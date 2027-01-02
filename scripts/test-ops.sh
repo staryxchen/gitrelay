@@ -251,22 +251,22 @@ if [[ -n "${STUB_ENV_FILE:-}" ]]; then
   allow_canon=""
   block_canon=""
   if [[ -f "$STUB_ENV_FILE" ]]; then
-    listen_raw="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?LISTEN_ADDR=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
+    listen_raw="$(LC_ALL=C awk -F= 'NR==1{sub(/^\357\273\277/,"")} /^[[:space:]]*LISTEN_ADDR[[:space:]]*=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
     [[ -n "$listen_raw" ]] && listen="$listen_raw"
-    grep -Eq '^[[:space:]]*ENABLE_AUTH_PASSTHROUGH=(true|1)$' "$STUB_ENV_FILE" && auth="true"
-    grep -Eq '^[[:space:]]*ENABLE_PUSH=(true|1)$' "$STUB_ENV_FILE" && push="true"
-    pmax_raw="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?GIT_PUSH_MAX_BYTES=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
+    grep -Eq '^[[:space:]]*ENABLE_AUTH_PASSTHROUGH[[:space:]]*=[[:space:]]*["'\'']?(true|1)["'\'']?[[:space:]]*$' "$STUB_ENV_FILE" && auth="true"
+    grep -Eq '^[[:space:]]*ENABLE_PUSH[[:space:]]*=[[:space:]]*["'\'']?(true|1)["'\'']?[[:space:]]*$' "$STUB_ENV_FILE" && push="true"
+    pmax_raw="$(LC_ALL=C awk -F= 'NR==1{sub(/^\357\273\277/,"")} /^[[:space:]]*GIT_PUSH_MAX_BYTES[[:space:]]*=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
     if [[ "$pmax_raw" =~ ^[1-9][0-9]*$ ]]; then
       pmax="$pmax_raw"
     fi
-    grep -Eq '^[[:space:]]*ENABLE_RELEASE_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && rel="true"
-    grep -Eq '^[[:space:]]*ENABLE_ARCHIVE_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && arc="true"
-    grep -Eq '^[[:space:]]*ENABLE_RAW_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && raw="true"
-    grep -Eq '^[[:space:]]*ENABLE_LFS=(true|1)$' "$STUB_ENV_FILE" && lfs="true"
-    grep -Eq '^[[:space:]]*ENABLE_RELEASE_METADATA=(true|1)$' "$STUB_ENV_FILE" && rmeta="true"
-    grep -Eq '^[[:space:]]*ENABLE_LANDING_PAGE=(false|0)$' "$STUB_ENV_FILE" && landing="false"
-    allow_raw="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?ALLOWED_REPOS=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
-    block_raw="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?BLOCKED_REPOS=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
+    grep -Eq '^[[:space:]]*ENABLE_RELEASE_DOWNLOAD[[:space:]]*=[[:space:]]*["'\'']?(true|1)["'\'']?[[:space:]]*$' "$STUB_ENV_FILE" && rel="true"
+    grep -Eq '^[[:space:]]*ENABLE_ARCHIVE_DOWNLOAD[[:space:]]*=[[:space:]]*["'\'']?(true|1)["'\'']?[[:space:]]*$' "$STUB_ENV_FILE" && arc="true"
+    grep -Eq '^[[:space:]]*ENABLE_RAW_DOWNLOAD[[:space:]]*=[[:space:]]*["'\'']?(true|1)["'\'']?[[:space:]]*$' "$STUB_ENV_FILE" && raw="true"
+    grep -Eq '^[[:space:]]*ENABLE_LFS[[:space:]]*=[[:space:]]*["'\'']?(true|1)["'\'']?[[:space:]]*$' "$STUB_ENV_FILE" && lfs="true"
+    grep -Eq '^[[:space:]]*ENABLE_RELEASE_METADATA[[:space:]]*=[[:space:]]*["'\'']?(true|1)["'\'']?[[:space:]]*$' "$STUB_ENV_FILE" && rmeta="true"
+    grep -Eq '^[[:space:]]*ENABLE_LANDING_PAGE[[:space:]]*=[[:space:]]*["'\'']?(false|0)["'\'']?[[:space:]]*$' "$STUB_ENV_FILE" && landing="false"
+    allow_raw="$(LC_ALL=C awk -F= 'NR==1{sub(/^\357\273\277/,"")} /^[[:space:]]*ALLOWED_REPOS[[:space:]]*=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
+    block_raw="$(LC_ALL=C awk -F= 'NR==1{sub(/^\357\273\277/,"")} /^[[:space:]]*BLOCKED_REPOS[[:space:]]*=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
     canon_rules() {
       LC_ALL=C RAW_RULES="$1" awk '
         BEGIN {
@@ -1804,30 +1804,382 @@ test_allow_modify_honors_flock_bin() {
   grep -q '198.51.100.20' <<< "$out"
 }
 
-test_feature_env_update_handles_export_and_crlf() {
+test_feature_env_update_handles_spaced_assignments_and_crlf() {
   local dir="$1"
   setup_stub_env "$dir" "v0.2.0" "pass"
   local bin="${dir}/bin/gitrelay"
   local envf="${dir}/gitrelay.env"
 
-  printf '# CRLF comment\r\nLISTEN_ADDR=127.0.0.1:18080\r\n  export   ENABLE_RELEASE_DOWNLOAD=false\r\nexport ENABLE_RELEASE_DOWNLOAD=0\r\n  export  ENABLE_ARCHIVE_DOWNLOAD=false\r\n' > "$envf"
+  printf '# CRLF comment\r\nLISTEN_ADDR = 127.0.0.1:18080\r\n  ENABLE_RELEASE_DOWNLOAD = false\r\nENABLE_RELEASE_DOWNLOAD = "0"\r\n  ENABLE_ARCHIVE_DOWNLOAD = false\r\n' > "$envf"
 
   STUB_ENV_FILE="$envf" \
   run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download >/dev/null
 
   grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' "$envf"
   local rel_count
-  rel_count="$(grep -c 'ENABLE_RELEASE_DOWNLOAD=' "$envf")"
+  rel_count="$(grep -c 'ENABLE_RELEASE_DOWNLOAD' "$envf")"
   [[ "$rel_count" == "1" ]]
   # Untouched lines keep their original formatting and CRLF endings
   grep -Fq $'# CRLF comment\r' "$envf"
-  grep -Fq $'LISTEN_ADDR=127.0.0.1:18080\r' "$envf"
-  grep -Fq $'  export  ENABLE_ARCHIVE_DOWNLOAD=false\r' "$envf"
+  grep -Fq $'LISTEN_ADDR = 127.0.0.1:18080\r' "$envf"
+  grep -Fq $'  ENABLE_ARCHIVE_DOWNLOAD = false\r' "$envf"
 
   local out
   out="$("$OPS_SH" feature list --env-file "$envf")"
   grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' <<< "$out"
   grep -q '^ENABLE_ARCHIVE_DOWNLOAD=false$' <<< "$out"
+}
+
+test_env_parser_spaced_assignments_quotes_escapes_and_bom() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local metrics_file="${dir}/metrics.txt"
+  local curl_stub="${dir}/stubs/curl-metrics"
+
+  cat > "$metrics_file" <<'EOF'
+gitrelay_requests_total 10
+gitrelay_active_requests 0
+gitrelay_upstream_errors_total 0
+gitrelay_uptime_seconds 60
+EOF
+  cat > "$curl_stub" <<EOF
+#!/usr/bin/env bash
+cat "${metrics_file}"
+EOF
+  chmod 0755 "$curl_stub"
+
+  # Leading UTF-8 BOM on line 1, spaced assignments, space-after-equals quotes, and trailing spaces/tabs
+  printf '\xef\xbb\xbfLISTEN_ADDR = "127.0.0.1:18080"\n' > "$envf"
+  cat >> "$envf" <<'EOF'
+ENABLE_RAW_DOWNLOAD = true
+ENABLE_RELEASE_DOWNLOAD= "true"
+ENABLE_ARCHIVE_DOWNLOAD = 'true'   
+ENABLE_LFS=   false	
+ENABLE_LANDING_PAGE = "false"	
+ALLOWED_REPOS = "octocat/hello-world, golang/go"
+BLOCKED_REPOS = 'octocat/secret'   
+EOF
+
+  local feat_out
+  feat_out="$("$OPS_SH" feature list --env-file "$envf")"
+  grep -q '^ENABLE_RAW_DOWNLOAD=true$' <<< "$feat_out"
+  grep -q '^ENABLE_RELEASE_DOWNLOAD=true$' <<< "$feat_out"
+  grep -q '^ENABLE_ARCHIVE_DOWNLOAD=true$' <<< "$feat_out"
+  grep -q '^ENABLE_LFS=false$' <<< "$feat_out"
+  grep -q '^ENABLE_LANDING_PAGE=false$' <<< "$feat_out"
+  if grep -q '^warning:' <<< "$feat_out"; then
+    echo "unexpected warning in feature list output: ${feat_out}" >&2
+    return 1
+  fi
+
+  local policy_out
+  policy_out="$("$OPS_SH" policy list --env-file "$envf")"
+  grep -q '^ALLOWED_REPOS=octocat/hello-world,golang/go$' <<< "$policy_out"
+  grep -q '^BLOCKED_REPOS=octocat/secret$' <<< "$policy_out"
+  grep -q '^REPO_POLICY_MODE=allowlist-with-blocklist$' <<< "$policy_out"
+  if grep -q '^warning:' <<< "$policy_out"; then
+    echo "unexpected warning in policy list output: ${policy_out}" >&2
+    return 1
+  fi
+
+  # status probes the BOM + spaced + quoted LISTEN_ADDR (127.0.0.1:18080)
+  local status_out
+  status_out="$(CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf" --bin "$bin" --skip-caddy-check)"
+  grep -q '^\[OK\] gitrelay healthcheck (127\.0\.0\.1:18080): passed$' <<< "$status_out"
+  grep -q '^\[OK\] metrics (http://127\.0\.0\.1:18080/metrics): ' <<< "$status_out"
+  grep -q 'raw_download=true' <<< "$status_out"
+  grep -q 'release_download=true' <<< "$status_out"
+  grep -q 'archive_download=true' <<< "$status_out"
+  grep -q 'landing_page=false' <<< "$status_out"
+  grep -q '^\[OK\] repo_policy: allow=octocat/hello-world,golang/go block=octocat/secret mode=allowlist-with-blocklist$' <<< "$status_out"
+  if grep -q '^\[WARN\] env:' <<< "$status_out"; then
+    echo "unexpected env warning in status output: ${status_out}" >&2
+    return 1
+  fi
+
+  # feature disable replaces spaced assignment in place with zero duplicates
+  STUB_ENV_FILE="$envf" \
+  run_ops "$dir" feature disable --env-file "$envf" --bin "$bin" raw-download >/dev/null
+  grep -q '^ENABLE_RAW_DOWNLOAD=false$' "$envf"
+  local raw_count
+  raw_count="$(grep -c 'ENABLE_RAW_DOWNLOAD' "$envf")"
+  [[ "$raw_count" == "1" ]]
+
+  # Verify double-quoted escape unescaping (\", \\, \$, \n, \r, \t, unknown \x) and single-quoted literals
+  local awk_helpers_def esc_res
+  awk_helpers_def="$(sed -n '/^readonly AWK_ENV_HELPERS=/,/^'"'"'$/p' "$OPS_SH")"
+  esc_res="$(
+    local AWK_ENV_HELPERS=""
+    eval "$awk_helpers_def"
+    # shellcheck disable=SC2016
+    LC_ALL=C awk "${AWK_ENV_HELPERS}"'
+      BEGIN {
+        rc1 = parse_env_kv("K1 = \"a\\\"b\\\\c\\$d\\te\\xf\"", kv1)
+        rc2 = parse_env_kv("K2 = '\''my-org/*,$HOME,\\n'\''   ", kv2)
+        rc3 = parse_env_kv("K3 = \"line1\\nline2\\r\"", kv3)
+        if (rc1 != 1 || kv1["key"] != "K1" || kv1["val"] != "a\"b\\c$d\te\\xf") exit 11
+        if (rc2 != 1 || kv2["key"] != "K2" || kv2["val"] != "my-org/*,$HOME,\\n") exit 12
+        if (rc3 != 1 || kv3["key"] != "K3" || kv3["val"] != "line1\nline2\r") exit 13
+        print "OK"
+      }
+    '
+  )"
+  [[ "$esc_res" == "OK" ]]
+}
+
+test_env_parser_warns_and_ignores_export_prefix_without_leaking_values() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local metrics_file="${dir}/metrics.txt"
+  local curl_stub="${dir}/stubs/curl-metrics"
+
+  cat > "$metrics_file" <<'EOF'
+gitrelay_requests_total 10
+gitrelay_active_requests 0
+gitrelay_upstream_errors_total 0
+gitrelay_uptime_seconds 60
+EOF
+  cat > "$curl_stub" <<EOF
+#!/usr/bin/env bash
+cat "${metrics_file}"
+EOF
+  chmod 0755 "$curl_stub"
+
+  cat > "$envf" <<'EOF'
+export ALLOWED_REPOS=octocat/secret-repo-do-not-leak
+  export   ENABLE_RAW_DOWNLOAD = true
+export LISTEN_ADDR=127.0.0.1:19999
+EOF
+
+  local policy_out
+  policy_out="$("$OPS_SH" policy list --env-file "$envf")"
+  grep -q '^ALLOWED_REPOS=(empty)$' <<< "$policy_out"
+  grep -q '^REPO_POLICY_MODE=unrestricted$' <<< "$policy_out"
+  grep -q "^warning: ${envf}:1: ALLOWED_REPOS: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$policy_out"
+  grep -q "^warning: ${envf}:2: ENABLE_RAW_DOWNLOAD: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$policy_out"
+  grep -q "^warning: ${envf}:3: LISTEN_ADDR: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$policy_out"
+  if grep -q 'secret-repo-do-not-leak' <<< "$policy_out"; then
+    echo "raw repo value leaked in policy list output: ${policy_out}" >&2
+    return 1
+  fi
+  if grep -q '19999' <<< "$policy_out"; then
+    echo "raw listen addr value leaked in policy list output: ${policy_out}" >&2
+    return 1
+  fi
+
+  local feat_out
+  feat_out="$("$OPS_SH" feature list --env-file "$envf")"
+  grep -q '^ENABLE_RAW_DOWNLOAD=false (default)$' <<< "$feat_out"
+  grep -q "^warning: ${envf}:2: ENABLE_RAW_DOWNLOAD: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$feat_out"
+  if grep -q 'secret-repo-do-not-leak' <<< "$feat_out"; then
+    echo "raw repo value leaked in feature list output: ${feat_out}" >&2
+    return 1
+  fi
+
+  local status_out
+  status_out="$(STUB_ENV_FILE="$envf" CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf" --bin "$bin" --skip-caddy-check)"
+  # Must probe default 127.0.0.1:8080, not exported 127.0.0.1:19999
+  grep -q '^\[OK\] gitrelay healthcheck (127\.0\.0\.1:8080): passed$' <<< "$status_out"
+  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty) mode=unrestricted$' <<< "$status_out"
+  grep -q "^\[WARN\] env: ${envf}:1: ALLOWED_REPOS: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$status_out"
+  grep -q "^\[WARN\] env: ${envf}:2: ENABLE_RAW_DOWNLOAD: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$status_out"
+  grep -q "^\[WARN\] env: ${envf}:3: LISTEN_ADDR: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$status_out"
+  grep -q '^Summary: failures=0, warnings=3$' <<< "$status_out"
+  if grep -q 'secret-repo-do-not-leak' <<< "$status_out"; then
+    echo "raw repo value leaked in status output: ${status_out}" >&2
+    return 1
+  fi
+  if grep -q '19999' <<< "$status_out"; then
+    echo "raw listen addr value leaked in status output: ${status_out}" >&2
+    return 1
+  fi
+}
+
+test_env_parser_malformed_quotes_warn_without_leaking_values() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local metrics_file="${dir}/metrics.txt"
+  local curl_stub="${dir}/stubs/curl-metrics"
+
+  cat > "$metrics_file" <<'EOF'
+gitrelay_requests_total 10
+gitrelay_active_requests 0
+gitrelay_upstream_errors_total 0
+gitrelay_uptime_seconds 60
+EOF
+  cat > "$curl_stub" <<EOF
+#!/usr/bin/env bash
+cat "${metrics_file}"
+EOF
+  chmod 0755 "$curl_stub"
+
+  cat > "$envf" <<'EOF'
+ENABLE_RAW_DOWNLOAD="secret_unterminated_double
+ENABLE_LFS='secret_unterminated_single
+ALLOWED_REPOS="octocat/secret_trailing" extra
+BLOCKED_REPOS='octocat/secret_single_trail' extra
+ENABLE_PUSH="secret_backslash\
+EOF
+
+  local feat_out
+  feat_out="$("$OPS_SH" feature list --env-file "$envf")"
+  grep -q '^ENABLE_RAW_DOWNLOAD=invalid$' <<< "$feat_out"
+  grep -q '^ENABLE_LFS=invalid$' <<< "$feat_out"
+  grep -q '^ENABLE_PUSH=invalid$' <<< "$feat_out"
+  grep -q "^warning: ${envf}:1: ENABLE_RAW_DOWNLOAD: unterminated double-quoted value$" <<< "$feat_out"
+  grep -q "^warning: ${envf}:2: ENABLE_LFS: unterminated single-quoted value$" <<< "$feat_out"
+  grep -q "^warning: ${envf}:3: ALLOWED_REPOS: unexpected characters after closing double quote$" <<< "$feat_out"
+  grep -q "^warning: ${envf}:4: BLOCKED_REPOS: unexpected characters after closing single quote$" <<< "$feat_out"
+  grep -q "^warning: ${envf}:5: ENABLE_PUSH: unterminated double-quoted value$" <<< "$feat_out"
+  if grep -q 'secret_' <<< "$feat_out"; then
+    echo "raw malformed value leaked in feature list output: ${feat_out}" >&2
+    return 1
+  fi
+
+  local policy_out
+  policy_out="$("$OPS_SH" policy list --env-file "$envf")"
+  grep -q '^ALLOWED_REPOS=(invalid: unexpected characters after closing double quote)$' <<< "$policy_out"
+  grep -q '^BLOCKED_REPOS=(invalid: unexpected characters after closing single quote)$' <<< "$policy_out"
+  grep -q '^REPO_POLICY_MODE=invalid$' <<< "$policy_out"
+  grep -q "^warning: ${envf}:3: ALLOWED_REPOS: unexpected characters after closing double quote$" <<< "$policy_out"
+  grep -q "^warning: ${envf}:4: BLOCKED_REPOS: unexpected characters after closing single quote$" <<< "$policy_out"
+  if grep -q 'secret_' <<< "$policy_out"; then
+    echo "raw malformed value leaked in policy list output: ${policy_out}" >&2
+    return 1
+  fi
+
+  local status_out
+  status_out="$(CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf" --bin "$bin" --skip-caddy-check)"
+  grep -q "^\[WARN\] env: ${envf}:1: ENABLE_RAW_DOWNLOAD: unterminated double-quoted value$" <<< "$status_out"
+  grep -q "^\[WARN\] env: ${envf}:2: ENABLE_LFS: unterminated single-quoted value$" <<< "$status_out"
+  grep -q "^\[WARN\] env: ${envf}:3: ALLOWED_REPOS: unexpected characters after closing double quote$" <<< "$status_out"
+  grep -q "^\[WARN\] env: ${envf}:4: BLOCKED_REPOS: unexpected characters after closing single quote$" <<< "$status_out"
+  grep -q "^\[WARN\] env: ${envf}:5: ENABLE_PUSH: unterminated double-quoted value$" <<< "$status_out"
+  if grep -q 'secret_' <<< "$status_out"; then
+    echo "raw malformed value leaked in status output: ${status_out}" >&2
+    return 1
+  fi
+
+  # policy allow-clear can recover from a malformed-quote ALLOWED_REPOS line in place
+  local envf2="${dir}/gitrelay-recover.env"
+  printf 'ALLOWED_REPOS = "octocat/secret_unterminated\n' > "$envf2"
+  STUB_ENV_FILE="$envf2" \
+  run_ops "$dir" policy allow-clear --env-file "$envf2" --bin "$bin" >/dev/null
+  grep -q '^ALLOWED_REPOS=$' "$envf2"
+  local allow_count
+  allow_count="$(grep -c 'ALLOWED_REPOS' "$envf2")"
+  [[ "$allow_count" == "1" ]]
+}
+
+test_resolve_listen_addr_rejects_malformed_quotes_and_explicit_empty() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local metrics_file="${dir}/metrics.txt"
+  local curl_stub="${dir}/stubs/curl-metrics"
+
+  cat > "$metrics_file" <<'EOF'
+gitrelay_requests_total 10
+gitrelay_active_requests 0
+gitrelay_upstream_errors_total 0
+gitrelay_uptime_seconds 60
+EOF
+  cat > "$curl_stub" <<EOF
+#!/usr/bin/env bash
+cat "${metrics_file}"
+EOF
+  chmod 0755 "$curl_stub"
+
+  # 1. Malformed quotes on LISTEN_ADDR fail closed in status and resolve_validated_listen_addr without leaking raw text
+  local envf_malformed="${dir}/malformed-listen.env"
+  cat > "$envf_malformed" <<'EOF'
+LISTEN_ADDR="127.0.0.1:19999_secret_listen
+EOF
+
+  local status_out=""
+  local status_rc=0
+  if status_out="$(CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf_malformed" --bin "$bin" --skip-caddy-check)"; then
+    status_rc=0
+  else
+    status_rc=$?
+  fi
+  [[ "$status_rc" -ne 0 ]]
+  grep -q "^\[WARN\] env: ${envf_malformed}:1: LISTEN_ADDR: unterminated double-quoted value$" <<< "$status_out"
+  grep -q '^\[FAIL\] LISTEN_ADDR is not a valid loopback host:port: (invalid: unterminated double-quoted value)$' <<< "$status_out"
+  grep -q '^\[FAIL\] gitrelay healthcheck: skipped due to invalid LISTEN_ADDR$' <<< "$status_out"
+  if grep -q '19999_secret_listen' <<< "$status_out"; then
+    echo "raw malformed LISTEN_ADDR leaked in status output: ${status_out}" >&2
+    return 1
+  fi
+
+  local feat_err=""
+  local feat_rc=0
+  if feat_err="$(run_ops "$dir" feature enable --env-file "$envf_malformed" --bin "$bin" raw-download 2>&1)"; then
+    feat_rc=0
+  else
+    feat_rc=$?
+  fi
+  [[ "$feat_rc" -ne 0 ]]
+  grep -q '^error: LISTEN_ADDR is not a valid loopback host:port: (invalid: unterminated double-quoted value)$' <<< "$feat_err"
+  if grep -q '19999_secret_listen' <<< "$feat_err"; then
+    echo "raw malformed LISTEN_ADDR leaked in feature enable output: ${feat_err}" >&2
+    return 1
+  fi
+
+  # 2. A later malformed LISTEN_ADDR line overrides an earlier valid LISTEN_ADDR line and fails closed
+  local envf_override="${dir}/override-malformed-listen.env"
+  cat > "$envf_override" <<'EOF'
+LISTEN_ADDR=127.0.0.1:18080
+LISTEN_ADDR="127.0.0.1:19999_secret_override
+EOF
+
+  status_out=""
+  status_rc=0
+  if status_out="$(CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf_override" --bin "$bin" --skip-caddy-check)"; then
+    status_rc=0
+  else
+    status_rc=$?
+  fi
+  [[ "$status_rc" -ne 0 ]]
+  grep -q '^\[FAIL\] LISTEN_ADDR is not a valid loopback host:port: (invalid: unterminated double-quoted value)$' <<< "$status_out"
+  if grep -q '19999_secret_override' <<< "$status_out"; then
+    echo "raw malformed override LISTEN_ADDR leaked in status output: ${status_out}" >&2
+    return 1
+  fi
+
+  # 3. Explicit empty LISTEN_ADDR= and LISTEN_ADDR="" fail closed instead of falling back to 127.0.0.1:8080
+  local empty_case envf_empty
+  for empty_case in 'LISTEN_ADDR=' 'LISTEN_ADDR=""'; do
+    envf_empty="${dir}/empty-listen.env"
+    printf '%s\n' "$empty_case" > "$envf_empty"
+
+    status_out=""
+    status_rc=0
+    if status_out="$(CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf_empty" --bin "$bin" --skip-caddy-check)"; then
+      status_rc=0
+    else
+      status_rc=$?
+    fi
+    [[ "$status_rc" -ne 0 ]]
+    grep -q '^\[FAIL\] LISTEN_ADDR is not a valid loopback host:port: (empty)$' <<< "$status_out"
+    grep -q '^\[FAIL\] gitrelay healthcheck: skipped due to invalid LISTEN_ADDR$' <<< "$status_out"
+
+    feat_err=""
+    feat_rc=0
+    if feat_err="$(run_ops "$dir" feature enable --env-file "$envf_empty" --bin "$bin" raw-download 2>&1)"; then
+      feat_rc=0
+    else
+      feat_rc=$?
+    fi
+    [[ "$feat_rc" -ne 0 ]]
+    grep -q '^error: LISTEN_ADDR is not a valid loopback host:port: (empty)$' <<< "$feat_err"
+  done
 }
 
 test_version_and_rollback_restart_errors() {
@@ -4308,7 +4660,11 @@ run_test "feature landing-page handles default-true lifecycle, rollback, and sta
 run_test "startup log verification tolerates absent newer default flags on older binaries" test_feature_startup_log_older_binary_compatibility
 run_test "existing allow-list command continues to work" test_existing_allow_list_regression
 run_test "allow-add/remove honors FLOCK_BIN and handles lock timeout" test_allow_modify_honors_flock_bin
-run_test "feature env update handles export prefix and CRLF lines via AWK_ENV_HELPERS" test_feature_env_update_handles_export_and_crlf
+run_test "feature env update handles spaced assignments and CRLF lines via AWK_ENV_HELPERS" test_feature_env_update_handles_spaced_assignments_and_crlf
+run_test "env parser handles spaced assignments, quotes, escapes, and leading UTF-8 BOM" test_env_parser_spaced_assignments_quotes_escapes_and_bom
+run_test "env parser ignores export prefix and emits warnings without leaking raw values" test_env_parser_warns_and_ignores_export_prefix_without_leaking_values
+run_test "env parser flags malformed quotes and warns without leaking raw values" test_env_parser_malformed_quotes_warn_without_leaking_values
+run_test "resolve_listen_addr fails closed on malformed quotes and explicit empty LISTEN_ADDR" test_resolve_listen_addr_rejects_malformed_quotes_and_explicit_empty
 run_test "version helper strips CR/extra lines and rollback preserves restart error message" test_version_and_rollback_restart_errors
 run_test "upgrade and rollback honor FLOCK_BIN and handle lock timeout" test_upgrade_and_rollback_lock_timeout
 run_test "upgrade skips backup overwrite and restart when already at target version" test_upgrade_same_version_idempotent_preserves_backup

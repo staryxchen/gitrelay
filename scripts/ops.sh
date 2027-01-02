@@ -194,24 +194,112 @@ readonly AWK_ENV_HELPERS='
     if (v == "0" || v == "f" || v == "F" || v == "false" || v == "FALSE" || v == "False") return "false"
     return "invalid"
   }
-  function strip_quotes(v) {
-    sub(/[ \t]+$/, "", v)
-    if (length(v) >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") || (substr(v, 1, 1) == "'"'"'" && substr(v, length(v), 1) == "'"'"'"))) {
-      v = substr(v, 2, length(v) - 2)
-    }
-    return v
+  function is_known_env_key(k) {
+    return (k == "LISTEN_ADDR" || k == "MAX_CONCURRENT" || k == "REQUESTS_PER_SECOND" || k == "REQUEST_BURST" || k == "GIT_REQUEST_MAX_BYTES" || k == "GIT_PUSH_MAX_BYTES" || k == "ENABLE_AUTH_PASSTHROUGH" || k == "ENABLE_PUSH" || k == "ENABLE_RELEASE_DOWNLOAD" || k == "ENABLE_ARCHIVE_DOWNLOAD" || k == "ENABLE_RAW_DOWNLOAD" || k == "ENABLE_LFS" || k == "ENABLE_RELEASE_METADATA" || k == "ENABLE_LANDING_PAGE" || k == "ALLOWED_REPOS" || k == "BLOCKED_REPOS" || k == "GOMEMLIMIT" || k == "GOMAXPROCS")
   }
-  function parse_env_kv(raw_line, out,    line, eq) {
+  function strip_env_line_prefix(raw_line, line_num,    line) {
     line = raw_line
+    if (line_num <= 1) {
+      sub(/^\357\273\277/, "", line)
+    }
     sub(/\r$/, "", line)
     sub(/^[ \t]+/, "", line)
+    return line
+  }
+  function strip_quotes(v, out_err,    c1, rest, q, val, trailing, i, n, ch, esc) {
+    out_err["err"] = ""
+    sub(/^[ \t]+/, "", v)
+    if (v == "") return ""
+    c1 = substr(v, 1, 1)
+    if (c1 == "'"'"'") {
+      rest = substr(v, 2)
+      q = index(rest, "'"'"'")
+      if (q == 0) {
+        out_err["err"] = "unterminated single-quoted value"
+        return ""
+      }
+      val = substr(rest, 1, q - 1)
+      trailing = substr(rest, q + 1)
+      if (trailing ~ /[^ \t]/) {
+        out_err["err"] = "unexpected characters after closing single quote"
+        return ""
+      }
+      return val
+    }
+    if (c1 == "\"") {
+      val = ""
+      n = length(v)
+      for (i = 2; i <= n; i++) {
+        ch = substr(v, i, 1)
+        if (ch == "\\") {
+          i++
+          if (i > n) {
+            out_err["err"] = "unterminated double-quoted value"
+            return ""
+          }
+          esc = substr(v, i, 1)
+          if (esc == "\"" || esc == "\\" || esc == "$") {
+            val = val esc
+          } else if (esc == "n") {
+            val = val "\n"
+          } else if (esc == "r") {
+            val = val "\r"
+          } else if (esc == "t") {
+            val = val "\t"
+          } else {
+            val = val "\\" esc
+          }
+        } else if (ch == "\"") {
+          trailing = substr(v, i + 1)
+          if (trailing ~ /[^ \t]/) {
+            out_err["err"] = "unexpected characters after closing double quote"
+            return ""
+          }
+          return val
+        } else {
+          val = val ch
+        }
+      }
+      out_err["err"] = "unterminated double-quoted value"
+      return ""
+    }
+    sub(/[ \t]+$/, "", v)
+    return v
+  }
+  function parse_env_kv(raw_line, out,    line, eq, key, raw_val, val, qerr) {
+    delete out
+    out["key"] = ""
+    out["val"] = ""
+    out["err"] = ""
+    line = strip_env_line_prefix(raw_line, FNR)
     if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") return 0
-    sub(/^export[ \t]+/, "", line)
     eq = index(line, "=")
     if (eq <= 1) return 0
-    out["key"] = substr(line, 1, eq - 1)
-    out["val"] = strip_quotes(substr(line, eq + 1))
+    key = substr(line, 1, eq - 1)
+    sub(/[ \t]+$/, "", key)
+    if (key == "") return 0
+    raw_val = substr(line, eq + 1)
+    val = strip_quotes(raw_val, qerr)
+    out["key"] = key
+    if (qerr["err"] != "") {
+      out["err"] = qerr["err"]
+      return -1
+    }
+    out["val"] = val
     return 1
+  }
+  function detect_export_known_key(raw_line,    line, rest, eq, key) {
+    line = strip_env_line_prefix(raw_line, FNR)
+    if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") return ""
+    if (line !~ /^export[ \t]+/) return ""
+    rest = line
+    sub(/^export[ \t]+/, "", rest)
+    eq = index(rest, "=")
+    if (eq <= 1) return ""
+    key = substr(rest, 1, eq - 1)
+    sub(/[ \t]+$/, "", key)
+    if (is_known_env_key(key)) return key
+    return ""
   }
 '
 
@@ -829,21 +917,67 @@ cmd_allow_modify() {
   return 0
 }
 
+collect_env_file_warnings() {
+  local file="$1"
+  if [[ ! -f "$file" ]]; then
+    return 0
+  fi
+  LC_ALL=C awk -v file="$file" "${AWK_ENV_HELPERS}"'
+    {
+      exp_key = detect_export_known_key($0)
+      if (exp_key != "") {
+        printf "%s:%d: %s: '\''export'\'' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config\n", file, NR, exp_key
+        next
+      }
+      rc = parse_env_kv($0, kv)
+      if (rc == -1 && is_known_env_key(kv["key"])) {
+        printf "%s:%d: %s: %s\n", file, NR, kv["key"], kv["err"]
+      }
+    }
+  ' "$file"
+}
+
+print_env_file_warnings() {
+  local file="$1"
+  local prefix="$2"
+  local warnings line
+  warnings="$(collect_env_file_warnings "$file")"
+  [[ -z "$warnings" ]] && return 0
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    printf '%s%s\n' "$prefix" "$line"
+  done <<< "$warnings"
+}
+
 resolve_listen_addr() {
   if [[ ! -f "$ENV_FILE" ]]; then
     printf '%s' "127.0.0.1:8080"
     return 0
   fi
-  awk "${AWK_ENV_HELPERS}"'
-    BEGIN { val = "" }
+  LC_ALL=C awk "${AWK_ENV_HELPERS}"'
+    BEGIN { seen = 0; val = ""; err = "" }
     {
-      if (parse_env_kv($0, kv) && kv["key"] == "LISTEN_ADDR") {
+      rc = parse_env_kv($0, kv)
+      if (rc == 0 || kv["key"] != "LISTEN_ADDR") next
+      seen = 1
+      if (rc == 1) {
         val = kv["val"]
+        err = ""
+      } else {
+        val = ""
+        err = kv["err"]
       }
     }
     END {
-      if (val == "") val = "127.0.0.1:8080"
-      printf "%s", val
+      if (!seen) {
+        printf "%s", "127.0.0.1:8080"
+      } else if (err != "") {
+        printf "(invalid: %s)", err
+      } else if (val == "") {
+        printf "%s", "(empty)"
+      } else {
+        printf "%s", val
+      }
     }
   ' "$ENV_FILE"
 }
@@ -864,7 +998,7 @@ read_env_feature_state() {
     feat_spec="${feat_spec:+${feat_spec},}${FEATURE_ENV_KEYS[$i]}=${FEATURE_DEFAULTS[$i]}"
   done
 
-  awk -v feat_spec="$feat_spec" "${AWK_ENV_HELPERS}"'
+  LC_ALL=C awk -v feat_spec="$feat_spec" "${AWK_ENV_HELPERS}"'
     BEGIN {
       n = split(feat_spec, entries, ",")
       for (i = 1; i <= n; i++) {
@@ -875,29 +1009,44 @@ read_env_feature_state() {
         bdef[k] = d
         bseen[k] = 0
         braw[k] = ""
+        berr[k] = 0
         is_bkey[k] = 1
       }
       pmax_seen = 0
       pmax_raw = ""
+      pmax_err = 0
     }
     {
-      if (!parse_env_kv($0, kv)) next
+      rc = parse_env_kv($0, kv)
+      if (rc == 0) next
       k = kv["key"]
       if (k in is_bkey) {
         bseen[k] = 1
-        braw[k] = kv["val"]
+        if (rc == 1) {
+          braw[k] = kv["val"]
+          berr[k] = 0
+        } else {
+          braw[k] = ""
+          berr[k] = 1
+        }
       } else if (k == "GIT_PUSH_MAX_BYTES") {
         pmax_seen = 1
-        pmax_raw = kv["val"]
+        if (rc == 1) {
+          pmax_raw = kv["val"]
+          pmax_err = (pmax_raw ~ /[\r\n]/) ? 1 : 0
+        } else {
+          pmax_raw = ""
+          pmax_err = 1
+        }
       }
     }
     END {
       for (i = 1; i <= n; i++) {
         k = bkeys[i]
-        val = (bseen[k] ? parse_go_bool(braw[k]) : bdef[k])
+        val = (berr[k] ? "invalid" : (bseen[k] ? parse_go_bool(braw[k]) : bdef[k]))
         printf "%s|%d|%s\n", k, bseen[k], val
       }
-      pmax_val = (pmax_seen ? pmax_raw : "134217728")
+      pmax_val = (pmax_err ? "invalid" : (pmax_seen ? pmax_raw : "134217728"))
       printf "GIT_PUSH_MAX_BYTES|%d|%s\n", pmax_seen, pmax_val
     }
   ' "$file"
@@ -965,30 +1114,53 @@ read_env_repo_policy_raw() {
   if [[ ! -f "$file" ]]; then
     printf 'ALLOWED_REPOS=\n'
     printf 'BLOCKED_REPOS=\n'
+    printf 'ALLOWED_REPOS_ERR=\n'
+    printf 'BLOCKED_REPOS_ERR=\n'
     return 0
   fi
   LC_ALL=C awk "${AWK_ENV_HELPERS}"'
     BEGIN {
       allow_raw = ""
       block_raw = ""
+      allow_err = ""
+      block_err = ""
     }
     {
-      if (!parse_env_kv($0, kv)) next
+      rc = parse_env_kv($0, kv)
+      if (rc == 0) next
       if (kv["key"] == "ALLOWED_REPOS") {
-        allow_raw = kv["val"]
+        if (rc == 1) {
+          allow_raw = kv["val"]
+          allow_err = ""
+        } else {
+          allow_raw = ""
+          allow_err = kv["err"]
+        }
       } else if (kv["key"] == "BLOCKED_REPOS") {
-        block_raw = kv["val"]
+        if (rc == 1) {
+          block_raw = kv["val"]
+          block_err = ""
+        } else {
+          block_raw = ""
+          block_err = kv["err"]
+        }
       }
     }
     END {
+      gsub(/\n/, " ", allow_raw)
+      gsub(/\n/, " ", block_raw)
       printf "ALLOWED_REPOS=%s\n", allow_raw
       printf "BLOCKED_REPOS=%s\n", block_raw
+      printf "ALLOWED_REPOS_ERR=%s\n", allow_err
+      printf "BLOCKED_REPOS_ERR=%s\n", block_err
     }
   ' "$file"
 }
 
 ENV_ALLOW_REPOS_RAW=""
 ENV_BLOCK_REPOS_RAW=""
+ENV_ALLOW_REPOS_ERR=""
+ENV_BLOCK_REPOS_ERR=""
 
 load_env_repo_policy_raw() {
   local file="$1"
@@ -996,6 +1168,8 @@ load_env_repo_policy_raw() {
   lines="$(read_env_repo_policy_raw "$file")"
   ENV_ALLOW_REPOS_RAW=""
   ENV_BLOCK_REPOS_RAW=""
+  ENV_ALLOW_REPOS_ERR=""
+  ENV_BLOCK_REPOS_ERR=""
   local line key val
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
@@ -1005,6 +1179,10 @@ load_env_repo_policy_raw() {
       ENV_ALLOW_REPOS_RAW="$val"
     elif [[ "$key" == "BLOCKED_REPOS" ]]; then
       ENV_BLOCK_REPOS_RAW="$val"
+    elif [[ "$key" == "ALLOWED_REPOS_ERR" ]]; then
+      ENV_ALLOW_REPOS_ERR="$val"
+    elif [[ "$key" == "BLOCKED_REPOS_ERR" ]]; then
+      ENV_BLOCK_REPOS_ERR="$val"
     fi
   done <<< "$lines"
 }
@@ -1152,14 +1330,24 @@ resolve_repo_policy() {
   local reasons=""
   local allow_disp block_disp
   local policy_mode="invalid"
-  if [[ "$allow_st" == "ok" ]]; then
+  if [[ -n "$ENV_ALLOW_REPOS_ERR" ]]; then
+    allow_st="err"
+    status="warn"
+    allow_disp="invalid"
+    reasons="${reasons:+${reasons}; }ALLOWED_REPOS: ${ENV_ALLOW_REPOS_ERR}"
+  elif [[ "$allow_st" == "ok" ]]; then
     allow_disp="${allow_val:-(empty)}"
   else
     status="warn"
     allow_disp="invalid"
     reasons="${reasons:+${reasons}; }invalid rule in ALLOWED_REPOS: ${allow_val}"
   fi
-  if [[ "$block_st" == "ok" ]]; then
+  if [[ -n "$ENV_BLOCK_REPOS_ERR" ]]; then
+    block_st="err"
+    status="warn"
+    block_disp="invalid"
+    reasons="${reasons:+${reasons}; }BLOCKED_REPOS: ${ENV_BLOCK_REPOS_ERR}"
+  elif [[ "$block_st" == "ok" ]]; then
     block_disp="${block_val:-(empty)}"
   else
     status="warn"
@@ -1469,7 +1657,7 @@ check_repo_policy_runtime_drift() {
   local mismatches=""
   local disk_bool running_val running_sha disk_sha
 
-  if [[ "$allow_st" == "ok" ]]; then
+  if [[ -z "$ENV_ALLOW_REPOS_ERR" && "$allow_st" == "ok" ]]; then
     if running_sha="$(extract_startup_log_string "$started_line" "repo_allowlist_sha256")" \
       && disk_sha="$(compute_repo_policy_sha256 "$allow_val")" \
       && [[ -n "$disk_sha" ]]; then
@@ -1489,7 +1677,7 @@ check_repo_policy_runtime_drift() {
     fi
   fi
 
-  if [[ "$block_st" == "ok" ]]; then
+  if [[ -z "$ENV_BLOCK_REPOS_ERR" && "$block_st" == "ok" ]]; then
     if running_sha="$(extract_startup_log_string "$started_line" "repo_blocklist_sha256")" \
       && disk_sha="$(compute_repo_policy_sha256 "$block_val")" \
       && [[ -n "$disk_sha" ]]; then
@@ -1558,6 +1746,15 @@ cmd_status() {
 
   local startup_log_line=""
   if [[ "$env_readable" == true ]]; then
+    local env_warnings env_warn_line
+    env_warnings="$(collect_env_file_warnings "$ENV_FILE")"
+    if [[ -n "$env_warnings" ]]; then
+      while IFS= read -r env_warn_line; do
+        [[ -z "$env_warn_line" ]] && continue
+        printf '[WARN] env: %s\n' "$env_warn_line"
+        warn_count=$((warn_count + 1))
+      done <<< "$env_warnings"
+    fi
     if [[ "$gitrelay_active" == true ]]; then
       local startup_window=500
       if (( log_lines > startup_window )); then
@@ -2943,7 +3140,7 @@ validate_caddy_log_redaction() {
 update_env_file_keys() {
   local src_file="$1"
   local kv_spec="$2"
-  awk -v kv_spec="$kv_spec" "${AWK_ENV_HELPERS}"'
+  LC_ALL=C awk -v kv_spec="$kv_spec" "${AWK_ENV_HELPERS}"'
     BEGIN {
       n_updates = split(kv_spec, pairs, "\n")
       u_count = 0
@@ -2960,7 +3157,8 @@ update_env_file_keys() {
     }
     {
       lines[NR] = $0
-      if (parse_env_kv($0, kv) && kv["key"] in is_target) {
+      rc = parse_env_kv($0, kv)
+      if (rc != 0 && kv["key"] in is_target) {
         line_key[NR] = kv["key"]
         last_line[kv["key"]] = NR
       }
@@ -3193,6 +3391,7 @@ cmd_feature_list() {
       fi
     fi
   done
+  print_env_file_warnings "$ENV_FILE" "warning: "
   return 0
 }
 
@@ -3400,12 +3599,18 @@ cmd_policy_list() {
   IFS=$'\t' read -r allow_st allow_val <<< "$allow_parsed"
   IFS=$'\t' read -r block_st block_val <<< "$block_parsed"
 
-  if [[ "$allow_st" == "ok" ]]; then
+  if [[ -n "$ENV_ALLOW_REPOS_ERR" ]]; then
+    allow_st="err"
+    printf 'ALLOWED_REPOS=(invalid: %s)\n' "$ENV_ALLOW_REPOS_ERR"
+  elif [[ "$allow_st" == "ok" ]]; then
     printf 'ALLOWED_REPOS=%s\n' "${allow_val:-(empty)}"
   else
     printf 'ALLOWED_REPOS=%s (invalid: %s)\n' "$ENV_ALLOW_REPOS_RAW" "$allow_val"
   fi
-  if [[ "$block_st" == "ok" ]]; then
+  if [[ -n "$ENV_BLOCK_REPOS_ERR" ]]; then
+    block_st="err"
+    printf 'BLOCKED_REPOS=(invalid: %s)\n' "$ENV_BLOCK_REPOS_ERR"
+  elif [[ "$block_st" == "ok" ]]; then
     printf 'BLOCKED_REPOS=%s\n' "${block_val:-(empty)}"
   else
     printf 'BLOCKED_REPOS=%s (invalid: %s)\n' "$ENV_BLOCK_REPOS_RAW" "$block_val"
@@ -3420,6 +3625,7 @@ cmd_policy_list() {
   else
     printf 'REPO_POLICY_MODE=invalid\n'
   fi
+  print_env_file_warnings "$ENV_FILE" "warning: "
   return 0
 }
 
@@ -3459,13 +3665,15 @@ _cmd_policy_modify_locked() {
 
   load_env_repo_policy_raw "$ENV_FILE"
 
-  local target_raw other_raw
+  local target_raw other_raw target_err
   if [[ "$list_kind" == "allow" ]]; then
     target_raw="$ENV_ALLOW_REPOS_RAW"
     other_raw="$ENV_BLOCK_REPOS_RAW"
+    target_err="$ENV_ALLOW_REPOS_ERR"
   else
     target_raw="$ENV_BLOCK_REPOS_RAW"
     other_raw="$ENV_ALLOW_REPOS_RAW"
+    target_err="$ENV_BLOCK_REPOS_ERR"
   fi
 
   local target_parsed target_st target_val
@@ -3476,13 +3684,17 @@ _cmd_policy_modify_locked() {
   local changed=false
   local unchanged_msg=""
   if [[ "$action" == "clear" ]]; then
-    if [[ "$target_st" == "ok" && -z "$target_val" ]]; then
+    if [[ -z "$target_err" && "$target_st" == "ok" && -z "$target_val" ]]; then
       unchanged_msg="unchanged: ${target_key} already empty (${ENV_FILE})"
     else
       new_val=""
       changed=true
     fi
   else
+    if [[ -n "$target_err" ]]; then
+      echo "error: ${target_key} in ${ENV_FILE} has invalid syntax (${target_err}); fix it or run 'ops.sh policy ${list_kind}-clear' first" >&2
+      return 1
+    fi
     if [[ "$target_st" != "ok" ]]; then
       echo "error: ${target_key} in ${ENV_FILE} contains invalid rule '${target_val}'; fix it or run 'ops.sh policy ${list_kind}-clear' first" >&2
       return 1
