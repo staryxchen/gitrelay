@@ -3673,6 +3673,7 @@ func TestLandingPage(t *testing.T) {
 			"git_smart_http: https://relay.example.com/https://github.com/<owner>/<repo>.git",
 			"git_clone: git clone https://relay.example.com/https://github.com/<owner>/<repo>.git",
 			`git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
+			`git_push_instead_of: git config --global url."https://github.com/".pushInsteadOf "https://github.com/"`,
 			"  - GitHub web pages (HTML)\n",
 			"  - Private repository authentication (Authorization passthrough disabled)\n",
 			"  - git push (git-receive-pack)\n",
@@ -3787,6 +3788,8 @@ func TestLandingPage(t *testing.T) {
 			"blocked-org",
 			"blocked-repo",
 			"git push (git-receive-pack)",
+			"git_push_instead_of",
+			"pushInsteadOf",
 			"Authorization passthrough disabled",
 			"Public release asset downloads",
 			"  - Archive downloads\n",
@@ -3803,6 +3806,9 @@ func TestLandingPage(t *testing.T) {
 			"  git_clone: git clone https://relay.example.com/https://github.com/<owner>/<repo>.git",
 			`  git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
 		}
+		readOnlyExamples := append(append([]string(nil), baseExamples...),
+			`  git_push_instead_of: git config --global url."https://github.com/".pushInsteadOf "https://github.com/"`,
+		)
 		for _, tc := range []struct {
 			name            string
 			authPassthrough bool
@@ -3819,7 +3825,7 @@ func TestLandingPage(t *testing.T) {
 		}{
 			{
 				name:         "all_disabled",
-				wantExamples: baseExamples,
+				wantExamples: readOnlyExamples,
 				wantUnsupported: []string{
 					"  - GitHub web pages (HTML)",
 					"  - Private repository authentication (Authorization passthrough disabled)",
@@ -3850,7 +3856,7 @@ func TestLandingPage(t *testing.T) {
 			{
 				name:            "release_only",
 				releaseDownload: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  release_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
 				),
 				wantUnsupported: []string{
@@ -3868,7 +3874,7 @@ func TestLandingPage(t *testing.T) {
 			{
 				name:            "archive_only",
 				archiveDownload: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  archive_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz",
 				),
 				wantUnsupported: []string{
@@ -3887,7 +3893,7 @@ func TestLandingPage(t *testing.T) {
 				name:            "release_and_archive",
 				releaseDownload: true,
 				archiveDownload: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  release_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
 					"  archive_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz",
 				),
@@ -3905,7 +3911,7 @@ func TestLandingPage(t *testing.T) {
 			{
 				name:        "raw_only",
 				rawDownload: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  raw_download: curl -fsS https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
 				),
 				wantUnsupported: []string{
@@ -3923,7 +3929,7 @@ func TestLandingPage(t *testing.T) {
 			{
 				name:         "lfs_only",
 				lfs:          true,
-				wantExamples: baseExamples,
+				wantExamples: readOnlyExamples,
 				wantUnsupported: []string{
 					"  - GitHub web pages (HTML)",
 					"  - Private repository authentication (Authorization passthrough disabled)",
@@ -3939,7 +3945,7 @@ func TestLandingPage(t *testing.T) {
 			{
 				name:            "release_metadata_only",
 				releaseMetadata: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  release_metadata: curl -fsS https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest",
 				),
 				wantUnsupported: []string{
@@ -3960,7 +3966,7 @@ func TestLandingPage(t *testing.T) {
 				releaseDownload: true,
 				rawDownload:     true,
 				releaseMetadata: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  release_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
 					"  raw_download: curl -fsS https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
 					"  release_metadata: curl -fsS https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest",
@@ -4049,6 +4055,9 @@ func TestLandingPage(t *testing.T) {
 				}
 				if tc.releaseMetadata && !strings.Contains(body, "api.github.com/repos/") {
 					t.Errorf("landing page missing api.github.com/repos/ when release_metadata is enabled:\n%s", body)
+				}
+				if tc.enablePush && (strings.Contains(strings.ToLower(body), "git_push_instead_of") || strings.Contains(strings.ToLower(body), "pushinsteadof")) {
+					t.Errorf("landing page unexpectedly contains pushInsteadOf when push is enabled:\n%s", body)
 				}
 
 				_, afterExamples, ok := strings.Cut(body, "\nexamples (replace relay.example.com with your relay host):\n")
@@ -4560,6 +4569,340 @@ func TestGitBodyClearsReadDeadlineForKeepAliveReuse(t *testing.T) {
 	// If the read deadline was not cleared, the keep-alive connection would time out.
 	time.Sleep(200 * time.Millisecond)
 	sendAndCheck(2)
+}
+
+func TestGitSlowDripBodyTimeoutReleasesSlots(t *testing.T) {
+	cases := []struct {
+		name         string
+		path         string
+		contentType  string
+		enablePush   bool
+		metricName   string
+		initialBurst int
+	}{
+		{
+			name:        "upload_pack",
+			path:        "/https://github.com/o/r.git/git-upload-pack",
+			contentType: "application/x-git-upload-pack-request",
+			metricName:  "gitrelay_upload_pack_total",
+		},
+		{
+			name:        "receive_pack",
+			path:        "/https://github.com/o/r.git/git-receive-pack",
+			contentType: "application/x-git-receive-pack-request",
+			enablePush:  true,
+			metricName:  "gitrelay_receive_pack_total",
+		},
+		{
+			name:         "upload_pack_burst_then_slow_drip",
+			path:         "/https://github.com/o/r.git/git-upload-pack",
+			contentType:  "application/x-git-upload-pack-request",
+			metricName:   "gitrelay_upload_pack_total",
+			initialBurst: 4 << 10,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+				_, _ = io.WriteString(w, "0000")
+			})
+
+			logger, logs := newTestLogger()
+			cfg := testConfig()
+			cfg.Concurrency = 2
+			cfg.Burst = 20
+			cfg.GitRequestBytes = 64 << 10
+			cfg.GitPushBytes = 64 << 10
+			if tc.enablePush {
+				cfg.EnablePush = true
+				cfg.AuthPassthrough = true
+			}
+			h := newHandler(cfg, handlerOptions{
+				Client:             client,
+				Logger:             logger,
+				GitBodyReadTimeout: 200 * time.Millisecond,
+			})
+
+			srv := httptest.NewServer(h)
+			t.Cleanup(srv.Close)
+
+			headers := fmt.Sprintf(
+				"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n",
+				tc.path,
+				srv.Listener.Addr().String(),
+				tc.contentType,
+			)
+
+			conns := make([]net.Conn, cfg.Concurrency)
+			stopDrip := make(chan struct{})
+			var wg sync.WaitGroup
+			t.Cleanup(func() {
+				select {
+				case <-stopDrip:
+				default:
+					close(stopDrip)
+				}
+				wg.Wait()
+			})
+
+			for i := range conns {
+				conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+				if err != nil {
+					t.Fatalf("dial slow-drip conn %d: %v", i, err)
+				}
+				conns[i] = conn
+				t.Cleanup(func() { _ = conn.Close() })
+				if _, err := io.WriteString(conn, headers); err != nil {
+					t.Fatalf("write headers on conn %d: %v", i, err)
+				}
+				if tc.initialBurst > 0 {
+					burst := fmt.Sprintf("%x\r\n%s\r\n", tc.initialBurst, strings.Repeat("a", tc.initialBurst))
+					if _, err := io.WriteString(conn, burst); err != nil {
+						t.Fatalf("write initial burst on conn %d: %v", i, err)
+					}
+				}
+				wg.Add(1)
+				go func(c net.Conn) {
+					defer wg.Done()
+					ticker := time.NewTicker(80 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						if _, err := io.WriteString(c, "1\r\na\r\n"); err != nil {
+							return
+						}
+						select {
+						case <-stopDrip:
+							return
+						case <-ticker.C:
+						}
+					}
+				}(conn)
+			}
+
+			for i, conn := range conns {
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatalf("read timeout response on conn %d: %v", i, err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusRequestTimeout {
+					t.Fatalf("conn %d status=%d body=%q, want 408", i, resp.StatusCode, string(body))
+				}
+				if !resp.Close {
+					t.Fatalf("conn %d resp.Close=false, want true (Connection: close)", i)
+				}
+				if !strings.Contains(string(body), "git request body read timed out") {
+					t.Fatalf("conn %d unexpected body: %q", i, string(body))
+				}
+			}
+			close(stopDrip)
+			wg.Wait()
+
+			// After all slow-drip connections time out, slots must be released so a legitimate info/refs succeeds.
+			validResp, err := srv.Client().Get(srv.URL + infoRefsPath)
+			if err != nil {
+				t.Fatalf("GET info/refs after slow-drip timeout: %v", err)
+			}
+			validBody, _ := io.ReadAll(validResp.Body)
+			_ = validResp.Body.Close()
+			if validResp.StatusCode != http.StatusOK || string(validBody) != "0000" {
+				t.Fatalf("GET info/refs after slow-drip timeout: status=%d body=%q, want 200 \"0000\"", validResp.StatusCode, string(validBody))
+			}
+
+			metricsResp, err := srv.Client().Get(srv.URL + "/metrics")
+			if err != nil {
+				t.Fatalf("GET /metrics: %v", err)
+			}
+			metricsBody, _ := io.ReadAll(metricsResp.Body)
+			_ = metricsResp.Body.Close()
+			for _, want := range []string{
+				"gitrelay_active_requests 0\n",
+				"gitrelay_upstream_errors_total 0\n",
+				fmt.Sprintf("%s %d\n", tc.metricName, cfg.Concurrency),
+			} {
+				if !strings.Contains(string(metricsBody), want) {
+					t.Fatalf("metrics missing %q:\n%s", want, string(metricsBody))
+				}
+			}
+
+			srv.Close()
+			if !strings.Contains(logs.String(), `"error_kind":"request_timeout"`) {
+				t.Fatalf("logs missing error_kind=request_timeout:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+func TestGitBodyMaxDurationTimeoutReleasesSlots(t *testing.T) {
+	cases := []struct {
+		name        string
+		path        string
+		contentType string
+		enablePush  bool
+		metricName  string
+	}{
+		{
+			name:        "upload_pack",
+			path:        "/https://github.com/o/r.git/git-upload-pack",
+			contentType: "application/x-git-upload-pack-request",
+			metricName:  "gitrelay_upload_pack_total",
+		},
+		{
+			name:        "receive_pack",
+			path:        "/https://github.com/o/r.git/git-receive-pack",
+			contentType: "application/x-git-receive-pack-request",
+			enablePush:  true,
+			metricName:  "gitrelay_receive_pack_total",
+		},
+	}
+
+	chunkPayload := strings.Repeat("b", 512)
+	chunkWire := fmt.Sprintf("%x\r\n%s\r\n", len(chunkPayload), chunkPayload)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+				_, _ = io.WriteString(w, "0000")
+			})
+
+			logger, logs := newTestLogger()
+			cfg := testConfig()
+			cfg.Concurrency = 2
+			cfg.Burst = 20
+			cfg.GitRequestBytes = 64 << 10
+			cfg.GitPushBytes = 64 << 10
+			if tc.enablePush {
+				cfg.EnablePush = true
+				cfg.AuthPassthrough = true
+			}
+			h := newHandler(cfg, handlerOptions{
+				Client:                    client,
+				Logger:                    logger,
+				GitBodyReadTimeout:        200 * time.Millisecond,
+				GitUploadPackMaxDuration:  250 * time.Millisecond,
+				GitReceivePackMaxDuration: 250 * time.Millisecond,
+			})
+
+			srv := httptest.NewServer(h)
+			t.Cleanup(srv.Close)
+
+			headers := fmt.Sprintf(
+				"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n",
+				tc.path,
+				srv.Listener.Addr().String(),
+				tc.contentType,
+			)
+
+			conns := make([]net.Conn, cfg.Concurrency)
+			stopStream := make(chan struct{})
+			var wg sync.WaitGroup
+			t.Cleanup(func() {
+				select {
+				case <-stopStream:
+				default:
+					close(stopStream)
+				}
+				wg.Wait()
+			})
+
+			for i := range conns {
+				conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+				if err != nil {
+					t.Fatalf("dial conn %d: %v", i, err)
+				}
+				conns[i] = conn
+				t.Cleanup(func() { _ = conn.Close() })
+				if _, err := io.WriteString(conn, headers); err != nil {
+					t.Fatalf("write headers on conn %d: %v", i, err)
+				}
+				wg.Add(1)
+				go func(c net.Conn) {
+					defer wg.Done()
+					// 512 bytes every 60ms (~8.5 KiB/s) stays well above the 1 KiB/s throughput floor
+					// and below the 200ms idle timeout, so only the 250ms total duration cap triggers.
+					ticker := time.NewTicker(60 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						if _, err := io.WriteString(c, chunkWire); err != nil {
+							return
+						}
+						select {
+						case <-stopStream:
+							return
+						case <-ticker.C:
+						}
+					}
+				}(conn)
+			}
+
+			for i, conn := range conns {
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatalf("read timeout response on conn %d: %v", i, err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusRequestTimeout {
+					t.Fatalf("conn %d status=%d body=%q, want 408", i, resp.StatusCode, string(body))
+				}
+				if !resp.Close {
+					t.Fatalf("conn %d resp.Close=false, want true (Connection: close)", i)
+				}
+				if !strings.Contains(string(body), "git request body read timed out") {
+					t.Fatalf("conn %d unexpected body: %q", i, string(body))
+				}
+			}
+			close(stopStream)
+			wg.Wait()
+
+			validResp, err := srv.Client().Get(srv.URL + infoRefsPath)
+			if err != nil {
+				t.Fatalf("GET info/refs after max-duration timeout: %v", err)
+			}
+			validBody, _ := io.ReadAll(validResp.Body)
+			_ = validResp.Body.Close()
+			if validResp.StatusCode != http.StatusOK || string(validBody) != "0000" {
+				t.Fatalf("GET info/refs after max-duration timeout: status=%d body=%q, want 200 \"0000\"", validResp.StatusCode, string(validBody))
+			}
+
+			metricsResp, err := srv.Client().Get(srv.URL + "/metrics")
+			if err != nil {
+				t.Fatalf("GET /metrics: %v", err)
+			}
+			metricsBody, _ := io.ReadAll(metricsResp.Body)
+			_ = metricsResp.Body.Close()
+			for _, want := range []string{
+				"gitrelay_active_requests 0\n",
+				"gitrelay_upstream_errors_total 0\n",
+				fmt.Sprintf("%s %d\n", tc.metricName, cfg.Concurrency),
+			} {
+				if !strings.Contains(string(metricsBody), want) {
+					t.Fatalf("metrics missing %q:\n%s", want, string(metricsBody))
+				}
+			}
+
+			srv.Close()
+			if !strings.Contains(logs.String(), `"error_kind":"request_timeout"`) {
+				t.Fatalf("logs missing error_kind=request_timeout:\n%s", logs.String())
+			}
+		})
+	}
 }
 
 func mustRepoPolicy(t *testing.T, allowed, blocked string) repoPolicy {
@@ -5433,14 +5776,15 @@ func TestRouteMethodMismatch405AndAllow(t *testing.T) {
 
 func TestActionableURLHints400(t *testing.T) {
 	tests := []struct {
-		name          string
-		path          string
-		enablePush    bool
-		enableRelease bool
-		enableRaw     bool
-		enableLFS     bool
-		wantBody      string
-		forbid        []string
+		name                  string
+		path                  string
+		enablePush            bool
+		enableRelease         bool
+		enableRaw             bool
+		enableLFS             bool
+		enableReleaseMetadata bool
+		wantBody              string
+		forbid                []string
 	}{
 		{
 			name:     "bare_repo_default",
@@ -5508,16 +5852,30 @@ func TestActionableURLHints400(t *testing.T) {
 			forbid:   []string{"secret-org", "secret-repo"},
 		},
 		{
-			name:     "malformed_api_metadata_path",
+			name:     "malformed_api_metadata_path_disabled",
 			path:     "/https://api.github.com/repos/secret-org/secret-repo/issues",
-			wantBody: "unsupported GitHub API path: expected /repos/<owner>/<repo>/releases, /releases/latest, /releases/tags/<tag>, /releases/<id>, or /tags\n",
-			forbid:   []string{"secret-org", "secret-repo", "issues"},
+			wantBody: "unsupported GitHub API path: release metadata proxy is disabled on this relay\n",
+			forbid:   []string{"expected", "secret-org", "secret-repo", "issues"},
 		},
 		{
-			name:     "malformed_raw_host_path",
+			name:                  "malformed_api_metadata_path_enabled",
+			path:                  "/https://api.github.com/repos/secret-org/secret-repo/issues",
+			enableReleaseMetadata: true,
+			wantBody:              "unsupported GitHub API path: expected /repos/<owner>/<repo>/releases, /releases/latest, /releases/tags/<tag>, /releases/<id>, or /tags\n",
+			forbid:                []string{"secret-org", "secret-repo", "issues"},
+		},
+		{
+			name:     "malformed_raw_host_path_disabled",
 			path:     "/https://raw.githubusercontent.com/secret-org/secret-repo/main",
-			wantBody: "invalid raw file download path: expected /<owner>/<repo>/<ref>/<path>\n",
-			forbid:   []string{"secret-org", "secret-repo", "main"},
+			wantBody: "invalid raw file download path: raw downloads are disabled on this relay\n",
+			forbid:   []string{"expected", "secret-org", "secret-repo", "main"},
+		},
+		{
+			name:      "malformed_raw_host_path_enabled",
+			path:      "/https://raw.githubusercontent.com/secret-org/secret-repo/main",
+			enableRaw: true,
+			wantBody:  "invalid raw file download path: expected /<owner>/<repo>/<ref>/<path>\n",
+			forbid:    []string{"secret-org", "secret-repo", "main"},
 		},
 		{
 			name:     "info_refs_unknown_service_no_echo",
@@ -5538,6 +5896,7 @@ func TestActionableURLHints400(t *testing.T) {
 			cfg.EnableReleaseDownload = tt.enableRelease
 			cfg.EnableRawDownload = tt.enableRaw
 			cfg.EnableLFS = tt.enableLFS
+			cfg.EnableReleaseMetadata = tt.enableReleaseMetadata
 
 			logger, logs := newTestLogger()
 			h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil), Logger: logger})

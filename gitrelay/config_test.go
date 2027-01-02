@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -823,5 +825,53 @@ func TestRepoPolicyShadowingAndEffectiveMode(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRepoPolicySHA256(t *testing.T) {
+	emptySum := fmt.Sprintf("%x", sha256.Sum256(nil))
+
+	cleanConfigEnv(t)
+	cEmpty, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cEmpty.RepoPolicy.allowlistSHA256(); got != emptySum {
+		t.Fatalf("empty allowlistSHA256() = %q, want %q", got, emptySum)
+	}
+	if got := cEmpty.RepoPolicy.blocklistSHA256(); got != emptySum {
+		t.Fatalf("empty blocklistSHA256() = %q, want %q", got, emptySum)
+	}
+
+	// Order, whitespace, case, .git suffix, and duplicate entries must produce identical digests.
+	t.Setenv("ALLOWED_REPOS", "GoLang/Go.git, my-org/* , golang/go, MY-ORG/*,")
+	t.Setenv("BLOCKED_REPOS", "Zeta/Beta.GIT , alpha/*")
+	c1, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ALLOWED_REPOS", "my-org/*,golang/go")
+	t.Setenv("BLOCKED_REPOS", "alpha/*,zeta/beta")
+	c2, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAllow := fmt.Sprintf("%x", sha256.Sum256([]byte("golang/go,my-org/*")))
+	wantBlock := fmt.Sprintf("%x", sha256.Sum256([]byte("alpha/*,zeta/beta")))
+	if c1.RepoPolicy.allowlistSHA256() != wantAllow || c2.RepoPolicy.allowlistSHA256() != wantAllow {
+		t.Fatalf("allowlistSHA256 mismatch: c1=%q c2=%q want=%q", c1.RepoPolicy.allowlistSHA256(), c2.RepoPolicy.allowlistSHA256(), wantAllow)
+	}
+	if c1.RepoPolicy.blocklistSHA256() != wantBlock || c2.RepoPolicy.blocklistSHA256() != wantBlock {
+		t.Fatalf("blocklistSHA256 mismatch: c1=%q c2=%q want=%q", c1.RepoPolicy.blocklistSHA256(), c2.RepoPolicy.blocklistSHA256(), wantBlock)
+	}
+
+	// Replacing a rule within a non-empty list changes the digest.
+	t.Setenv("ALLOWED_REPOS", "my-org/*,golang/tools")
+	c3, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c3.RepoPolicy.allowlistSHA256() == wantAllow {
+		t.Fatalf("expected different allowlistSHA256 after rule replacement, got %q", c3.RepoPolicy.allowlistSHA256())
 	}
 }

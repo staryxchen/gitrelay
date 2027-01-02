@@ -257,11 +257,11 @@ case "$url" in
     emit_code "405"
     exit 0
     ;;
-  */raw.githubusercontent.com/*\?*|*/github.com/*/*/raw/*\?*)
+  */raw.githubusercontent.com/*\?*|*/github.com/*/*/raw/*\?*|*/github.com/*/*/blob/*\?*)
     emit_code "400"
     exit 0
     ;;
-  */raw.githubusercontent.com/*|*/github.com/*/*/raw/*)
+  */raw.githubusercontent.com/*|*/github.com/*/*/raw/*|*/github.com/*/*/blob/*)
     if [[ "$method" == "HEAD" ]]; then
       emit_code "${STUB_RAW_HEAD_CODE:-405}"
       exit 0
@@ -689,11 +689,31 @@ test_raw_download_enabled_both_hosts() {
   grep -q '^Summary: 9/9 passed, 0 failed, 10 skipped$' <<< "$out"
   grep -q '^HEAD https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/raw/main/scripts/verify-e2e\.sh$' "$curl_log"
 
+  : > "$curl_log"
+  out="$(
+    STUB_CURL_LOG="$curl_log" \
+    STUB_RAW_HEAD_CODE=200 \
+    STUB_RAW_GET_CODE=200 \
+    E2E_RAW_URL="https://github.com/staryxchen/gitrelay/blob/main/scripts/verify-e2e.sh" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+  grep -q '^\[PASS\] raw HEAD: HTTP 200 ' <<< "$out"
+  grep -q '^\[PASS\] raw GET: HTTP 200, 14 bytes ' <<< "$out"
+  grep -q '^\[PASS\] raw query parameter rejected (HTTP 400)$' <<< "$out"
+  grep -q '^Summary: 9/9 passed, 0 failed, 10 skipped$' <<< "$out"
+  grep -q '^HEAD https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/blob/main/scripts/verify-e2e\.sh$' "$curl_log"
+
   local segs_29="a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/1/2/3"
+  local seg200 seg208
+  seg200="$(printf 'a%.0s' {1..200})"
+  seg208="$(printf 'b%.0s' {1..208})"
   local raw_repo_url
   for raw_repo_url in \
     "https://github.com/owner/raw/raw/main/a.txt" \
-    "https://github.com/owner/raw/raw/${segs_29}"; do
+    "https://github.com/owner/raw/raw/${segs_29}" \
+    "https://github.com/owner/blob/blob/main/a.txt" \
+    "https://github.com/owner/blob/blob/${segs_29}" \
+    "https://github.com/owner/blob/blob/${seg200}/${seg200}/${seg200}/${seg200}/${seg208}"; do
     out="$(
       STUB_RAW_HEAD_CODE=200 \
       STUB_RAW_GET_CODE=200 \
@@ -712,8 +732,9 @@ test_raw_url_validation_rejections() {
 
   local segs_31="a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/1/2/3/4/5"
   local segs_30="a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/1/2/3/4"
-  local seg200
+  local seg200 seg209
   seg200="$(printf 'a%.0s' {1..200})"
+  seg209="$(printf 'c%.0s' {1..209})"
   local seg256
   seg256="$(printf 'b%.0s' {1..256})"
 
@@ -721,17 +742,26 @@ test_raw_url_validation_rejections() {
   for bad_url in \
     "https://raw.githubusercontent.com/staryxchen/gitrelay/main" \
     "https://github.com/staryxchen/gitrelay/raw/main" \
+    "https://github.com/staryxchen/gitrelay/blob/main" \
+    "https://github.com/owner/blob" \
     "https://raw.githubusercontent.com/staryxchen/gitrelay.git/main/README.md" \
     "https://github.com/staryxchen/gitrelay.git/raw/main/README.md" \
+    "https://github.com/staryxchen/gitrelay.git/blob/main/README.md" \
     "https://raw.githubusercontent.com/staryxchen/gitrelay/main/README.md?token=1" \
+    "https://github.com/staryxchen/gitrelay/blob/main/README.md?token=1" \
     "https://raw.githubusercontent.com/staryxchen/gitrelay/main/../README.md" \
     "https://github.com/staryxchen/gitrelay/raw/main/%2e%2e/README.md" \
+    "https://github.com/staryxchen/gitrelay/blob/main/%2e%2e/README.md" \
     "https://raw.githubusercontent.com/staryxchen/gitrelay/main/a%2Fb.txt" \
     "https://github.com/staryxchen/gitrelay/raw/main/a%2fb.txt" \
+    "https://github.com/staryxchen/gitrelay/blob/main/a%2fb.txt" \
     "https://raw.githubusercontent.com/staryxchen/gitrelay/${segs_31}" \
     "https://github.com/staryxchen/gitrelay/raw/${segs_30}" \
     "https://github.com/owner/raw/raw/${segs_30}" \
+    "https://github.com/staryxchen/gitrelay/blob/${segs_30}" \
+    "https://github.com/owner/blob/blob/${segs_30}" \
     "https://raw.githubusercontent.com/staryxchen/gitrelay/main/${seg256}" \
+    "https://github.com/owner/blob/blob/${seg200}/${seg200}/${seg200}/${seg200}/${seg209}" \
     "https://raw.githubusercontent.com/staryxchen/gitrelay/main/${seg200}/${seg200}/${seg200}/${seg200}/${seg200}/${seg200}"; do
     if E2E_RAW_URL="$bad_url" run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com >/dev/null 2>&1; then
       echo "expected validation failure for E2E_RAW_URL=${bad_url}" >&2

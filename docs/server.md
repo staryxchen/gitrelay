@@ -370,7 +370,7 @@ systemctl restart gitrelay
 ./scripts/ops.sh policy block-clear
 ```
 
-`scripts/ops.sh policy` 变更命令会在修改 `/etc/gitrelay/gitrelay.env` 前按与 `gitrelay` 相同的语法规则校验输入（非法规则直接报错退出，不改写配置也不重启服务），通过 `${ENV_FILE}.ops.lock` 加锁并原子替换文件、重启 `gitrelay`、等待 `healthcheck` 通过并校验启动日志中的 `repo_allowlist_enabled` 与 `repo_blocklist_enabled` 字段；任一步失败都会自动回滚 env 文件并恢复服务。仓库策略仅由 `gitrelay` 进程内部执行，因此 `policy` 子命令不会检查或改动 Caddy 配置，规则已存在/不存在/已清空时直接幂等返回 `unchanged:`。
+`scripts/ops.sh policy` 变更命令会在修改 `/etc/gitrelay/gitrelay.env` 前按与 `gitrelay` 相同的语法规则校验输入（非法规则直接报错退出，不改写配置也不重启服务），通过 `${ENV_FILE}.ops.lock` 加锁并原子替换文件、重启 `gitrelay`、等待 `healthcheck` 通过并校验启动日志中的 `repo_allowlist_enabled`、`repo_blocklist_enabled` 以及规范化策略摘要 `repo_allowlist_sha256`、`repo_blocklist_sha256` 字段（兼容旧版二进制时回退至布尔字段校验）；任一步失败都会自动回滚 env 文件并恢复服务。仓库策略仅由 `gitrelay` 进程内部执行，因此 `policy` 子命令不会检查或改动 Caddy 配置；若磁盘配置已满足目标状态且运行中进程与磁盘一致，直接幂等返回 `unchanged:`；若检测到运行中进程已相对磁盘漂移，则自动重启 `gitrelay`、执行健康检查并核验新启动日志（返回 `reconciled:`）。
 
 也可以手工编辑 `/etc/gitrelay/gitrelay.env` 后重启 `gitrelay`（参考 `deploy/gitrelay.env.example`）：
 
@@ -411,7 +411,7 @@ curl -fsS https://relay.example.com/
 | `ENABLE_PUSH` | `false` | 布尔值，规则同上。为 `true` 时要求同时 `ENABLE_AUTH_PASSTHROUGH=true` 否则拒绝启动，打开后放行 `git-receive-pack` |
 | `ENABLE_RELEASE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Release 资产流式下载（`GET`/`HEAD`，最多 2 跳白名单域名重定向，零凭据透传） |
 | `ENABLE_ARCHIVE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Archive 源码包流式下载（`GET`/`HEAD`，`.tar.gz`/`.zip`，最多 2 跳至 `codeload.github.com`，零凭据透传） |
-| `ENABLE_RAW_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Raw 文件流式下载（`GET`/`HEAD`，`raw.githubusercontent.com` 与 `github.com/.../raw/...`，空查询参数，最多 2 跳隔离跟随，零凭据透传） |
+| `ENABLE_RAW_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Raw 文件流式下载（`GET`/`HEAD`，`raw.githubusercontent.com`、`github.com/.../raw/...` 与直接改写至 `raw.githubusercontent.com` 的 `github.com/.../blob/...`，空查询参数，最多 2 跳隔离跟随，零凭据透传） |
 | `ENABLE_LFS` | `false` | 布尔值，规则同上。开启后放行只读 Git LFS 代理（`POST /info/lfs/objects/batch` 仅放行 `operation: "download"` 并改写 `href` 至中继，无条件对 `upload` 返回 `403`；流式代理白名单对象存储 `GET` 下载，对象存储跳零凭据透传；公开仓库无需开启 `ENABLE_AUTH_PASSTHROUGH`） |
 | `ENABLE_RELEASE_METADATA` | `false` | 布尔值，规则同上。开启后放行公开只读 `api.github.com` 5 个 Release/Tag 元数据端点（`GET`/`HEAD`，`4 MiB` 流式上限，除无 `Location` 的 `304` 外拒绝全部 `3xx`，零凭据透传，不改写上游 `401`） |
 | `ENABLE_LANDING_PAGE` | `true` | 布尔值，规则同上。开启后在 `GET /`（空查询字符串且无请求体）返回预渲染的 `text/plain; charset=utf-8` 能力与路由说明页，受令牌桶限流保护但不占用上游并发槽 `MAX_CONCURRENT`；关闭后 `GET /` 恢复返回 `400 invalid upstream URL` |
@@ -440,7 +440,7 @@ curl -s http://127.0.0.1:8080/metrics
 
 ### 6.3 日志字段
 
-服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled`、`archive_download_enabled`、`raw_download_enabled`、`lfs_enabled`、`release_metadata_enabled`、`landing_page_enabled`、`repo_allowlist_enabled` 和 `repo_blocklist_enabled`。
+服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`、`git_push_max_bytes`、布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled`、`archive_download_enabled`、`raw_download_enabled`、`lfs_enabled`、`release_metadata_enabled`、`landing_page_enabled`、`repo_allowlist_enabled`、`repo_blocklist_enabled`，以及规范化策略规则集的 SHA-256 摘要 `repo_allowlist_sha256` 和 `repo_blocklist_sha256`（仅记录摘要，不输出原始仓库名）。
 
 每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download`、`archive_download`、`raw_download`、`lfs_batch`、`lfs_download` 或 `release_metadata`）、`repo`（校验后的 `owner/repo`；`lfs_download` 为对象存储 URL 时不记录 `repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
 

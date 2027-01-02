@@ -1438,16 +1438,65 @@ check_systemd_unit() {
   return 1
 }
 
+read_systemd_unit_property() {
+  local unit="$1"
+  local prop="$2"
+  local val=""
+  if ! val="$("$SYSTEMCTL_CMD" show -p "$prop" --value "$unit" 2>/dev/null)"; then
+    return 1
+  fi
+  val="$(awk -v prop="$prop" '
+    {
+      sub(/\r$/, "")
+      sub(/^[ \t]+/, "")
+      sub(/[ \t]+$/, "")
+      if ($0 != "") {
+        prefix = prop "="
+        if (index($0, prefix) == 1) {
+          $0 = substr($0, length(prefix) + 1)
+        }
+        print $0
+        exit 0
+      }
+    }
+  ' <<< "$val")"
+  if [[ -z "$val" || "$val" == "n/a" ]]; then
+    return 1
+  fi
+  printf '%s' "$val"
+  return 0
+}
+
 read_latest_startup_log_line() {
   local window="${1:-500}"
   if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
     return 0
   fi
-  local j_out=""
-  if ! j_out="$("$JOURNALCTL_CMD" -u gitrelay -n "$window" --no-pager -o cat 2>/dev/null)"; then
-    return 0
+
+  local -a pipe_rc=()
+  local inv_id=""
+  if inv_id="$(read_systemd_unit_property gitrelay InvocationID)"; then
+    if "$JOURNALCTL_CMD" -u gitrelay "_SYSTEMD_INVOCATION_ID=${inv_id}" --no-pager -o cat 2>/dev/null \
+      | awk '/"msg":"service started"/{print; exit}'; then
+      return 0
+    else
+      pipe_rc=("${PIPESTATUS[@]}")
+      if (( (pipe_rc[0] == 0 || pipe_rc[0] == 141) && pipe_rc[1] == 0 )); then
+        return 0
+      fi
+    fi
   fi
-  grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true
+
+  local active_ts=""
+  if active_ts="$(read_systemd_unit_property gitrelay ActiveEnterTimestamp)"; then
+    if "$JOURNALCTL_CMD" -u gitrelay --since "$active_ts" --no-pager -o cat 2>/dev/null \
+      | awk '/"msg":"service started"/{line=$0} END{if (line != "") print line}'; then
+      return 0
+    fi
+  fi
+
+  "$JOURNALCTL_CMD" -u gitrelay -n "$window" --no-pager -o cat 2>/dev/null \
+    | awk '/"msg":"service started"/{line=$0} END{if (line != "") print line}' || true
 }
 
 extract_startup_log_bool() {
@@ -1464,6 +1513,84 @@ extract_startup_log_bool() {
     printf 'unknown'
   fi
   return 0
+}
+
+extract_startup_log_string() {
+  local started_line="$1"
+  local log_key="$2"
+  LC_ALL=C awk -v line="$started_line" -v key="$log_key" '
+    BEGIN {
+      needle = "\"" key "\":\""
+      pos = index(line, needle)
+      if (pos == 0) exit 1
+      rest = substr(line, pos + length(needle))
+      endq = index(rest, "\"")
+      if (endq == 0) exit 1
+      printf "%s", substr(rest, 1, endq - 1)
+      exit 0
+    }
+  '
+}
+
+extract_startup_log_uint() {
+  local started_line="$1"
+  local log_key="$2"
+  LC_ALL=C awk -v line="$started_line" -v key="$log_key" '
+    BEGIN {
+      needle = "\"" key "\":"
+      pos = index(line, needle)
+      if (pos == 0) exit 1
+      rest = substr(line, pos + length(needle))
+      if (match(rest, /^[0-9]+/)) {
+        printf "%s", substr(rest, 1, RLENGTH)
+        exit 0
+      }
+      printf "unknown"
+      exit 0
+    }
+  '
+}
+
+canonicalize_repo_policy_csv() {
+  local csv="$1"
+  LC_ALL=C REPO_LIST="$csv" awk '
+    BEGIN {
+      n = split(ENVIRON["REPO_LIST"], parts, ",")
+      cnt = 0
+      for (i = 1; i <= n; i++) {
+        if (parts[i] == "") continue
+        if (!(parts[i] in seen)) {
+          seen[parts[i]] = 1
+          cnt++
+          rules[cnt] = parts[i]
+        }
+      }
+      for (i = 2; i <= cnt; i++) {
+        key = rules[i]
+        j = i - 1
+        while (j >= 1 && rules[j] > key) {
+          rules[j + 1] = rules[j]
+          j--
+        }
+        rules[j + 1] = key
+      }
+      out = ""
+      for (i = 1; i <= cnt; i++) {
+        out = (out == "" ? rules[i] : out "," rules[i])
+      }
+      printf "%s", out
+    }
+  '
+}
+
+compute_repo_policy_sha256() {
+  local csv="$1"
+  local canonical sum_out
+  canonical="$(canonicalize_repo_policy_csv "$csv")"
+  if ! sum_out="$(printf '%s' "$canonical" | "$SHA256SUM_CMD" 2>/dev/null)"; then
+    return 1
+  fi
+  awk '{ print tolower($1) }' <<< "$sum_out"
 }
 
 check_feature_runtime_drift() {
@@ -1489,6 +1616,15 @@ check_feature_runtime_drift() {
     fi
   done
 
+  if validate_push_max_bytes "$ENV_PMAX_VAL"; then
+    local running_pmax=""
+    if running_pmax="$(extract_startup_log_uint "$started_line" "git_push_max_bytes")"; then
+      if [[ "$running_pmax" != "$ENV_PMAX_VAL" ]]; then
+        mismatches="${mismatches:+${mismatches}, }git_push_max_bytes(disk=${ENV_PMAX_VAL}, running=${running_pmax})"
+      fi
+    fi
+  fi
+
   if [[ -n "$mismatches" ]]; then
     printf 'runtime drift: %s; run systemctl restart gitrelay' "$mismatches"
   fi
@@ -1505,29 +1641,45 @@ check_repo_policy_runtime_drift() {
   IFS=$'\t' read -r block_st block_val <<< "$block_parsed"
 
   local mismatches=""
-  local disk_bool running_val
+  local disk_bool running_val running_sha disk_sha
 
   if [[ -z "$ENV_ALLOW_REPOS_ERR" && "$allow_st" == "ok" ]]; then
-    disk_bool="false"
-    [[ -n "$allow_val" ]] && disk_bool="true"
-    if running_val="$(extract_startup_log_bool "$started_line" "repo_allowlist_enabled")"; then
-      if [[ "$running_val" != "$disk_bool" ]]; then
-        mismatches="${mismatches:+${mismatches}, }repo_allowlist_enabled(disk=${disk_bool}, running=${running_val})"
+    if running_sha="$(extract_startup_log_string "$started_line" "repo_allowlist_sha256")" \
+      && disk_sha="$(compute_repo_policy_sha256 "$allow_val")" \
+      && [[ -n "$disk_sha" ]]; then
+      if [[ "$running_sha" != "$disk_sha" ]]; then
+        mismatches="${mismatches:+${mismatches}, }repo_allowlist_sha256(disk=${disk_sha}, running=${running_sha})"
       fi
-    elif [[ "$disk_bool" != "false" ]]; then
-      mismatches="${mismatches:+${mismatches}, }repo_allowlist_enabled(disk=${disk_bool}, running=absent)"
+    else
+      disk_bool="false"
+      [[ -n "$allow_val" ]] && disk_bool="true"
+      if running_val="$(extract_startup_log_bool "$started_line" "repo_allowlist_enabled")"; then
+        if [[ "$running_val" != "$disk_bool" ]]; then
+          mismatches="${mismatches:+${mismatches}, }repo_allowlist_enabled(disk=${disk_bool}, running=${running_val})"
+        fi
+      elif [[ "$disk_bool" != "false" ]]; then
+        mismatches="${mismatches:+${mismatches}, }repo_allowlist_enabled(disk=${disk_bool}, running=absent)"
+      fi
     fi
   fi
 
   if [[ -z "$ENV_BLOCK_REPOS_ERR" && "$block_st" == "ok" ]]; then
-    disk_bool="false"
-    [[ -n "$block_val" ]] && disk_bool="true"
-    if running_val="$(extract_startup_log_bool "$started_line" "repo_blocklist_enabled")"; then
-      if [[ "$running_val" != "$disk_bool" ]]; then
-        mismatches="${mismatches:+${mismatches}, }repo_blocklist_enabled(disk=${disk_bool}, running=${running_val})"
+    if running_sha="$(extract_startup_log_string "$started_line" "repo_blocklist_sha256")" \
+      && disk_sha="$(compute_repo_policy_sha256 "$block_val")" \
+      && [[ -n "$disk_sha" ]]; then
+      if [[ "$running_sha" != "$disk_sha" ]]; then
+        mismatches="${mismatches:+${mismatches}, }repo_blocklist_sha256(disk=${disk_sha}, running=${running_sha})"
       fi
-    elif [[ "$disk_bool" != "false" ]]; then
-      mismatches="${mismatches:+${mismatches}, }repo_blocklist_enabled(disk=${disk_bool}, running=absent)"
+    else
+      disk_bool="false"
+      [[ -n "$block_val" ]] && disk_bool="true"
+      if running_val="$(extract_startup_log_bool "$started_line" "repo_blocklist_enabled")"; then
+        if [[ "$running_val" != "$disk_bool" ]]; then
+          mismatches="${mismatches:+${mismatches}, }repo_blocklist_enabled(disk=${disk_bool}, running=${running_val})"
+        fi
+      elif [[ "$disk_bool" != "false" ]]; then
+        mismatches="${mismatches:+${mismatches}, }repo_blocklist_enabled(disk=${disk_bool}, running=absent)"
+      fi
     fi
   fi
 
@@ -1578,6 +1730,7 @@ cmd_status() {
     fi
   fi
 
+  local startup_log_line=""
   if [[ "$env_readable" == true ]]; then
     local env_warnings env_warn_line
     env_warnings="$(collect_env_file_warnings "$ENV_FILE")"
@@ -1588,14 +1741,16 @@ cmd_status() {
         warn_count=$((warn_count + 1))
       done <<< "$env_warnings"
     fi
-
-    local startup_log_line=""
     if [[ "$gitrelay_active" == true ]]; then
       local startup_window=500
       if (( log_lines > startup_window )); then
         startup_window="$log_lines"
       fi
       startup_log_line="$(read_latest_startup_log_line "$startup_window")"
+      if [[ -z "$startup_log_line" ]]; then
+        printf '[WARN] runtime drift: unable to verify against active startup log (no "service started" entry found in journalctl)\n'
+        warn_count=$((warn_count + 1))
+      fi
     fi
 
     local feat_line feat_status feat_summary feat_reason feat_drift
@@ -1637,6 +1792,16 @@ cmd_status() {
     printf '[FAIL] LISTEN_ADDR is not a valid loopback host:port: %s\n' "$listen_addr"
     fail_count=$((fail_count + 1))
     listen_valid=false
+  fi
+
+  if [[ "$listen_valid" == true && "$gitrelay_active" == true && -n "$startup_log_line" ]]; then
+    local running_listen=""
+    if running_listen="$(extract_startup_log_string "$startup_log_line" "listen")"; then
+      if [[ "$running_listen" != "$listen_addr" ]]; then
+        printf '[WARN] listen: runtime drift: listen(disk=%s, running=%s); run systemctl restart gitrelay\n' "$listen_addr" "$running_listen"
+        warn_count=$((warn_count + 1))
+      fi
+    fi
   fi
 
   if [[ "$listen_valid" == false ]]; then
@@ -3142,7 +3307,8 @@ apply_env_update_with_rollback() {
 verify_startup_log_flags() {
   local since_ts="$1"
   local modified_csv="$2"
-  shift 2
+  local exp_pmax="$3"
+  shift 3
   local exp_vals=("$@")
 
   if ! fetch_startup_log_started_line "$since_ts"; then
@@ -3169,6 +3335,15 @@ verify_startup_log_flags() {
       mismatches="${mismatches} ${log_key}(expected=${exp_val})"
     fi
   done
+
+  if [[ -n "$exp_pmax" ]]; then
+    local running_pmax=""
+    if running_pmax="$(extract_startup_log_uint "$started_line" "git_push_max_bytes")"; then
+      if [[ "$running_pmax" != "$exp_pmax" ]]; then
+        mismatches="${mismatches} git_push_max_bytes(expected=${exp_pmax})"
+      fi
+    fi
+  fi
 
   if [[ -n "$mismatches" ]]; then
     echo "error: startup log flags do not match expected state:${mismatches}" >&2
@@ -3302,8 +3477,12 @@ _cmd_feature_modify_locked() {
     modified_csv="|${feature_name}|"
   fi
 
+  local exp_pmax=""
   if [[ -n "$push_max_bytes" ]]; then
     kv_spec="${kv_spec}"$'\n'"GIT_PUSH_MAX_BYTES=${push_max_bytes}"
+    exp_pmax="$push_max_bytes"
+  elif validate_push_max_bytes "$cur_pmax"; then
+    exp_pmax="$cur_pmax"
   fi
 
   local flags_unchanged=true
@@ -3317,6 +3496,21 @@ _cmd_feature_modify_locked() {
 
   if [[ "$flags_unchanged" == true ]] \
     && [[ -z "$push_max_bytes" || "$push_max_bytes" == "$cur_pmax" ]]; then
+    if "$SYSTEMCTL_CMD" is-active --quiet gitrelay 2>/dev/null; then
+      local startup_log_line="" feat_drift=""
+      startup_log_line="$(read_latest_startup_log_line)"
+      if [[ -n "$startup_log_line" ]]; then
+        feat_drift="$(check_feature_runtime_drift "$startup_log_line")"
+        if [[ -n "$feat_drift" ]]; then
+          local restart_since
+          restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed" || return 1
+          verify_startup_log_flags "$restart_since" "$modified_csv" "$exp_pmax" "${exp_vals[@]}" || return 1
+          printf 'reconciled: %s (%s)\n' "$feature_name" "$ENV_FILE"
+          return 0
+        fi
+      fi
+    fi
     if [[ "$action" == "enable" ]]; then
       printf 'unchanged: %s already enabled (%s)\n' "$feature_name" "$ENV_FILE"
     else
@@ -3326,7 +3520,7 @@ _cmd_feature_modify_locked() {
   fi
 
   apply_env_update_with_rollback "feature" "$listen_addr" "$kv_spec" \
-    verify_startup_log_flags "$modified_csv" "${exp_vals[@]}"
+    verify_startup_log_flags "$modified_csv" "$exp_pmax" "${exp_vals[@]}" || return 1
 
   if [[ "$action" == "enable" ]]; then
     printf 'enabled: %s (%s)\n' "$feature_name" "$ENV_FILE"
@@ -3340,6 +3534,8 @@ verify_startup_log_policy_flags() {
   local since_ts="$1"
   local exp_allowlist="$2"
   local exp_blocklist="$3"
+  local exp_allow_sha="${4:-}"
+  local exp_block_sha="${5:-}"
 
   if ! fetch_startup_log_started_line "$since_ts"; then
     return 0
@@ -3352,6 +3548,18 @@ verify_startup_log_policy_flags() {
   fi
   if [[ "$started_line" != *"\"repo_blocklist_enabled\":${exp_blocklist}"* ]]; then
     mismatches="${mismatches} repo_blocklist_enabled(expected=${exp_blocklist})"
+  fi
+
+  local running_sha=""
+  if [[ -n "$exp_allow_sha" ]] && running_sha="$(extract_startup_log_string "$started_line" "repo_allowlist_sha256")"; then
+    if [[ "$running_sha" != "$exp_allow_sha" ]]; then
+      mismatches="${mismatches} repo_allowlist_sha256(expected=${exp_allow_sha})"
+    fi
+  fi
+  if [[ -n "$exp_block_sha" ]] && running_sha="$(extract_startup_log_string "$started_line" "repo_blocklist_sha256")"; then
+    if [[ "$running_sha" != "$exp_block_sha" ]]; then
+      mismatches="${mismatches} repo_blocklist_sha256(expected=${exp_block_sha})"
+    fi
   fi
 
   if [[ -n "$mismatches" ]]; then
@@ -3460,13 +3668,14 @@ _cmd_policy_modify_locked() {
 
   local new_val=""
   local changed=false
+  local unchanged_msg=""
   if [[ "$action" == "clear" ]]; then
     if [[ -z "$target_err" && "$target_st" == "ok" && -z "$target_val" ]]; then
-      printf 'unchanged: %s already empty (%s)\n' "$target_key" "$ENV_FILE"
-      return 0
+      unchanged_msg="unchanged: ${target_key} already empty (${ENV_FILE})"
+    else
+      new_val=""
+      changed=true
     fi
-    new_val=""
-    changed=true
   else
     if [[ -n "$target_err" ]]; then
       echo "error: ${target_key} in ${ENV_FILE} has invalid syntax (${target_err}); fix it or run 'ops.sh policy ${list_kind}-clear' first" >&2
@@ -3516,25 +3725,26 @@ _cmd_policy_modify_locked() {
     IFS=$'\t' read -r mod_flag new_val <<< "$mod_res"
     if [[ "$mod_flag" == "unchanged" ]]; then
       if [[ "$action" == "add" ]]; then
-        printf 'unchanged: %s already in %s (%s)\n' "$norm_rule" "$target_key" "$ENV_FILE"
+        unchanged_msg="unchanged: ${norm_rule} already in ${target_key} (${ENV_FILE})"
       else
-        printf 'unchanged: %s not in %s (%s)\n' "$norm_rule" "$target_key" "$ENV_FILE"
+        unchanged_msg="unchanged: ${norm_rule} not in ${target_key} (${ENV_FILE})"
       fi
-      return 0
+    else
+      changed=true
     fi
-    changed=true
-  fi
-
-  if [[ "$changed" != true ]]; then
-    return 0
   fi
 
   local other_parsed other_st other_val
   other_parsed="$(parse_repo_policy_list_csv "$other_raw")"
   IFS=$'\t' read -r other_st other_val <<< "$other_parsed"
 
+  local final_target_val="$new_val"
+  if [[ "$changed" != true ]]; then
+    final_target_val="$target_val"
+  fi
+
   local target_enabled="false"
-  if [[ -n "$new_val" ]]; then
+  if [[ -n "$final_target_val" ]]; then
     target_enabled="true"
   fi
   local other_enabled="false"
@@ -3544,15 +3754,56 @@ _cmd_policy_modify_locked() {
 
   local exp_allowlist="$other_enabled"
   local exp_blocklist="$target_enabled"
+  local final_allow_val="$other_val"
+  local final_block_val="$final_target_val"
+  local allow_sha_ok="$other_st"
+  local block_sha_ok="ok"
   if [[ "$list_kind" == "allow" ]]; then
     exp_allowlist="$target_enabled"
     exp_blocklist="$other_enabled"
+    final_allow_val="$final_target_val"
+    final_block_val="$other_val"
+    allow_sha_ok="ok"
+    block_sha_ok="$other_st"
+  fi
+
+  local exp_allow_sha="" exp_block_sha=""
+  if [[ "$allow_sha_ok" == "ok" ]]; then
+    exp_allow_sha="$(compute_repo_policy_sha256 "$final_allow_val" || true)"
+  fi
+  if [[ "$block_sha_ok" == "ok" ]]; then
+    exp_block_sha="$(compute_repo_policy_sha256 "$final_block_val" || true)"
+  fi
+
+  if [[ "$changed" != true ]]; then
+    if "$SYSTEMCTL_CMD" is-active --quiet gitrelay 2>/dev/null; then
+      local startup_log_line="" policy_drift=""
+      startup_log_line="$(read_latest_startup_log_line)"
+      if [[ -n "$startup_log_line" ]]; then
+        policy_drift="$(check_repo_policy_runtime_drift "$startup_log_line")"
+        if [[ -n "$policy_drift" ]]; then
+          local restart_since
+          restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed" || return 1
+          verify_startup_log_policy_flags "$restart_since" "$exp_allowlist" "$exp_blocklist" "$exp_allow_sha" "$exp_block_sha" || return 1
+          printf 'reconciled: %s (%s)\n' "$target_key" "$ENV_FILE"
+          if [[ "$other_st" == "ok" ]]; then
+            local analysis
+            analysis="$(analyze_repo_policy_csv "$final_allow_val" "$final_block_val")"
+            print_repo_policy_warnings "$analysis"
+          fi
+          return 0
+        fi
+      fi
+    fi
+    printf '%s\n' "$unchanged_msg"
+    return 0
   fi
 
   local kv_spec="${target_key}=${new_val}"
 
   apply_env_update_with_rollback "policy" "$listen_addr" "$kv_spec" \
-    verify_startup_log_policy_flags "$exp_allowlist" "$exp_blocklist"
+    verify_startup_log_policy_flags "$exp_allowlist" "$exp_blocklist" "$exp_allow_sha" "$exp_block_sha" || return 1
 
   case "$action" in
     add)
@@ -3566,12 +3817,6 @@ _cmd_policy_modify_locked() {
       ;;
   esac
   if [[ "$other_st" == "ok" ]]; then
-    local final_allow_val="$other_val"
-    local final_block_val="$new_val"
-    if [[ "$list_kind" == "allow" ]]; then
-      final_allow_val="$new_val"
-      final_block_val="$other_val"
-    fi
     local analysis
     analysis="$(analyze_repo_policy_csv "$final_allow_val" "$final_block_val")"
     print_repo_policy_warnings "$analysis"
