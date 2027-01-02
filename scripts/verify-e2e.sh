@@ -99,6 +99,40 @@ reject_dot_traversal() {
   done
 }
 
+validate_release_tag_segments() {
+  local var_name="$1" total_len="$2"
+  shift 2
+  local LC_ALL=C
+  local tag_seg_count=0
+  local raw_tag norm_tag sub sub_len
+  local -a sub_parts=()
+
+  for raw_tag in "$@"; do
+    norm_tag="${raw_tag//%2F/\/}"
+    norm_tag="${norm_tag//%2f/\/}"
+    if [[ "$norm_tag" == /* || "$norm_tag" == */ || "$norm_tag" == *//* ]]; then
+      echo "error: ${var_name} must not contain empty tag segments" >&2
+      exit 1
+    fi
+    IFS='/' read -r -a sub_parts <<<"$norm_tag"
+    tag_seg_count=$(( tag_seg_count + ${#sub_parts[@]} ))
+    if (( tag_seg_count > 11 )); then
+      echo "error: ${var_name} has too many path segments" >&2
+      exit 1
+    fi
+    for sub in "${sub_parts[@]}"; do
+      reject_dot_traversal "$var_name" "$sub"
+      sub_len="$(decoded_segment_len "$var_name" "$sub")"
+      total_len=$(( total_len + 1 + sub_len ))
+    done
+  done
+
+  if (( total_len > 512 )); then
+    echo "error: ${var_name} path exceeds 512 bytes" >&2
+    exit 1
+  fi
+}
+
 validate_release_url() {
   local var_name="$1" value="$2"
   local LC_ALL=C
@@ -144,36 +178,8 @@ validate_release_url() {
   local asset_len
   asset_len="$(decoded_segment_len "$var_name" "$asset")"
 
-  local total_len=$(( ${#prefix} + 9 ))
-  local tag_seg_count=0
-  local i raw_tag norm_tag sub sub_len
-  local -a sub_parts=()
-  for (( i = 1; i < last_idx; i++ )); do
-    raw_tag="${rel_parts[$i]}"
-    norm_tag="${raw_tag//%2F/\/}"
-    norm_tag="${norm_tag//%2f/\/}"
-    if [[ "$norm_tag" == /* || "$norm_tag" == */ || "$norm_tag" == *//* ]]; then
-      echo "error: ${var_name} must not contain empty tag segments" >&2
-      exit 1
-    fi
-    IFS='/' read -r -a sub_parts <<<"$norm_tag"
-    tag_seg_count=$(( tag_seg_count + ${#sub_parts[@]} ))
-    if (( tag_seg_count > 11 )); then
-      echo "error: ${var_name} has too many path segments" >&2
-      exit 1
-    fi
-    for sub in "${sub_parts[@]}"; do
-      reject_dot_traversal "$var_name" "$sub"
-      sub_len="$(decoded_segment_len "$var_name" "$sub")"
-      total_len=$(( total_len + 1 + sub_len ))
-    done
-  done
-
-  total_len=$(( total_len + 1 + asset_len ))
-  if (( total_len > 512 )); then
-    echo "error: ${var_name} path exceeds 512 bytes" >&2
-    exit 1
-  fi
+  validate_release_tag_segments "$var_name" "$(( ${#prefix} + 9 + 1 + asset_len ))" \
+    "${rel_parts[@]:1:last_idx-1}"
 }
 
 validate_archive_url() {
@@ -287,34 +293,7 @@ validate_release_metadata_tag() {
   fi
 
   local prefix="/repos/${rel_repo}/releases/tags"
-  local total_len=${#prefix}
-  local tag_seg_count=0
-  local raw_tag norm_tag sub sub_len
-  local -a sub_parts=()
-  for raw_tag in "${raw_parts[@]}"; do
-    norm_tag="${raw_tag//%2F/\/}"
-    norm_tag="${norm_tag//%2f/\/}"
-    if [[ "$norm_tag" == /* || "$norm_tag" == */ || "$norm_tag" == *//* ]]; then
-      echo "error: ${var_name} must not contain empty tag segments" >&2
-      exit 1
-    fi
-    IFS='/' read -r -a sub_parts <<<"$norm_tag"
-    tag_seg_count=$(( tag_seg_count + ${#sub_parts[@]} ))
-    if (( tag_seg_count > 11 )); then
-      echo "error: ${var_name} has too many path segments" >&2
-      exit 1
-    fi
-    for sub in "${sub_parts[@]}"; do
-      reject_dot_traversal "$var_name" "$sub"
-      sub_len="$(decoded_segment_len "$var_name" "$sub")"
-      total_len=$(( total_len + 1 + sub_len ))
-    done
-  done
-
-  if (( total_len > 512 )); then
-    echo "error: ${var_name} path exceeds 512 bytes" >&2
-    exit 1
-  fi
+  validate_release_tag_segments "$var_name" "${#prefix}" "${raw_parts[@]}"
 }
 
 lower_ascii() {
