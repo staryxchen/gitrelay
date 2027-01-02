@@ -134,36 +134,56 @@ func TestHealthcheckURL(t *testing.T) {
 
 func TestParseCommand(t *testing.T) {
 	for _, tt := range []struct {
-		args []string
-		want cliCommand
-		ok   bool
+		args    []string
+		want    parsedCLI
+		wantErr string
 	}{
-		{nil, cmdServe, true},
-		{[]string{}, cmdServe, true},
-		{[]string{"check-config"}, cmdCheckConfig, true},
-		{[]string{"healthcheck"}, cmdHealthcheck, true},
-		{[]string{"--version"}, cmdVersion, true},
-		{[]string{"version"}, cmdVersion, true},
-		{[]string{"-v"}, 0, false},
-		{[]string{"-version"}, 0, false},
-		{[]string{"--help"}, cmdHelp, true},
-		{[]string{"-h"}, cmdHelp, true},
-		{[]string{"help"}, cmdHelp, true},
-		{[]string{"serve"}, 0, false},
-		{[]string{"check-config", "extra"}, 0, false},
-		{[]string{"--version", "extra"}, 0, false},
-		{[]string{"version", "extra"}, 0, false},
-		{[]string{"healthcheck", "extra"}, 0, false},
-		{[]string{"--help", "extra"}, 0, false},
-		{[]string{"-h", "extra"}, 0, false},
-		{[]string{"help", "extra"}, 0, false},
+		{nil, parsedCLI{cmd: cmdServe}, ""},
+		{[]string{}, parsedCLI{cmd: cmdServe}, ""},
+		{[]string{"check-config"}, parsedCLI{cmd: cmdCheckConfig}, ""},
+		{[]string{"check-config", "--help"}, parsedCLI{cmd: cmdCheckConfig, help: true}, ""},
+		{[]string{"check-config", "-h"}, parsedCLI{cmd: cmdCheckConfig, help: true}, ""},
+		{[]string{"check-config", "--env-file", "/etc/gitrelay/gitrelay.env"}, parsedCLI{cmd: cmdCheckConfig, envFile: "/etc/gitrelay/gitrelay.env"}, ""},
+		{[]string{"check-config", "--env-file=/etc/gitrelay/gitrelay.env"}, parsedCLI{cmd: cmdCheckConfig, envFile: "/etc/gitrelay/gitrelay.env"}, ""},
+		{[]string{"healthcheck"}, parsedCLI{cmd: cmdHealthcheck}, ""},
+		{[]string{"healthcheck", "--help"}, parsedCLI{cmd: cmdHealthcheck, help: true}, ""},
+		{[]string{"healthcheck", "-h"}, parsedCLI{cmd: cmdHealthcheck, help: true}, ""},
+		{[]string{"healthcheck", "--env-file", "/etc/gitrelay/gitrelay.env"}, parsedCLI{cmd: cmdHealthcheck, envFile: "/etc/gitrelay/gitrelay.env"}, ""},
+		{[]string{"healthcheck", "--env-file=/etc/gitrelay/gitrelay.env"}, parsedCLI{cmd: cmdHealthcheck, envFile: "/etc/gitrelay/gitrelay.env"}, ""},
+		{[]string{"--version"}, parsedCLI{cmd: cmdVersion}, ""},
+		{[]string{"version"}, parsedCLI{cmd: cmdVersion}, ""},
+		{[]string{"--help"}, parsedCLI{cmd: cmdHelp}, ""},
+		{[]string{"-h"}, parsedCLI{cmd: cmdHelp}, ""},
+		{[]string{"help"}, parsedCLI{cmd: cmdHelp}, ""},
+		{[]string{"-v"}, parsedCLI{}, "unknown flag: -v\n" + cliUsage},
+		{[]string{"-version"}, parsedCLI{}, "unknown flag: -version\n" + cliUsage},
+		{[]string{"--env-file", "/etc/gitrelay/gitrelay.env"}, parsedCLI{}, "unknown flag: --env-file\n" + cliUsage},
+		{[]string{"serve"}, parsedCLI{}, "unknown command: serve\n" + cliUsage},
+		{[]string{"check-config", "extra"}, parsedCLI{}, "unexpected argument: extra\n" + checkConfigUsage},
+		{[]string{"check-config", "--unknown"}, parsedCLI{}, "unknown flag: --unknown\n" + checkConfigUsage},
+		{[]string{"check-config", "--env-file"}, parsedCLI{}, "flag requires a value: --env-file\n" + checkConfigUsage},
+		{[]string{"check-config", "--env-file="}, parsedCLI{}, "flag requires a non-empty value: --env-file\n" + checkConfigUsage},
+		{[]string{"check-config", "--env-file", ""}, parsedCLI{}, "flag requires a non-empty value: --env-file\n" + checkConfigUsage},
+		{[]string{"check-config", "--env-file", "a.env", "--env-file", "b.env"}, parsedCLI{}, "duplicate flag: --env-file\n" + checkConfigUsage},
+		{[]string{"healthcheck", "extra"}, parsedCLI{}, "unexpected argument: extra\n" + healthcheckUsage},
+		{[]string{"healthcheck", "--unknown"}, parsedCLI{}, "unknown flag: --unknown\n" + healthcheckUsage},
+		{[]string{"healthcheck", "--env-file"}, parsedCLI{}, "flag requires a value: --env-file\n" + healthcheckUsage},
+		{[]string{"healthcheck", "--env-file="}, parsedCLI{}, "flag requires a non-empty value: --env-file\n" + healthcheckUsage},
+		{[]string{"--version", "extra"}, parsedCLI{}, "unexpected argument: extra\n" + cliUsage},
+		{[]string{"version", "extra"}, parsedCLI{}, "unexpected argument: extra\n" + cliUsage},
+		{[]string{"--help", "extra"}, parsedCLI{}, "unexpected argument: extra\n" + cliUsage},
+		{[]string{"-h", "extra"}, parsedCLI{}, "unexpected argument: extra\n" + cliUsage},
+		{[]string{"help", "extra"}, parsedCLI{}, "unexpected argument: extra\n" + cliUsage},
 	} {
 		got, err := parseCommand(tt.args)
-		if (err == nil) != tt.ok || (tt.ok && got != tt.want) {
-			t.Errorf("parseCommand(%q) = (%v, %v), want (%v, ok=%v)", tt.args, got, err, tt.want, tt.ok)
+		if tt.wantErr != "" {
+			if err == nil || err.Error() != tt.wantErr {
+				t.Errorf("parseCommand(%q) err = %v, want %q", tt.args, err, tt.wantErr)
+			}
+			continue
 		}
-		if !tt.ok && err != nil && err.Error() != cliUsage {
-			t.Errorf("parseCommand(%q) err = %q, want %q", tt.args, err.Error(), cliUsage)
+		if err != nil || got != tt.want {
+			t.Errorf("parseCommand(%q) = (%+v, %v), want (%+v, nil)", tt.args, got, err, tt.want)
 		}
 	}
 }
@@ -334,8 +354,8 @@ func TestRunCLI(t *testing.T) {
 			&outFlag,
 			&errFlag,
 			info,
-			func() (string, error) { return "", errors.New("unexpected check-config call") },
-			func() error { return checkHealth(resolveListenAddr()) },
+			func(string) (string, string, error) { return "", "", errors.New("unexpected check-config call") },
+			func(string) error { return checkHealth(resolveListenAddr()) },
 			func() error {
 				_, err := loadConfig()
 				return err
@@ -351,8 +371,8 @@ func TestRunCLI(t *testing.T) {
 			&outSub,
 			&errSub,
 			info,
-			func() (string, error) { return "", errors.New("unexpected check-config call") },
-			func() error { return errors.New("unexpected healthcheck call") },
+			func(string) (string, string, error) { return "", "", errors.New("unexpected check-config call") },
+			func(string) error { return errors.New("unexpected healthcheck call") },
 			func() error { return errors.New("unexpected server call") },
 		)
 		if codeSub != 0 || outSub.String() != outFlag.String() || errSub.Len() != 0 {
@@ -370,8 +390,8 @@ func TestRunCLI(t *testing.T) {
 				&stdout,
 				&stderr,
 				info,
-				func() (string, error) { called = true; return "", nil },
-				func() error { called = true; return checkHealth(resolveListenAddr()) },
+				func(string) (string, string, error) { called = true; return "", "", nil },
+				func(string) error { called = true; return checkHealth(resolveListenAddr()) },
 				func() error {
 					called = true
 					_, err := loadConfig()
@@ -384,58 +404,112 @@ func TestRunCLI(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown arguments exit 2 and write stderr", func(t *testing.T) {
-		for _, args := range [][]string{{"--unknown"}, {"check-config", "extra"}, {"version", "extra"}, {"--help", "extra"}, {"-h", "extra"}, {"help", "extra"}} {
+	t.Run("subcommand help exits 0 and writes focused usage to stdout", func(t *testing.T) {
+		for _, tc := range []struct {
+			args []string
+			want string
+		}{
+			{[]string{"check-config", "--help"}, checkConfigHelp + "\n"},
+			{[]string{"check-config", "-h"}, checkConfigHelp + "\n"},
+			{[]string{"healthcheck", "--help"}, healthcheckHelp + "\n"},
+			{[]string{"healthcheck", "-h"}, healthcheckHelp + "\n"},
+		} {
 			var stdout, stderr bytes.Buffer
 			called := false
 			code := runCLI(
-				args,
+				tc.args,
 				&stdout,
 				&stderr,
 				info,
-				func() (string, error) { called = true; return "", nil },
-				func() error { called = true; return nil },
+				func(string) (string, string, error) { called = true; return "", "", nil },
+				func(string) error { called = true; return nil },
 				func() error { called = true; return nil },
 			)
-			if code != 2 || called || stdout.Len() != 0 || stderr.String() != cliUsage+"\n" {
-				t.Fatalf("runCLI(%q) = (code=%d, called=%v, stdout=%q, stderr=%q)", args, code, called, stdout.String(), stderr.String())
+			if code != 0 || called || stdout.String() != tc.want || stderr.Len() != 0 {
+				t.Fatalf("runCLI(%q) = (code=%d, called=%v, stdout=%q, stderr=%q)", tc.args, code, called, stdout.String(), stderr.String())
 			}
 		}
 	})
 
-	t.Run("check-config, healthcheck, and server propagate status codes", func(t *testing.T) {
+	t.Run("unknown arguments exit 2 and report offending token plus usage on stderr", func(t *testing.T) {
+		for _, tc := range []struct {
+			args    []string
+			wantErr string
+		}{
+			{[]string{"--unknown"}, "unknown flag: --unknown\n" + cliUsage + "\n"},
+			{[]string{"check-config", "--unknown"}, "unknown flag: --unknown\n" + checkConfigUsage + "\n"},
+			{[]string{"check-config", "extra"}, "unexpected argument: extra\n" + checkConfigUsage + "\n"},
+			{[]string{"healthcheck", "--unknown"}, "unknown flag: --unknown\n" + healthcheckUsage + "\n"},
+			{[]string{"version", "extra"}, "unexpected argument: extra\n" + cliUsage + "\n"},
+			{[]string{"--help", "extra"}, "unexpected argument: extra\n" + cliUsage + "\n"},
+			{[]string{"-h", "extra"}, "unexpected argument: extra\n" + cliUsage + "\n"},
+			{[]string{"help", "extra"}, "unexpected argument: extra\n" + cliUsage + "\n"},
+		} {
+			var stdout, stderr bytes.Buffer
+			called := false
+			code := runCLI(
+				tc.args,
+				&stdout,
+				&stderr,
+				info,
+				func(string) (string, string, error) { called = true; return "", "", nil },
+				func(string) error { called = true; return nil },
+				func() error { called = true; return nil },
+			)
+			if code != 2 || called || stdout.Len() != 0 || stderr.String() != tc.wantErr {
+				t.Fatalf("runCLI(%q) = (code=%d, called=%v, stdout=%q, stderr=%q), want stderr=%q", tc.args, code, called, stdout.String(), stderr.String(), tc.wantErr)
+			}
+		}
+	})
+
+	t.Run("check-config, healthcheck, and server propagate status codes and envFile", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		if code := runCLI([]string{"check-config"}, &stdout, &stderr, info, func() (string, error) { return "configuration valid", nil }, func() error { return errors.New("boom") }, func() error { return errors.New("boom") }); code != 0 || stdout.String() != "configuration valid\n" || stderr.Len() != 0 {
-			t.Fatalf("check-config ok = (code=%d, stdout=%q, stderr=%q)", code, stdout.String(), stderr.String())
+		var gotEnvFile string
+		if code := runCLI([]string{"check-config", "--env-file", "/tmp/a.env"}, &stdout, &stderr, info, func(envFile string) (string, string, error) {
+			gotEnvFile = envFile
+			return "configuration valid", "", nil
+		}, func(string) error { return errors.New("boom") }, func() error { return errors.New("boom") }); code != 0 || gotEnvFile != "/tmp/a.env" || stdout.String() != "configuration valid\n" || stderr.Len() != 0 {
+			t.Fatalf("check-config ok = (code=%d, envFile=%q, stdout=%q, stderr=%q)", code, gotEnvFile, stdout.String(), stderr.String())
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI([]string{"check-config"}, &stdout, &stderr, info, func() (string, error) { return "", &configError{err: errors.New("bad config")} }, func() error { return nil }, func() error { return nil }); code != 1 || stdout.Len() != 0 || stderr.String() != "bad config\n" {
+		if code := runCLI([]string{"check-config"}, &stdout, &stderr, info, func(string) (string, string, error) {
+			return "configuration valid", "note: hint", nil
+		}, func(string) error { return nil }, func() error { return nil }); code != 0 || stdout.String() != "configuration valid\n" || stderr.String() != "note: hint\n" {
+			t.Fatalf("check-config hint = (code=%d, stdout=%q, stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"check-config"}, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", &configError{err: errors.New("bad config")} }, func(string) error { return nil }, func() error { return nil }); code != 1 || stdout.Len() != 0 || stderr.String() != "bad config\n" {
 			t.Fatalf("check-config fail = (code=%d, stdout=%q, stderr=%q)", code, stdout.String(), stderr.String())
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func() (string, error) { return "", errors.New("boom") }, func() error { return nil }, func() error { return errors.New("boom") }); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
-			t.Fatalf("healthcheck ok = (code=%d, stdout=%q, stderr=%q), want (0, \"\", \"\")", code, stdout.String(), stderr.String())
+		gotEnvFile = ""
+		if code := runCLI([]string{"healthcheck", "--env-file=/tmp/b.env"}, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", errors.New("boom") }, func(envFile string) error {
+			gotEnvFile = envFile
+			return nil
+		}, func() error { return errors.New("boom") }); code != 0 || gotEnvFile != "/tmp/b.env" || stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Fatalf("healthcheck ok = (code=%d, envFile=%q, stdout=%q, stderr=%q)", code, gotEnvFile, stdout.String(), stderr.String())
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func() (string, error) { return "", nil }, func() error { return errors.New("down") }, func() error { return nil }); code != 1 || stdout.Len() != 0 || stderr.String() != "down\n" {
+		if code := runCLI([]string{"healthcheck"}, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", nil }, func(string) error { return errors.New("down") }, func() error { return nil }); code != 1 || stdout.Len() != 0 || stderr.String() != "down\n" {
 			t.Fatalf("healthcheck fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"down\\n\")", code, stdout.String(), stderr.String())
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI(nil, &stdout, &stderr, info, func() (string, error) { return "", errors.New("boom") }, func() error { return errors.New("down") }, func() error { return nil }); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
+		if code := runCLI(nil, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", errors.New("boom") }, func(string) error { return errors.New("down") }, func() error { return nil }); code != 0 || stdout.Len() != 0 || stderr.Len() != 0 {
 			t.Fatalf("serve ok = (code=%d, stdout=%q, stderr=%q), want (0, \"\", \"\")", code, stdout.String(), stderr.String())
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI(nil, &stdout, &stderr, info, func() (string, error) { return "", nil }, func() error { return nil }, func() error { return errors.New("bind failed") }); code != 1 || stdout.Len() != 0 || stderr.Len() != 0 {
+		if code := runCLI(nil, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", nil }, func(string) error { return nil }, func() error { return errors.New("bind failed") }); code != 1 || stdout.Len() != 0 || stderr.Len() != 0 {
 			t.Fatalf("serve runtime fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"\")", code, stdout.String(), stderr.String())
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI(nil, &stdout, &stderr, info, func() (string, error) { return "", nil }, func() error { return nil }, func() error { return &configError{err: errors.New("invalid env")} }); code != 1 || stdout.Len() != 0 || stderr.String() != "invalid env\n" {
+		if code := runCLI(nil, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", nil }, func(string) error { return nil }, func() error { return &configError{err: errors.New("invalid env")} }); code != 1 || stdout.Len() != 0 || stderr.String() != "invalid env\n" {
 			t.Fatalf("serve config fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"invalid env\\n\")", code, stdout.String(), stderr.String())
 		}
 	})
@@ -487,8 +561,73 @@ func TestChildProcess(t *testing.T) {
 	}
 
 	code, stdout, stderr := runCoverChild(t, "--help extra", nil, nil)
-	if code != 2 || stdout != "" || stderr != cliUsage+"\n" {
-		t.Fatalf("--help extra = (code=%d, stdout=%q, stderr=%q), want (2, \"\", cliUsage)", code, stdout, stderr)
+	wantHelpExtraErr := "unexpected argument: extra\n" + cliUsage + "\n"
+	if code != 2 || stdout != "" || stderr != wantHelpExtraErr {
+		t.Fatalf("--help extra = (code=%d, stdout=%q, stderr=%q), want (2, \"\", %q)", code, stdout, stderr, wantHelpExtraErr)
+	}
+
+	code, stdout, stderr = runCoverChild(t, "check-config --help", nil, nil)
+	if code != 0 || stdout != checkConfigHelp+"\n" || stderr != "" {
+		t.Fatalf("check-config --help = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCoverChild(t, "healthcheck --help", nil, nil)
+	if code != 0 || stdout != healthcheckHelp+"\n" || stderr != "" {
+		t.Fatalf("healthcheck --help = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCoverChild(t, "check-config --unknown", nil, nil)
+	wantUnknownFlag := "unknown flag: --unknown\n" + checkConfigUsage + "\n"
+	if code != 2 || stdout != "" || stderr != wantUnknownFlag {
+		t.Fatalf("check-config --unknown = (code=%d, stdout=%q, stderr=%q), want stderr=%q", code, stdout, stderr, wantUnknownFlag)
+	}
+
+	envDir := t.TempDir()
+	validEnv := filepath.Join(envDir, "valid.env")
+	if err := os.WriteFile(validEnv, []byte("LISTEN_ADDR=127.0.0.1:18080\nALLOWED_REPOS=my-org/*,golang/go\nGOMEMLIMIT=128MiB\nGOMAXPROCS=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runCoverChild(t, "check-config --env-file "+validEnv, []string{"LISTEN_ADDR=0.0.0.0:99999", "MAX_CONCURRENT=0"}, nil)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "configuration valid\n") || !strings.Contains(stdout, "LISTEN_ADDR=127.0.0.1:18080\n") || !strings.Contains(stdout, "ALLOWED_REPOS=1 owners, 1 repos\n") {
+		t.Fatalf("check-config --env-file valid = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
+	badKeyEnv := filepath.Join(envDir, "badkey.env")
+	if err := os.WriteFile(badKeyEnv, []byte("ENABLE_RAW=secret_val_123\nALLOW_REPOS=org/*\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runCoverChild(t, "check-config --env-file="+badKeyEnv, nil, nil)
+	if code != 1 || stdout != "" || !strings.Contains(stderr, `unknown configuration key "ENABLE_RAW"`) || !strings.Contains(stderr, `unknown configuration key "ALLOW_REPOS"`) || strings.Contains(stderr, "secret_val_123") {
+		t.Fatalf("check-config --env-file badkey = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
+	missingEnv := filepath.Join(envDir, "missing.env")
+	code, stdout, stderr = runCoverChild(t, "check-config --env-file "+missingEnv, nil, nil)
+	if code != 1 || stdout != "" || !strings.Contains(stderr, missingEnv) {
+		t.Fatalf("check-config --env-file missing = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
+	hcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "ok\n")
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(hcSrv.Close)
+	hcEnv := filepath.Join(envDir, "hc.env")
+	if err := os.WriteFile(hcEnv, []byte("LISTEN_ADDR="+strings.TrimPrefix(hcSrv.URL, "http://")+"\nFUTURE_KEY=true\nGOGC=50\nTZ=UTC\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runCoverChild(t, "healthcheck --env-file "+hcEnv, []string{"LISTEN_ADDR=0.0.0.0:99999"}, nil)
+	if code != 0 || stdout != "" || stderr != "" {
+		t.Fatalf("healthcheck --env-file ok = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCoverChild(t, "healthcheck --env-file "+missingEnv, nil, nil)
+	if code != 1 || stdout != "" || !strings.Contains(stderr, missingEnv) {
+		t.Fatalf("healthcheck --env-file missing = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
 
 	code, stdout, stderr = runCoverChild(t, "healthcheck", []string{"LISTEN_ADDR=not-a-valid-addr"}, nil)
@@ -558,6 +697,68 @@ func TestChildProcess(t *testing.T) {
 	if code != 0 || !strings.Contains(stdout, "service started") || !strings.Contains(stdout, `"raw_download_enabled":false`) || !strings.Contains(stdout, `"release_metadata_enabled":false`) || !strings.Contains(stdout, `"landing_page_enabled":true`) || stderr != "" {
 		t.Fatalf("serve = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
+}
+
+func TestCheckConfigDefaultEnvFileHint(t *testing.T) {
+	origDefault := defaultEnvFilePath
+	t.Cleanup(func() { defaultEnvFilePath = origDefault })
+
+	envPath := filepath.Join(t.TempDir(), "gitrelay.env")
+	if err := os.WriteFile(envPath, []byte("LISTEN_ADDR=127.0.0.1:18080\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("prints_hint_when_no_process_env_and_default_file_readable", func(t *testing.T) {
+		cleanConfigEnv(t)
+		defaultEnvFilePath = envPath
+		summary, hint, err := checkConfig("")
+		if err != nil {
+			t.Fatalf("checkConfig() unexpected err = %v", err)
+		}
+		if !strings.Contains(summary, "configuration valid") {
+			t.Fatalf("summary = %q", summary)
+		}
+		if !strings.Contains(hint, "--env-file "+envPath) || !strings.Contains(hint, "defaults") {
+			t.Fatalf("hint = %q, want suggestion for --env-file %s", hint, envPath)
+		}
+	})
+
+	t.Run("no_hint_when_process_env_is_set", func(t *testing.T) {
+		cleanConfigEnv(t)
+		defaultEnvFilePath = envPath
+		t.Setenv("MAX_CONCURRENT", "4")
+		_, hint, err := checkConfig("")
+		if err != nil {
+			t.Fatalf("checkConfig() unexpected err = %v", err)
+		}
+		if hint != "" {
+			t.Fatalf("unexpected hint = %q", hint)
+		}
+	})
+
+	t.Run("no_hint_when_default_file_missing", func(t *testing.T) {
+		cleanConfigEnv(t)
+		defaultEnvFilePath = filepath.Join(t.TempDir(), "absent.env")
+		_, hint, err := checkConfig("")
+		if err != nil {
+			t.Fatalf("checkConfig() unexpected err = %v", err)
+		}
+		if hint != "" {
+			t.Fatalf("unexpected hint = %q", hint)
+		}
+	})
+
+	t.Run("no_hint_when_env_file_flag_used", func(t *testing.T) {
+		cleanConfigEnv(t)
+		defaultEnvFilePath = envPath
+		summary, hint, err := checkConfig(envPath)
+		if err != nil {
+			t.Fatalf("checkConfig(envPath) unexpected err = %v", err)
+		}
+		if !strings.Contains(summary, "LISTEN_ADDR=127.0.0.1:18080") || hint != "" {
+			t.Fatalf("summary=%q hint=%q", summary, hint)
+		}
+	})
 }
 
 func TestCheckHealth(t *testing.T) {
