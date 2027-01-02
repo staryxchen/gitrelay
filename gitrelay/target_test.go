@@ -313,7 +313,7 @@ func TestParseTargetBoundaries(t *testing.T) {
 		t.Fatalf("newline path err=%v", err)
 	}
 	_, err = parseTarget(http.MethodGet, "//github.com/o/r.git/info/refs", "service=git-upload-pack", false, false, false, false, false, false)
-	if err == nil || err.Error() != "invalid upstream URL scheme: only https://github.com URLs are supported" {
+	if err == nil || err.Error() != "invalid upstream URL scheme: prefix requests with /https://github.com/<owner>/<repo>/...; only https://github.com URLs are supported" {
 		t.Fatalf("double-slash path err=%v", err)
 	}
 	if _, ok := decodePathSegment("%zz"); ok {
@@ -385,6 +385,47 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			forbid:   []string{"torvalds", "linux"},
 		},
 		{
+			name:    "bare_repo_url_trailing_slash",
+			method:  http.MethodGet,
+			path:    "/https://github.com/torvalds/linux/",
+			wantErr: "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP endpoint after <owner>/<repo> (for example, /info/refs?service=git-upload-pack)",
+			forbid:  []string{"empty upstream path component", "download", "LFS", "torvalds", "linux"},
+		},
+		{
+			name:    "bare_repo_url_with_dotgit_trailing_slash",
+			method:  http.MethodGet,
+			path:    "/https://github.com/torvalds/linux.git/",
+			wantErr: "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP endpoint after <owner>/<repo> (for example, /info/refs?service=git-upload-pack)",
+			forbid:  []string{"empty upstream path component", "download", "LFS", "torvalds", "linux"},
+		},
+		{
+			name:         "bare_repo_url_trailing_slash_download_enabled",
+			method:       http.MethodGet,
+			path:         "/https://github.com/torvalds/linux/",
+			allowRelease: true,
+			wantErr:      "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP or enabled download endpoint after <owner>/<repo>",
+			forbid:       []string{"empty upstream path component", "LFS", "torvalds", "linux"},
+		},
+		{
+			name:    "bare_repo_url_double_trailing_slash",
+			method:  http.MethodGet,
+			path:    "/https://github.com/torvalds/linux//",
+			wantErr: "empty upstream path component",
+			forbid:  []string{"torvalds", "linux"},
+		},
+		{
+			name:    "invalid_owner_bare_repo_trailing_slash",
+			method:  http.MethodGet,
+			path:    "/https://github.com/-bad/linux/",
+			wantErr: "invalid owner or repository",
+		},
+		{
+			name:    "invalid_repo_dotdot_bare_trailing_slash",
+			method:  http.MethodGet,
+			path:    "/https://github.com/torvalds/../",
+			wantErr: "invalid owner or repository",
+		},
+		{
 			name:    "owner_only_url",
 			method:  http.MethodGet,
 			path:    "/https://github.com/torvalds",
@@ -418,7 +459,7 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			name:    "non_https_scheme",
 			method:  http.MethodGet,
 			path:    "/http://github.com/torvalds/linux.git/info/refs?service=git-upload-pack",
-			wantErr: "invalid upstream URL scheme: only https://github.com URLs are supported",
+			wantErr: "invalid upstream URL scheme: prefix requests with /https://github.com/<owner>/<repo>/...; only https://github.com URLs are supported",
 			forbid:  []string{"torvalds", "linux"},
 		},
 		{
@@ -428,8 +469,15 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			allowRaw:             true,
 			allowLFS:             true,
 			allowReleaseMetadata: true,
-			wantErr:              "invalid upstream URL scheme: only https://github.com, https://raw.githubusercontent.com, https://api.github.com, and allowed Git LFS storage hosts are supported",
+			wantErr:              "invalid upstream URL scheme: prefix requests with /https://github.com/<owner>/<repo>/...; only https://github.com, https://raw.githubusercontent.com, https://api.github.com, and allowed Git LFS storage hosts are supported",
 			forbid:               []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:    "missing_host_prefix",
+			method:  http.MethodGet,
+			path:    "/secret-org/secret-repo.git/info/refs?service=git-upload-pack",
+			wantErr: "invalid upstream URL scheme: prefix requests with /https://github.com/<owner>/<repo>/...; only https://github.com URLs are supported",
+			forbid:  []string{"secret-org", "secret-repo"},
 		},
 		{
 			name:    "userinfo_rejected_without_echo",
@@ -633,14 +681,14 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			method:       http.MethodGet,
 			path:         "/https://github.com/secret-org/secret-repo/releases/tag/v1.0.0",
 			allowRelease: true,
-			wantErr:      "invalid release download path",
+			wantErr:      "invalid release download path: expected /<owner>/<repo>/releases/download/<tag>/<asset> or /<owner>/<repo>/releases/latest/download/<asset>",
 			forbid:       []string{"secret-org", "secret-repo", "v1.0.0"},
 		},
 		{
 			name:    "release_invalid_path_disabled",
 			method:  http.MethodGet,
 			path:    "/https://github.com/secret-org/secret-repo/releases/download/../a.zip",
-			wantErr: "invalid release download path",
+			wantErr: "invalid release download path: expected /<owner>/<repo>/releases/download/<tag>/<asset> or /<owner>/<repo>/releases/latest/download/<asset>",
 			forbid:  []string{"secret-org", "secret-repo", "a.zip"},
 		},
 		{
@@ -695,14 +743,14 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			method:       http.MethodGet,
 			path:         "/https://github.com/secret-org/secret-repo/archive/refs/heads/main.tgz",
 			allowArchive: true,
-			wantErr:      "invalid archive download path",
+			wantErr:      "invalid archive download path: expected /<owner>/<repo>/archive/<ref>.tar.gz or .zip",
 			forbid:       []string{"secret-org", "secret-repo", "main.tgz"},
 		},
 		{
 			name:    "archive_invalid_path_disabled",
 			method:  http.MethodGet,
 			path:    "/https://github.com/secret-org/secret-repo/archive/refs/../main.tar.gz",
-			wantErr: "invalid archive download path",
+			wantErr: "invalid archive download path: expected /<owner>/<repo>/archive/<ref>.tar.gz or .zip",
 			forbid:  []string{"secret-org", "secret-repo", "main.tar.gz"},
 		},
 		{
@@ -757,15 +805,47 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			method:   http.MethodGet,
 			path:     "/https://github.com/secret-org/secret-repo/raw/main",
 			allowRaw: true,
-			wantErr:  "invalid raw file download path",
+			wantErr:  "invalid raw file download path: expected /<owner>/<repo>/raw/<ref>/<path>",
 			forbid:   []string{"secret-org", "secret-repo", "main"},
 		},
 		{
 			name:    "github_raw_invalid_path_disabled",
 			method:  http.MethodGet,
 			path:    "/https://github.com/secret-org/secret-repo/raw/main/../secret.txt",
-			wantErr: "invalid raw file download path",
+			wantErr: "invalid raw file download path: expected /<owner>/<repo>/raw/<ref>/<path>",
 			forbid:  []string{"secret-org", "secret-repo", "secret.txt"},
+		},
+		{
+			name:     "github_blob_invalid_path_enabled",
+			method:   http.MethodGet,
+			path:     "/https://github.com/secret-org/secret-repo/blob/main",
+			allowRaw: true,
+			wantErr:  "invalid raw file download path: expected /<owner>/<repo>/blob/<ref>/<path>",
+			forbid:   []string{"secret-org", "secret-repo", "main"},
+		},
+		{
+			name:     "raw_host_invalid_path_enabled",
+			method:   http.MethodGet,
+			path:     "/https://raw.githubusercontent.com/secret-org/secret-repo/main",
+			allowRaw: true,
+			wantErr:  "invalid raw file download path: expected /<owner>/<repo>/<ref>/<path>",
+			forbid:   []string{"secret-org", "secret-repo", "main"},
+		},
+		{
+			name:                 "api_metadata_unsupported_prefix",
+			method:               http.MethodGet,
+			path:                 "/https://api.github.com/users/secret-org",
+			allowReleaseMetadata: true,
+			wantErr:              "unsupported GitHub API path: expected /repos/<owner>/<repo>/releases, /releases/latest, /releases/tags/<tag>, /releases/<id>, or /tags",
+			forbid:               []string{"secret-org", "users"},
+		},
+		{
+			name:                 "api_metadata_unsupported_endpoint",
+			method:               http.MethodGet,
+			path:                 "/https://api.github.com/repos/secret-org/secret-repo/issues",
+			allowReleaseMetadata: true,
+			wantErr:              "unsupported GitHub API path: expected /repos/<owner>/<repo>/releases, /releases/latest, /releases/tags/<tag>, /releases/<id>, or /tags",
+			forbid:               []string{"secret-org", "secret-repo", "issues"},
 		},
 		{
 			name:      "info_refs_wrong_method",
@@ -847,11 +927,36 @@ func TestParseTargetErrorMessages(t *testing.T) {
 			forbid:    []string{"secret-org", "secret-repo"},
 		},
 		{
-			name:    "unsupported_github_path",
+			name:    "unsupported_github_path_default",
 			method:  http.MethodGet,
 			path:    "/https://github.com/secret-org/secret-repo/tree/main/docs",
-			wantErr: "unsupported GitHub path or HTTP method: only Git Smart HTTP and enabled download or LFS endpoints are supported",
-			forbid:  []string{"secret-org", "secret-repo", "docs"},
+			wantErr: "unsupported GitHub path: only Git Smart HTTP endpoints are supported",
+			forbid:  []string{"HTTP method", "download", "LFS", "secret-org", "secret-repo", "docs"},
+		},
+		{
+			name:         "unsupported_github_path_download_enabled",
+			method:       http.MethodGet,
+			path:         "/https://github.com/secret-org/secret-repo/tree/main/docs",
+			allowRelease: true,
+			wantErr:      "unsupported GitHub path: only Git Smart HTTP and enabled download endpoints are supported",
+			forbid:       []string{"HTTP method", "LFS", "secret-org", "secret-repo", "docs"},
+		},
+		{
+			name:     "unsupported_github_path_lfs_enabled",
+			method:   http.MethodGet,
+			path:     "/https://github.com/secret-org/secret-repo/tree/main/docs",
+			allowLFS: true,
+			wantErr:  "unsupported GitHub path: only Git Smart HTTP and Git LFS endpoints are supported",
+			forbid:   []string{"HTTP method", "download", "secret-org", "secret-repo", "docs"},
+		},
+		{
+			name:     "unsupported_github_path_download_and_lfs_enabled",
+			method:   http.MethodGet,
+			path:     "/https://github.com/secret-org/secret-repo/tree/main/docs",
+			allowRaw: true,
+			allowLFS: true,
+			wantErr:  "unsupported GitHub path: only Git Smart HTTP, enabled download, and Git LFS endpoints are supported",
+			forbid:   []string{"HTTP method", "secret-org", "secret-repo", "docs"},
 		},
 	}
 

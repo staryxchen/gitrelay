@@ -1170,6 +1170,7 @@ EOF
   local mode
   mode="$(stat -c '%a' "$envf")"
   [[ "$mode" == "640" ]]
+  [[ -z "$(find "$(dirname "$envf")" -maxdepth 1 \( -name 'gitrelay.env.tmp.*' -o -name 'gitrelay.env.bak.*' \))" ]]
 
   # Case 2: Newly created ENV_FILE is removed on restart failure
   local new_env="${dir}/fresh/gitrelay.env"
@@ -1178,6 +1179,7 @@ EOF
     return 1
   fi
   [[ ! -e "$new_env" ]]
+  [[ -z "$(find "$(dirname "$new_env")" -maxdepth 1 \( -name 'gitrelay.env.tmp.*' -o -name 'gitrelay.env.bak.*' \))" ]]
 }
 
 assert_feature_startup_log_mismatch_rollback() {
@@ -3381,6 +3383,7 @@ test_policy_rollback_on_restart_healthcheck_and_log_mismatch() {
   fi
   grep -q 'policy change failed; rolling back' <<< "$err_out"
   [[ "$(cat "$envf")" == "$before" ]]
+  [[ -z "$(find "$(dirname "$envf")" -maxdepth 1 \( -name 'gitrelay.env.tmp.*' -o -name 'gitrelay.env.bak.*' \))" ]]
 
   # 2. Existing env file rolled back on startup log policy mismatch
   local bad_journal="${dir}/bad-journal.log"
@@ -3395,6 +3398,7 @@ test_policy_rollback_on_restart_healthcheck_and_log_mismatch() {
   grep -q 'startup log policy flags do not match expected state: repo_blocklist_enabled(expected=true)' <<< "$err_out"
   grep -q 'rolled back .* and gitrelay is healthy' <<< "$err_out"
   [[ "$(cat "$envf")" == "$before" ]]
+  [[ -z "$(find "$(dirname "$envf")" -maxdepth 1 \( -name 'gitrelay.env.tmp.*' -o -name 'gitrelay.env.bak.*' \))" ]]
 
   # 3. Newly created env file is removed on rollback when restart fails
   local new_env="${dir}/created.env"
@@ -3407,6 +3411,7 @@ test_policy_rollback_on_restart_healthcheck_and_log_mismatch() {
   fi
   grep -q 'policy change failed; rolling back' <<< "$err_out"
   [[ ! -e "$new_env" ]]
+  [[ -z "$(find "$(dirname "$new_env")" -maxdepth 1 \( -name 'created.env.tmp.*' -o -name 'created.env.bak.*' \))" ]]
 }
 
 test_status_reports_repo_policy_and_rejected_metric() {
@@ -3446,7 +3451,7 @@ EOF
     CURL_BIN="$curl_stub" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
-  grep -q '^\[OK\] repo_policy: allow=my-org/\*,golang/go block=my-org/huge$' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\*,golang/go block=my-org/huge mode=allowlist-with-blocklist$' <<< "$out"
   grep -q '\[OK\] metrics (http://127\.0\.0\.1:8080/metrics): requests=42 active=1 upstream_errors=0 uptime_s=120 rejected_repo_policy=7' <<< "$out"
 
   # 2. Empty policy
@@ -3455,7 +3460,7 @@ EOF
     CURL_BIN="$curl_stub" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
-  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty)$' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty) mode=unrestricted$' <<< "$out"
 
   # 3. Malformed policy emits [WARN]
   printf 'ALLOWED_REPOS=*/*\nBLOCKED_REPOS=good/repo\n' > "$envf"
@@ -3463,7 +3468,127 @@ EOF
     CURL_BIN="$curl_stub" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
-  grep -q '^\[WARN\] repo_policy: allow=invalid block=good/repo (invalid rule in ALLOWED_REPOS: \*/\*)$' <<< "$out"
+  grep -q '^\[WARN\] repo_policy: allow=invalid block=good/repo mode=invalid (invalid rule in ALLOWED_REPOS: \*/\*)$' <<< "$out"
+}
+
+test_policy_shadowing_warnings_list_modify_and_status() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
+
+  # 1. Valid org-minus-repo exception: allowlist-with-blocklist, zero warnings across list & status
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ALLOWED_REPOS=my-org/*
+BLOCKED_REPOS=my-org/secret
+EOF
+  local out
+  out="$(run_ops "$dir" policy list --env-file "$envf")"
+  grep -q '^REPO_POLICY_MODE=allowlist-with-blocklist$' <<< "$out"
+  if grep -q '^warning:' <<< "$out"; then
+    echo "unexpected shadowing warning for valid org-minus-repo exception: ${out}" >&2
+    return 1
+  fi
+
+  out="$(
+    CURL_BIN="$curl_stub" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=my-org/secret mode=allowlist-with-blocklist$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
+
+  # 2. allow-add shadowed by existing owner wildcard in BLOCKED_REPOS -> non-blocking warning + deny-all
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+BLOCKED_REPOS=my-org/*
+EOF
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "my-org/app"
+  )"
+  grep -q '^added: my-org/app to ALLOWED_REPOS ' <<< "$out"
+  grep -q '^warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*$' <<< "$out"
+  grep -q '^warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories$' <<< "$out"
+
+  # policy list reports deny-all and shadowing warnings
+  out="$(run_ops "$dir" policy list --env-file "$envf")"
+  grep -q '^REPO_POLICY_MODE=deny-all$' <<< "$out"
+  grep -q '^warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*$' <<< "$out"
+  grep -q '^warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories$' <<< "$out"
+
+  # status reports [WARN] repo_policy and increments warn_count
+  out="$(
+    CURL_BIN="$curl_stub" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[WARN\] repo_policy: allow=my-org/app block=my-org/\* mode=deny-all (ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*; all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories)$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+
+  # 3. Adding a reachable allow rule transitions from deny-all to allowlist-with-blocklist (partial shadowing)
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "other/repo"
+  )"
+  grep -q '^added: other/repo to ALLOWED_REPOS ' <<< "$out"
+  grep -q '^warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*$' <<< "$out"
+  if grep -q 'relay denies all repositories' <<< "$out"; then
+    echo "unexpected deny-all warning when reachable allow rule exists: ${out}" >&2
+    return 1
+  fi
+
+  # 4. allow-remove of the only reachable rule re-triggers deny-all lockout warning
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy allow-remove --env-file "$envf" --bin "$bin" "other/repo"
+  )"
+  grep -q '^removed: other/repo from ALLOWED_REPOS ' <<< "$out"
+  grep -q '^warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*$' <<< "$out"
+  grep -q '^warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories$' <<< "$out"
+
+  # 5. block-clear removes shadowing warnings cleanly
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy block-clear --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^cleared: BLOCKED_REPOS ' <<< "$out"
+  if grep -q '^warning:' <<< "$out"; then
+    echo "unexpected warning after block-clear: ${out}" >&2
+    return 1
+  fi
+
+  # 6. Exact repo overlap via block-add warns and reports deny-all
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy block-add --env-file "$envf" --bin "$bin" "my-org/app"
+  )"
+  grep -q '^added: my-org/app to BLOCKED_REPOS ' <<< "$out"
+  grep -q '^warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/app$' <<< "$out"
+  grep -q '^warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories$' <<< "$out"
+
+  # 7. block-remove removes exact overlap warning cleanly
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy block-remove --env-file "$envf" --bin "$bin" "my-org/app"
+  )"
+  grep -q '^removed: my-org/app from BLOCKED_REPOS ' <<< "$out"
+  if grep -q '^warning:' <<< "$out"; then
+    echo "unexpected warning after block-remove: ${out}" >&2
+    return 1
+  fi
+
+  # 8. allow-clear produces no warnings
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy allow-clear --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^cleared: ALLOWED_REPOS ' <<< "$out"
+  if grep -q '^warning:' <<< "$out"; then
+    echo "unexpected warning after allow-clear: ${out}" >&2
+    return 1
+  fi
 }
 
 test_status_metrics_bypasses_proxy_env() {
@@ -3520,7 +3645,7 @@ EOF
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -q '^\[OK\] features: ' <<< "$out"
-  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty)$' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty) mode=unrestricted$' <<< "$out"
   grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
 
   # 2. Disk feature edits not yet applied to running daemon emit [WARN] with restart hint
@@ -3534,7 +3659,7 @@ EOF
   )"
   grep -Fq '[WARN] features: ' <<< "$out"
   grep -Fq 'runtime drift: push_enabled(disk=true, running=false), landing_page_enabled(disk=false, running=true); run systemctl restart gitrelay' <<< "$out"
-  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty)$' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty) mode=unrestricted$' <<< "$out"
   grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
 
   # 3. Invalid feature boolean is skipped for drift while valid drifted flag is still reported
@@ -3579,7 +3704,7 @@ EOF
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -q '^\[OK\] features: ' <<< "$out"
-  grep -Fq '[WARN] repo_policy: allow=my-org/* block=(empty) (runtime drift: repo_allowlist_enabled(disk=true, running=false); run systemctl restart gitrelay)' <<< "$out"
+  grep -Fq '[WARN] repo_policy: allow=my-org/* block=(empty) mode=allowlist-only (runtime drift: repo_allowlist_enabled(disk=true, running=false); run systemctl restart gitrelay)' <<< "$out"
   grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
 
   # 2. Policy cleared on disk while running daemon still has allowlist and blocklist enabled
@@ -3592,7 +3717,7 @@ EOF
     STUB_JOURNAL_FILE="$jfile" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
-  grep -Fq '[WARN] repo_policy: allow=(empty) block=(empty) (runtime drift: repo_allowlist_enabled(disk=false, running=true), repo_blocklist_enabled(disk=false, running=true); run systemctl restart gitrelay)' <<< "$out"
+  grep -Fq '[WARN] repo_policy: allow=(empty) block=(empty) mode=unrestricted (runtime drift: repo_allowlist_enabled(disk=false, running=true), repo_blocklist_enabled(disk=false, running=true); run systemctl restart gitrelay)' <<< "$out"
   grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
 
   # 3. Malformed ALLOWED_REPOS is skipped for drift while valid BLOCKED_REPOS drift is still reported
@@ -3608,7 +3733,7 @@ EOF
     STUB_JOURNAL_FILE="$jfile" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
-  grep -Fq '[WARN] repo_policy: allow=invalid block=good/repo (invalid rule in ALLOWED_REPOS: */*; runtime drift: repo_blocklist_enabled(disk=true, running=false); run systemctl restart gitrelay)' <<< "$out"
+  grep -Fq '[WARN] repo_policy: allow=invalid block=good/repo mode=invalid (invalid rule in ALLOWED_REPOS: */*; runtime drift: repo_blocklist_enabled(disk=true, running=false); run systemctl restart gitrelay)' <<< "$out"
   grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
 }
 
@@ -3637,7 +3762,7 @@ EOF
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -q '^\[OK\] features: ' <<< "$out"
-  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty)$' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty) mode=allowlist-only$' <<< "$out"
   grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
 
   # 2. journalctl failure -> no false drift warning on features or repo_policy
@@ -3653,7 +3778,7 @@ EOF
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -q '^\[OK\] features: ' <<< "$out"
-  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty)$' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty) mode=allowlist-only$' <<< "$out"
   grep -q '^\[WARN\] failed to read journalctl for gitrelay$' <<< "$out"
   grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
 
@@ -3682,7 +3807,7 @@ EOF
   fi
   grep -q '^\[FAIL\] systemd gitrelay: inactive$' <<< "$out"
   grep -q '^\[OK\] features: ' <<< "$out"
-  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty)$' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty) mode=allowlist-only$' <<< "$out"
   grep -q '^Summary: failures=1, warnings=0$' <<< "$out"
 }
 
@@ -3711,7 +3836,7 @@ EOF
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -q '^\[OK\] features: ' <<< "$out"
-  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty)$' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty) mode=unrestricted$' <<< "$out"
   grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
 
   # 2. Disk values differ from defaults for omitted keys -> [WARN] with running=absent
@@ -3728,7 +3853,7 @@ EOF
   )"
   grep -Fq '[WARN] features: ' <<< "$out"
   grep -Fq 'runtime drift: raw_download_enabled(disk=true, running=absent), landing_page_enabled(disk=false, running=absent); run systemctl restart gitrelay' <<< "$out"
-  grep -Fq '[WARN] repo_policy: allow=my-org/* block=(empty) (runtime drift: repo_allowlist_enabled(disk=true, running=absent); run systemctl restart gitrelay)' <<< "$out"
+  grep -Fq '[WARN] repo_policy: allow=my-org/* block=(empty) mode=allowlist-only (runtime drift: repo_allowlist_enabled(disk=true, running=absent); run systemctl restart gitrelay)' <<< "$out"
   grep -q '^Summary: failures=0, warnings=2$' <<< "$out"
 }
 
@@ -3797,5 +3922,6 @@ run_test "status detects runtime feature drift against startup logs and stays OK
 run_test "status detects runtime repo_policy enable and disable drift against startup logs" test_status_runtime_drift_policy_enable_and_disable
 run_test "status skips runtime drift warnings when startup logs are absent or gitrelay is inactive" test_status_runtime_drift_absent_logs_and_inactive_unit
 run_test "status runtime drift tolerates absent default flags on older binaries and warns on non-default disk values" test_status_runtime_drift_older_binary_compatibility
+run_test "policy list, modify, and status report deterministic shadowing and deny-all warnings" test_policy_shadowing_warnings_list_modify_and_status
 
 finish_tests

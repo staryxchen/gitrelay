@@ -1036,6 +1036,110 @@ parse_repo_policy_list_csv() {
   '
 }
 
+analyze_repo_policy_csv() {
+  local allow_csv="$1"
+  local block_csv="$2"
+  LC_ALL=C REPO_ALLOW_LIST="$allow_csv" REPO_BLOCK_LIST="$block_csv" awk '
+    BEGIN {
+      n_allow = split(ENVIRON["REPO_ALLOW_LIST"], a_parts, ",")
+      allow_cnt = 0
+      for (i = 1; i <= n_allow; i++) {
+        if (a_parts[i] == "") continue
+        allow_cnt++
+        allow_rules[allow_cnt] = a_parts[i]
+      }
+
+      n_block = split(ENVIRON["REPO_BLOCK_LIST"], b_parts, ",")
+      block_cnt = 0
+      for (i = 1; i <= n_block; i++) {
+        if (b_parts[i] == "") continue
+        block_cnt++
+        rule = b_parts[i]
+        slash = index(rule, "/")
+        owner = substr(rule, 1, slash - 1)
+        repo = substr(rule, slash + 1)
+        if (repo == "*") {
+          blocked_owners[owner] = 1
+        } else {
+          blocked_repos[rule] = 1
+        }
+      }
+
+      s_cnt = 0
+      if (allow_cnt > 0 && block_cnt > 0) {
+        for (i = 1; i <= allow_cnt; i++) {
+          rule = allow_rules[i]
+          slash = index(rule, "/")
+          owner = substr(rule, 1, slash - 1)
+          repo = substr(rule, slash + 1)
+          if (repo == "*") {
+            if (owner in blocked_owners) {
+              s_cnt++
+              shad_allow[s_cnt] = rule
+              shad_block[s_cnt] = owner "/*"
+            }
+          } else {
+            if (owner in blocked_owners) {
+              s_cnt++
+              shad_allow[s_cnt] = rule
+              shad_block[s_cnt] = owner "/*"
+            } else if (rule in blocked_repos) {
+              s_cnt++
+              shad_allow[s_cnt] = rule
+              shad_block[s_cnt] = rule
+            }
+          }
+        }
+      }
+
+      for (i = 2; i <= s_cnt; i++) {
+        key_a = shad_allow[i]
+        key_b = shad_block[i]
+        j = i - 1
+        while (j >= 1 && shad_allow[j] > key_a) {
+          shad_allow[j + 1] = shad_allow[j]
+          shad_block[j + 1] = shad_block[j]
+          j--
+        }
+        shad_allow[j + 1] = key_a
+        shad_block[j + 1] = key_b
+      }
+
+      if (allow_cnt == 0 && block_cnt == 0) {
+        mode = "unrestricted"
+      } else if (allow_cnt > 0 && block_cnt == 0) {
+        mode = "allowlist-only"
+      } else if (allow_cnt == 0 && block_cnt > 0) {
+        mode = "blocklist-only"
+      } else if (s_cnt == allow_cnt) {
+        mode = "deny-all"
+      } else {
+        mode = "allowlist-with-blocklist"
+      }
+
+      printf "mode\t%s\n", mode
+      for (i = 1; i <= s_cnt; i++) {
+        printf "shadow\t%s\t%s\n", shad_allow[i], shad_block[i]
+      }
+    }
+  '
+}
+
+print_repo_policy_warnings() {
+  local analysis="$1"
+  local kind col1 col2 mode=""
+  while IFS=$'\t' read -r kind col1 col2; do
+    if [[ "$kind" == "mode" ]]; then
+      mode="$col1"
+    elif [[ "$kind" == "shadow" ]]; then
+      printf 'warning: ALLOWED_REPOS rule %s is shadowed by BLOCKED_REPOS rule %s\n' "$col1" "$col2"
+    fi
+  done <<< "$analysis"
+  if [[ "$mode" == "deny-all" ]]; then
+    printf 'warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories\n'
+  fi
+}
+
 resolve_repo_policy() {
   load_env_repo_policy_raw "$ENV_FILE"
   local allow_parsed block_parsed allow_st allow_val block_st block_val
@@ -1047,6 +1151,7 @@ resolve_repo_policy() {
   local status="ok"
   local reasons=""
   local allow_disp block_disp
+  local policy_mode="invalid"
   if [[ "$allow_st" == "ok" ]]; then
     allow_disp="${allow_val:-(empty)}"
   else
@@ -1062,7 +1167,24 @@ resolve_repo_policy() {
     reasons="${reasons:+${reasons}; }invalid rule in BLOCKED_REPOS: ${block_val}"
   fi
 
-  printf '%s\tallow=%s block=%s\t%s\n' "$status" "$allow_disp" "$block_disp" "$reasons"
+  if [[ "$allow_st" == "ok" && "$block_st" == "ok" ]]; then
+    local analysis kind col1 col2
+    analysis="$(analyze_repo_policy_csv "$allow_val" "$block_val")"
+    while IFS=$'\t' read -r kind col1 col2; do
+      if [[ "$kind" == "mode" ]]; then
+        policy_mode="$col1"
+      elif [[ "$kind" == "shadow" ]]; then
+        status="warn"
+        reasons="${reasons:+${reasons}; }ALLOWED_REPOS rule ${col1} is shadowed by BLOCKED_REPOS rule ${col2}"
+      fi
+    done <<< "$analysis"
+    if [[ "$policy_mode" == "deny-all" ]]; then
+      status="warn"
+      reasons="${reasons:+${reasons}; }all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories"
+    fi
+  fi
+
+  printf '%s\tallow=%s block=%s mode=%s\t%s\n' "$status" "$allow_disp" "$block_disp" "$policy_mode" "$reasons"
 }
 
 validate_loopback_listen_addr() {
@@ -2699,15 +2821,15 @@ update_env_file_keys() {
   ' "$src_file"
 }
 
-verify_startup_log_flags() {
-  local since_ts="$1"
-  local modified_csv="$2"
-  shift 2
-  local exp_vals=("$@")
+STARTUP_LOG_STARTED_LINE=""
+
+fetch_startup_log_started_line() {
+  local since_ts="${1:-}"
+  STARTUP_LOG_STARTED_LINE=""
 
   if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
     printf '[WARN] journalctl command not found; skipped startup log verification\n'
-    return 0
+    return 1
   fi
 
   local j_args=(-u gitrelay -n 50 --no-pager -o cat)
@@ -2721,7 +2843,7 @@ verify_startup_log_flags() {
   for attempt in 1 2 3 4 5; do
     if ! j_out="$("$JOURNALCTL_CMD" "${j_args[@]}" 2>/dev/null)"; then
       printf '[WARN] failed to read journalctl; skipped startup log verification\n'
-      return 0
+      return 1
     fi
     started_line="$(grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true)"
     if [[ -n "$started_line" ]]; then
@@ -2734,8 +2856,114 @@ verify_startup_log_flags() {
 
   if [[ -z "$started_line" ]]; then
     printf '[WARN] no "service started" entry found in recent journalctl output\n'
+    return 1
+  fi
+
+  STARTUP_LOG_STARTED_LINE="$started_line"
+  return 0
+}
+
+with_env_file_lock() {
+  local callback="$1"
+  shift
+
+  local env_dir
+  env_dir="$(dirname "$ENV_FILE")"
+  mkdir -p "$env_dir"
+
+  if [[ -e "$ENV_FILE" && ( ! -r "$ENV_FILE" || ! -w "$ENV_FILE" ) ]]; then
+    echo "error: env file must be readable and writable: ${ENV_FILE}" >&2
+    return 1
+  fi
+
+  local tmp_env=""
+  local src_empty=""
+  local backup_env=""
+  cleanup_env_file_lock() {
+    rm -f "${tmp_env:-}" "${src_empty:-}" "${backup_env:-}"
+    release_ops_lock
+    trap - RETURN EXIT
+  }
+  trap cleanup_env_file_lock RETURN EXIT
+
+  if ! acquire_ops_lock "${ENV_FILE}.ops.lock"; then
+    return 1
+  fi
+
+  "$callback" "$@"
+}
+
+apply_env_update_with_rollback() {
+  local change_label="$1"
+  local listen_addr="$2"
+  local kv_spec="$3"
+  local verify_fn="$4"
+  shift 4
+
+  local had_env_file=false
+  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
+  if [[ -f "$ENV_FILE" ]]; then
+    had_env_file=true
+    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")"
+    cp -p "$ENV_FILE" "$backup_env"
+    chown --reference="$ENV_FILE" "$backup_env" 2>/dev/null || true
+    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
+    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
+    chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
+  else
+    src_empty="$(mktemp)"
+    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env"
+    chmod 0644 "$tmp_env"
+  fi
+
+  mv -f "$tmp_env" "$ENV_FILE"
+  tmp_env=""
+
+  local restart_since
+  restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+
+  local update_ok=true
+  if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
+    update_ok=false
+  elif ! "$verify_fn" "$restart_since" "$@"; then
+    update_ok=false
+  fi
+
+  if [[ "$update_ok" == false ]]; then
+    echo "warn: ${change_label} change failed; rolling back ${ENV_FILE}" >&2
+    local restored=false
+    if [[ "$had_env_file" == true ]]; then
+      if mv -f "$backup_env" "$ENV_FILE"; then
+        backup_env=""
+        restored=true
+      fi
+    else
+      if rm -f "$ENV_FILE"; then
+        restored=true
+      fi
+    fi
+    if [[ "$restored" == true ]] \
+      && restart_gitrelay_and_wait "$listen_addr"; then
+      echo "warn: rolled back ${ENV_FILE} and gitrelay is healthy" >&2
+    else
+      echo "error: failed to roll back ${ENV_FILE} and recover gitrelay; manual intervention required" >&2
+    fi
+    return 1
+  fi
+
+  return 0
+}
+
+verify_startup_log_flags() {
+  local since_ts="$1"
+  local modified_csv="$2"
+  shift 2
+  local exp_vals=("$@")
+
+  if ! fetch_startup_log_started_line "$since_ts"; then
     return 0
   fi
+  local started_line="$STARTUP_LOG_STARTED_LINE"
 
   local mismatches=""
   local verified=""
@@ -2834,28 +3062,18 @@ cmd_feature_modify() {
     fi
   fi
 
-  local env_dir
-  env_dir="$(dirname "$ENV_FILE")"
-  mkdir -p "$env_dir"
+  with_env_file_lock _cmd_feature_modify_locked \
+    "$action" "$feature_name" "$target_idx" "$target_key" "$push_max_bytes" "$with_auth_passthrough" "$listen_addr"
+}
 
-  if [[ -e "$ENV_FILE" && ( ! -r "$ENV_FILE" || ! -w "$ENV_FILE" ) ]]; then
-    echo "error: env file must be readable and writable: ${ENV_FILE}" >&2
-    return 1
-  fi
-
-  local tmp_env=""
-  local src_empty=""
-  local backup_env=""
-  cleanup_feature() {
-    rm -f "$tmp_env" "$src_empty" "$backup_env"
-    release_ops_lock
-    trap - RETURN
-  }
-  trap cleanup_feature RETURN
-
-  if ! acquire_ops_lock "${ENV_FILE}.ops.lock"; then
-    return 1
-  fi
+_cmd_feature_modify_locked() {
+  local action="$1"
+  local feature_name="$2"
+  local target_idx="$3"
+  local target_key="$4"
+  local push_max_bytes="$5"
+  local with_auth_passthrough="$6"
+  local listen_addr="$7"
 
   load_env_feature_state "$ENV_FILE"
   local cur_vals=("${ENV_FEAT_VALS[@]}")
@@ -2921,56 +3139,8 @@ cmd_feature_modify() {
     return 0
   fi
 
-  local had_env_file=false
-  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
-  if [[ -f "$ENV_FILE" ]]; then
-    had_env_file=true
-    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")"
-    cp -p "$ENV_FILE" "$backup_env"
-    chown --reference="$ENV_FILE" "$backup_env" 2>/dev/null || true
-    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
-    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
-    chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
-  else
-    src_empty="$(mktemp)"
-    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env"
-    chmod 0644 "$tmp_env"
-  fi
-
-  mv -f "$tmp_env" "$ENV_FILE"
-  tmp_env=""
-
-  local restart_since
-  restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-
-  local feature_ok=true
-  if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
-    feature_ok=false
-  elif ! verify_startup_log_flags "$restart_since" "$modified_csv" "${exp_vals[@]}"; then
-    feature_ok=false
-  fi
-
-  if [[ "$feature_ok" == false ]]; then
-    echo "warn: feature change failed; rolling back ${ENV_FILE}" >&2
-    local restored=false
-    if [[ "$had_env_file" == true ]]; then
-      if mv -f "$backup_env" "$ENV_FILE"; then
-        backup_env=""
-        restored=true
-      fi
-    else
-      if rm -f "$ENV_FILE"; then
-        restored=true
-      fi
-    fi
-    if [[ "$restored" == true ]] \
-      && restart_gitrelay_and_wait "$listen_addr"; then
-      echo "warn: rolled back ${ENV_FILE} and gitrelay is healthy" >&2
-    else
-      echo "error: failed to roll back ${ENV_FILE} and recover gitrelay; manual intervention required" >&2
-    fi
-    return 1
-  fi
+  apply_env_update_with_rollback "feature" "$listen_addr" "$kv_spec" \
+    verify_startup_log_flags "$modified_csv" "${exp_vals[@]}"
 
   if [[ "$action" == "enable" ]]; then
     printf 'enabled: %s (%s)\n' "$feature_name" "$ENV_FILE"
@@ -2985,37 +3155,10 @@ verify_startup_log_policy_flags() {
   local exp_allowlist="$2"
   local exp_blocklist="$3"
 
-  if ! command -v "$JOURNALCTL_CMD" >/dev/null 2>&1 && [[ ! -x "$JOURNALCTL_CMD" ]]; then
-    printf '[WARN] journalctl command not found; skipped startup log verification\n'
+  if ! fetch_startup_log_started_line "$since_ts"; then
     return 0
   fi
-
-  local j_args=(-u gitrelay -n 50 --no-pager -o cat)
-  if [[ -n "$since_ts" ]]; then
-    j_args+=(--since "$since_ts")
-  fi
-
-  local j_out=""
-  local started_line=""
-  local attempt
-  for attempt in 1 2 3 4 5; do
-    if ! j_out="$("$JOURNALCTL_CMD" "${j_args[@]}" 2>/dev/null)"; then
-      printf '[WARN] failed to read journalctl; skipped startup log verification\n'
-      return 0
-    fi
-    started_line="$(grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true)"
-    if [[ -n "$started_line" ]]; then
-      break
-    fi
-    if (( attempt < 5 )) && [[ "$HC_INTERVAL" != "0" ]]; then
-      sleep 0.2
-    fi
-  done
-
-  if [[ -z "$started_line" ]]; then
-    printf '[WARN] no "service started" entry found in recent journalctl output\n'
-    return 0
-  fi
+  local started_line="$STARTUP_LOG_STARTED_LINE"
 
   local mismatches=""
   if [[ "$started_line" != *"\"repo_allowlist_enabled\":${exp_allowlist}"* ]]; then
@@ -3058,6 +3201,16 @@ cmd_policy_list() {
   else
     printf 'BLOCKED_REPOS=%s (invalid: %s)\n' "$ENV_BLOCK_REPOS_RAW" "$block_val"
   fi
+  if [[ "$allow_st" == "ok" && "$block_st" == "ok" ]]; then
+    local analysis first_line _kind policy_mode=""
+    analysis="$(analyze_repo_policy_csv "$allow_val" "$block_val")"
+    first_line="${analysis%%$'\n'*}"
+    IFS=$'\t' read -r _kind policy_mode <<< "$first_line"
+    printf 'REPO_POLICY_MODE=%s\n' "$policy_mode"
+    print_repo_policy_warnings "$analysis"
+  else
+    printf 'REPO_POLICY_MODE=invalid\n'
+  fi
   return 0
 }
 
@@ -3084,28 +3237,16 @@ cmd_policy_modify() {
     return 1
   fi
 
-  local env_dir
-  env_dir="$(dirname "$ENV_FILE")"
-  mkdir -p "$env_dir"
+  with_env_file_lock _cmd_policy_modify_locked \
+    "$list_kind" "$action" "$target_key" "$norm_rule" "$listen_addr"
+}
 
-  if [[ -e "$ENV_FILE" && ( ! -r "$ENV_FILE" || ! -w "$ENV_FILE" ) ]]; then
-    echo "error: env file must be readable and writable: ${ENV_FILE}" >&2
-    return 1
-  fi
-
-  local tmp_env=""
-  local src_empty=""
-  local backup_env=""
-  cleanup_policy() {
-    rm -f "$tmp_env" "$src_empty" "$backup_env"
-    release_ops_lock
-    trap - RETURN
-  }
-  trap cleanup_policy RETURN
-
-  if ! acquire_ops_lock "${ENV_FILE}.ops.lock"; then
-    return 1
-  fi
+_cmd_policy_modify_locked() {
+  local list_kind="$1"
+  local action="$2"
+  local target_key="$3"
+  local norm_rule="$4"
+  local listen_addr="$5"
 
   load_env_repo_policy_raw "$ENV_FILE"
 
@@ -3211,56 +3352,8 @@ cmd_policy_modify() {
 
   local kv_spec="${target_key}=${new_val}"
 
-  local had_env_file=false
-  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
-  if [[ -f "$ENV_FILE" ]]; then
-    had_env_file=true
-    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")"
-    cp -p "$ENV_FILE" "$backup_env"
-    chown --reference="$ENV_FILE" "$backup_env" 2>/dev/null || true
-    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
-    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
-    chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
-  else
-    src_empty="$(mktemp)"
-    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env"
-    chmod 0644 "$tmp_env"
-  fi
-
-  mv -f "$tmp_env" "$ENV_FILE"
-  tmp_env=""
-
-  local restart_since
-  restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-
-  local policy_ok=true
-  if ! restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed"; then
-    policy_ok=false
-  elif ! verify_startup_log_policy_flags "$restart_since" "$exp_allowlist" "$exp_blocklist"; then
-    policy_ok=false
-  fi
-
-  if [[ "$policy_ok" == false ]]; then
-    echo "warn: policy change failed; rolling back ${ENV_FILE}" >&2
-    local restored=false
-    if [[ "$had_env_file" == true ]]; then
-      if mv -f "$backup_env" "$ENV_FILE"; then
-        backup_env=""
-        restored=true
-      fi
-    else
-      if rm -f "$ENV_FILE"; then
-        restored=true
-      fi
-    fi
-    if [[ "$restored" == true ]] \
-      && restart_gitrelay_and_wait "$listen_addr"; then
-      echo "warn: rolled back ${ENV_FILE} and gitrelay is healthy" >&2
-    else
-      echo "error: failed to roll back ${ENV_FILE} and recover gitrelay; manual intervention required" >&2
-    fi
-    return 1
-  fi
+  apply_env_update_with_rollback "policy" "$listen_addr" "$kv_spec" \
+    verify_startup_log_policy_flags "$exp_allowlist" "$exp_blocklist"
 
   case "$action" in
     add)
@@ -3273,6 +3366,17 @@ cmd_policy_modify() {
       printf 'cleared: %s (%s)\n' "$target_key" "$ENV_FILE"
       ;;
   esac
+  if [[ "$other_st" == "ok" ]]; then
+    local final_allow_val="$other_val"
+    local final_block_val="$new_val"
+    if [[ "$list_kind" == "allow" ]]; then
+      final_allow_val="$new_val"
+      final_block_val="$other_val"
+    fi
+    local analysis
+    analysis="$(analyze_repo_policy_csv "$final_allow_val" "$final_block_val")"
+    print_repo_policy_warnings "$analysis"
+  fi
   return 0
 }
 

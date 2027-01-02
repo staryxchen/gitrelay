@@ -509,6 +509,7 @@ func TestConfigSummary(t *testing.T) {
 			"ENABLE_LANDING_PAGE=true",
 			"ALLOWED_REPOS=0 owners, 0 repos",
 			"BLOCKED_REPOS=0 owners, 0 repos",
+			"REPO_POLICY_MODE=unrestricted",
 		}, "\n")
 		if got := c.summary(); got != want {
 			t.Fatalf("summary() =\n%s\n\nwant:\n%s", got, want)
@@ -557,13 +558,186 @@ func TestConfigSummary(t *testing.T) {
 			"ENABLE_LANDING_PAGE=false",
 			"ALLOWED_REPOS=1 owners, 2 repos",
 			"BLOCKED_REPOS=1 owners, 1 repos",
+			"REPO_POLICY_MODE=allowlist-with-blocklist",
 		} {
 			if !strings.Contains(got, line) {
 				t.Errorf("summary() missing %q:\n%s", line, got)
 			}
 		}
-		if strings.Contains(got, "my-org") || strings.Contains(got, "secret") {
-			t.Errorf("summary() should report counts rather than raw repo rules:\n%s", got)
+		if strings.Contains(got, "my-org") || strings.Contains(got, "secret") || strings.Contains(got, "warning:") {
+			t.Errorf("summary() should report counts without warnings for non-shadowing rules:\n%s", got)
 		}
 	})
+}
+
+func TestRepoPolicyShadowingAndEffectiveMode(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		allowed      string
+		blocked      string
+		wantMode     string
+		wantShadowed []shadowedRepoRule
+		wantWarnings []string
+	}{
+		{
+			name:     "unrestricted",
+			wantMode: "unrestricted",
+		},
+		{
+			name:     "allowlist_only",
+			allowed:  "my-org/*,golang/go",
+			wantMode: "allowlist-only",
+		},
+		{
+			name:     "blocklist_only",
+			blocked:  "bad-org/*,other/secret",
+			wantMode: "blocklist-only",
+		},
+		{
+			name:     "valid_org_minus_repo_exception",
+			allowed:  "my-org/*",
+			blocked:  "my-org/secret",
+			wantMode: "allowlist-with-blocklist",
+		},
+		{
+			name:     "exact_repo_overlap_partial",
+			allowed:  "my-org/app,other/repo",
+			blocked:  "my-org/app",
+			wantMode: "allowlist-with-blocklist",
+			wantShadowed: []shadowedRepoRule{
+				{AllowRule: "my-org/app", BlockRule: "my-org/app"},
+			},
+			wantWarnings: []string{
+				"warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/app",
+			},
+		},
+		{
+			name:     "exact_repo_overlap_lockout",
+			allowed:  "My-Org/App.git",
+			blocked:  "my-org/app",
+			wantMode: "deny-all",
+			wantShadowed: []shadowedRepoRule{
+				{AllowRule: "my-org/app", BlockRule: "my-org/app"},
+			},
+			wantWarnings: []string{
+				"warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/app",
+				"warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories",
+			},
+		},
+		{
+			name:     "owner_wildcard_shadows_repo_lockout",
+			allowed:  "my-org/app",
+			blocked:  "my-org/*",
+			wantMode: "deny-all",
+			wantShadowed: []shadowedRepoRule{
+				{AllowRule: "my-org/app", BlockRule: "my-org/*"},
+			},
+			wantWarnings: []string{
+				"warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/*",
+				"warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories",
+			},
+		},
+		{
+			name:     "owner_wildcard_shadows_owner_wildcard_lockout",
+			allowed:  "my-org/*",
+			blocked:  "my-org/*",
+			wantMode: "deny-all",
+			wantShadowed: []shadowedRepoRule{
+				{AllowRule: "my-org/*", BlockRule: "my-org/*"},
+			},
+			wantWarnings: []string{
+				"warning: ALLOWED_REPOS rule my-org/* is shadowed by BLOCKED_REPOS rule my-org/*",
+				"warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories",
+			},
+		},
+		{
+			name:     "owner_wildcard_precedence_over_exact_block",
+			allowed:  "my-org/app",
+			blocked:  "my-org/*,my-org/app",
+			wantMode: "deny-all",
+			wantShadowed: []shadowedRepoRule{
+				{AllowRule: "my-org/app", BlockRule: "my-org/*"},
+			},
+			wantWarnings: []string{
+				"warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/*",
+				"warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories",
+			},
+		},
+		{
+			name:     "org_wildcard_plus_blocked_child_repo_partial",
+			allowed:  "my-org/*,my-org/secret",
+			blocked:  "my-org/secret",
+			wantMode: "allowlist-with-blocklist",
+			wantShadowed: []shadowedRepoRule{
+				{AllowRule: "my-org/secret", BlockRule: "my-org/secret"},
+			},
+			wantWarnings: []string{
+				"warning: ALLOWED_REPOS rule my-org/secret is shadowed by BLOCKED_REPOS rule my-org/secret",
+			},
+		},
+		{
+			name:     "multiple_shadowed_rules_sorted_deterministically",
+			allowed:  "zeta/app,alpha/*,alpha/one,beta/two,keep/ok",
+			blocked:  "alpha/*,zeta/app,beta/*",
+			wantMode: "allowlist-with-blocklist",
+			wantShadowed: []shadowedRepoRule{
+				{AllowRule: "alpha/*", BlockRule: "alpha/*"},
+				{AllowRule: "alpha/one", BlockRule: "alpha/*"},
+				{AllowRule: "beta/two", BlockRule: "beta/*"},
+				{AllowRule: "zeta/app", BlockRule: "zeta/app"},
+			},
+			wantWarnings: []string{
+				"warning: ALLOWED_REPOS rule alpha/* is shadowed by BLOCKED_REPOS rule alpha/*",
+				"warning: ALLOWED_REPOS rule alpha/one is shadowed by BLOCKED_REPOS rule alpha/*",
+				"warning: ALLOWED_REPOS rule beta/two is shadowed by BLOCKED_REPOS rule beta/*",
+				"warning: ALLOWED_REPOS rule zeta/app is shadowed by BLOCKED_REPOS rule zeta/app",
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cleanConfigEnv(t)
+			if tt.allowed != "" {
+				t.Setenv("ALLOWED_REPOS", tt.allowed)
+			}
+			if tt.blocked != "" {
+				t.Setenv("BLOCKED_REPOS", tt.blocked)
+			}
+			for i := range 10 {
+				c, err := loadConfig()
+				if err != nil {
+					t.Fatalf("iteration %d: loadConfig() unexpected err = %v", i, err)
+				}
+				if gotMode := c.RepoPolicy.effectiveMode(); gotMode != tt.wantMode {
+					t.Fatalf("iteration %d: effectiveMode() = %q, want %q", i, gotMode, tt.wantMode)
+				}
+				gotShadowed := c.RepoPolicy.shadowedRules()
+				if len(gotShadowed) != len(tt.wantShadowed) {
+					t.Fatalf("iteration %d: shadowedRules() = %+v, want %+v", i, gotShadowed, tt.wantShadowed)
+				}
+				for j := range gotShadowed {
+					if gotShadowed[j] != tt.wantShadowed[j] {
+						t.Fatalf("iteration %d: shadowedRules()[%d] = %+v, want %+v", i, j, gotShadowed[j], tt.wantShadowed[j])
+					}
+				}
+				summary := c.summary()
+				if !strings.Contains(summary, "REPO_POLICY_MODE="+tt.wantMode) {
+					t.Fatalf("iteration %d: summary() missing REPO_POLICY_MODE=%s:\n%s", i, tt.wantMode, summary)
+				}
+				var gotWarnings []string
+				for line := range strings.SplitSeq(summary, "\n") {
+					if strings.HasPrefix(line, "warning: ") {
+						gotWarnings = append(gotWarnings, line)
+					}
+				}
+				if len(gotWarnings) != len(tt.wantWarnings) {
+					t.Fatalf("iteration %d: warnings = %q, want %q", i, gotWarnings, tt.wantWarnings)
+				}
+				for j := range gotWarnings {
+					if gotWarnings[j] != tt.wantWarnings[j] {
+						t.Fatalf("iteration %d: warning[%d] = %q, want %q", i, j, gotWarnings[j], tt.wantWarnings[j])
+					}
+				}
+			}
+		})
+	}
 }

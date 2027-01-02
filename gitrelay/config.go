@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -25,6 +26,68 @@ func (p repoPolicy) hasAllowlist() bool {
 
 func (p repoPolicy) hasBlocklist() bool {
 	return len(p.blockedOwners) > 0 || len(p.blockedRepos) > 0
+}
+
+type shadowedRepoRule struct {
+	AllowRule string
+	BlockRule string
+}
+
+func (p repoPolicy) shadowedRules() []shadowedRepoRule {
+	if !p.hasAllowlist() || !p.hasBlocklist() {
+		return nil
+	}
+	var shadowed []shadowedRepoRule
+	for owner := range p.allowedOwners {
+		if _, blocked := p.blockedOwners[owner]; blocked {
+			rule := owner + "/*"
+			shadowed = append(shadowed, shadowedRepoRule{
+				AllowRule: rule,
+				BlockRule: rule,
+			})
+		}
+	}
+	for fullRepo := range p.allowedRepos {
+		owner, _, _ := strings.Cut(fullRepo, "/")
+		if _, blocked := p.blockedOwners[owner]; blocked {
+			shadowed = append(shadowed, shadowedRepoRule{
+				AllowRule: fullRepo,
+				BlockRule: owner + "/*",
+			})
+			continue
+		}
+		if _, blocked := p.blockedRepos[fullRepo]; blocked {
+			shadowed = append(shadowed, shadowedRepoRule{
+				AllowRule: fullRepo,
+				BlockRule: fullRepo,
+			})
+		}
+	}
+	slices.SortFunc(shadowed, func(a, b shadowedRepoRule) int {
+		return strings.Compare(a.AllowRule, b.AllowRule)
+	})
+	return shadowed
+}
+
+func (p repoPolicy) effectiveMode() string {
+	return p.effectiveModeForShadowed(p.shadowedRules())
+}
+
+func (p repoPolicy) effectiveModeForShadowed(shadowed []shadowedRepoRule) string {
+	hasAllow := p.hasAllowlist()
+	hasBlock := p.hasBlocklist()
+	switch {
+	case !hasAllow && !hasBlock:
+		return "unrestricted"
+	case hasAllow && !hasBlock:
+		return "allowlist-only"
+	case !hasAllow && hasBlock:
+		return "blocklist-only"
+	case len(shadowed) == len(p.allowedOwners)+len(p.allowedRepos):
+		return "deny-all"
+	default:
+		return "allowlist-with-blocklist"
+	}
 }
 
 func (p repoPolicy) allow(owner, repo string) bool {
@@ -125,7 +188,9 @@ type config struct {
 }
 
 func (c config) summary() string {
-	return strings.Join([]string{
+	shadowed := c.RepoPolicy.shadowedRules()
+	mode := c.RepoPolicy.effectiveModeForShadowed(shadowed)
+	lines := []string{
 		"configuration valid",
 		fmt.Sprintf("LISTEN_ADDR=%s", c.Listen),
 		fmt.Sprintf("MAX_CONCURRENT=%d", c.Concurrency),
@@ -143,7 +208,15 @@ func (c config) summary() string {
 		fmt.Sprintf("ENABLE_LANDING_PAGE=%t", c.EnableLandingPage),
 		fmt.Sprintf("ALLOWED_REPOS=%d owners, %d repos", len(c.RepoPolicy.allowedOwners), len(c.RepoPolicy.allowedRepos)),
 		fmt.Sprintf("BLOCKED_REPOS=%d owners, %d repos", len(c.RepoPolicy.blockedOwners), len(c.RepoPolicy.blockedRepos)),
-	}, "\n")
+		fmt.Sprintf("REPO_POLICY_MODE=%s", mode),
+	}
+	for _, s := range shadowed {
+		lines = append(lines, fmt.Sprintf("warning: ALLOWED_REPOS rule %s is shadowed by BLOCKED_REPOS rule %s", s.AllowRule, s.BlockRule))
+	}
+	if mode == "deny-all" {
+		lines = append(lines, "warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories")
+	}
+	return strings.Join(lines, "\n")
 }
 
 func loadConfig() (config, error) {
