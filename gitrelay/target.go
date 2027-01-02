@@ -446,44 +446,26 @@ func parseLFSMediaHostPath(u *url.URL) (owner, repo string, ok bool) {
 	return owner, repo, true
 }
 
-func parseGitHubRawPath(owner, repo string, escapedParts []string) (string, bool) {
-	if len(escapedParts) < 5 || len(escapedParts) > maxRawPathSegments ||
-		escapedParts[0] != owner || escapedParts[1] != repo || escapedParts[2] != "raw" {
-		return "", false
-	}
-	segs := make([]string, 0, len(escapedParts)-3)
-	for _, raw := range escapedParts[3:] {
-		seg, ok := decodePathSegment(raw)
-		if !ok {
+func parseGitHubFilePath(routeSegment, outputPrefix string) func(owner, repo string, escapedParts []string) (string, bool) {
+	return func(owner, repo string, escapedParts []string) (string, bool) {
+		if len(escapedParts) < 5 || len(escapedParts) > maxRawPathSegments ||
+			escapedParts[0] != owner || escapedParts[1] != repo || escapedParts[2] != routeSegment {
 			return "", false
 		}
-		segs = append(segs, seg)
-	}
-	path := "/" + owner + "/" + repo + "/raw/" + strings.Join(segs, "/")
-	if len(path) > maxRawPathBytes {
-		return "", false
-	}
-	return path, true
-}
-
-func parseGitHubBlobPath(owner, repo string, escapedParts []string) (string, bool) {
-	if len(escapedParts) < 5 || len(escapedParts) > maxRawPathSegments ||
-		escapedParts[0] != owner || escapedParts[1] != repo || escapedParts[2] != "blob" {
-		return "", false
-	}
-	segs := make([]string, 0, len(escapedParts)-3)
-	for _, raw := range escapedParts[3:] {
-		seg, ok := decodePathSegment(raw)
-		if !ok {
+		segs := make([]string, 0, len(escapedParts)-3)
+		for _, raw := range escapedParts[3:] {
+			seg, ok := decodePathSegment(raw)
+			if !ok {
+				return "", false
+			}
+			segs = append(segs, seg)
+		}
+		path := "/" + owner + "/" + repo + outputPrefix + strings.Join(segs, "/")
+		if len(path) > maxRawPathBytes {
 			return "", false
 		}
-		segs = append(segs, seg)
+		return path, true
 	}
-	path := "/" + owner + "/" + repo + "/" + strings.Join(segs, "/")
-	if len(path) > maxRawPathBytes {
-		return "", false
-	}
-	return path, true
 }
 
 func isPositiveASCIIInt(s string) bool {
@@ -753,9 +735,9 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 	case "archive":
 		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "archive download", "/<owner>/<repo>/archive/<ref>.tar.gz or .zip", parseArchivePath, allowArchive, errArchiveDisabled, actionArchiveDownload)
 	case "raw":
-		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", "/<owner>/<repo>/raw/<ref>/<path>", parseGitHubRawPath, allowRaw, errRawDisabled, actionRawDownload)
+		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", "/<owner>/<repo>/raw/<ref>/<path>", parseGitHubFilePath("raw", "/raw/"), allowRaw, errRawDisabled, actionRawDownload)
 	case "blob":
-		t, err := parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", "/<owner>/<repo>/blob/<ref>/<path>", parseGitHubBlobPath, allowRaw, errRawDisabled, actionRawDownload)
+		t, err := parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", "/<owner>/<repo>/blob/<ref>/<path>", parseGitHubFilePath("blob", "/"), allowRaw, errRawDisabled, actionRawDownload)
 		if err != nil {
 			return target{}, err
 		}
