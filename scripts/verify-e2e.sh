@@ -492,6 +492,7 @@ trap cleanup EXIT
 
 pass_count=0
 fail_count=0
+skip_count=0
 
 pass() {
   pass_count=$((pass_count + 1))
@@ -501,6 +502,11 @@ pass() {
 fail() {
   fail_count=$((fail_count + 1))
   printf '[FAIL] %s\n' "$1" >&2
+}
+
+skip() {
+  skip_count=$((skip_count + 1))
+  printf '[SKIP] %s\n' "$1"
 }
 
 probe_code=""
@@ -644,6 +650,8 @@ if [[ "$skip_large" == "false" ]]; then
   else
     fail "shallow clone (${large_repo}) failed: $(read_err "${tmp_dir}/large.err")$(clone_403_hint "${tmp_dir}/large.err" "set E2E_LARGE_REPO to an allowlisted OWNER/REPO or pass --skip-large")"
   fi
+else
+  skip "shallow clone (${large_repo}) (--skip-large)"
 fi
 
 # 4. Internal endpoints (/healthz and /metrics)
@@ -656,16 +664,30 @@ if [[ "$mode" == "public" ]]; then
     fail "expected /healthz=404 and /metrics=404 on public URL, got /healthz=${hz_code} /metrics=${mt_code}"
   fi
 else
-  hz_body="$(curl -q -fsS --max-time "$curl_timeout" --noproxy '*' "${relay_url}/healthz" 2>/dev/null || true)"
-  mt_body="$(curl -q -fsS --max-time "$curl_timeout" --noproxy '*' "${relay_url}/metrics" 2>/dev/null || true)"
-  if [[ "$hz_body" == "ok" ]] && grep -q '^gitrelay_requests_total ' <<<"$mt_body"; then
+  hz_body_file="${tmp_dir}/healthz.body"
+  hz_err="${tmp_dir}/healthz.err"
+  http_probe "$hz_body_file" "$hz_err" "${relay_url}/healthz"
+  hz_code="$probe_code"
+  hz_rc="$probe_rc"
+  hz_body="$(tr -d '\r' <"$hz_body_file" 2>/dev/null || true)"
+
+  mt_body_file="${tmp_dir}/metrics.body"
+  mt_err="${tmp_dir}/metrics.err"
+  http_probe "$mt_body_file" "$mt_err" "${relay_url}/metrics"
+  mt_code="$probe_code"
+  mt_rc="$probe_rc"
+
+  if [[ "$hz_code" == "200" ]] && (( hz_rc == 0 )) && [[ "$hz_body" == "ok" ]] \
+    && [[ "$mt_code" == "200" ]] && (( mt_rc == 0 )) && [[ -f "$mt_body_file" ]] && grep -q '^gitrelay_requests_total ' "$mt_body_file"; then
     pass "internal endpoints healthy on loopback (/healthz=ok, /metrics valid)"
   else
-    fail "loopback /healthz or /metrics check failed"
+    hz_err_msg="$(read_err "$hz_err")"
+    mt_err_msg="$(read_err "$mt_err")"
+    fail "loopback /healthz or /metrics check failed: /healthz=HTTP ${hz_code} (rc=${hz_rc}${hz_err_msg:+, err=${hz_err_msg}}) /metrics=HTTP ${mt_code} (rc=${mt_rc}${mt_err_msg:+, err=${mt_err_msg}})"
   fi
 fi
 
-# 5. Reject HTTP CONNECT tunnel
+# 5. Reject HTTP CONNECT tunnel and disallowed HTTP methods
 connect_out="${tmp_dir}/connect.err"
 http_probe /dev/null "$connect_out" "${relay_url}/github.com:443" --http1.1 -X CONNECT
 if [[ "$probe_code" == "405" || "$probe_code" == "400" || "$probe_code" == "403" ]]; then
@@ -674,6 +696,19 @@ elif (( probe_rc != 0 )) && grep -qiE 'PROTOCOL_ERROR|405|400' "$connect_out"; t
   pass "HTTP CONNECT rejected at protocol layer (curl exit ${probe_rc})"
 else
   fail "HTTP CONNECT unexpected result: code=${probe_code} rc=${probe_rc} err=$(read_err "$connect_out")"
+fi
+
+put_hdr="${tmp_dir}/put.hdr"
+put_err="${tmp_dir}/put.err"
+http_probe /dev/null "$put_err" "${relay_url}/" -X PUT -D "$put_hdr"
+put_allow="$(tr -d '\r' <"$put_hdr" 2>/dev/null | awk 'tolower($1)=="allow:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' || true)"
+if [[ "$probe_code" == "405" ]] && (( probe_rc == 0 )) && [[ -n "$put_allow" ]]; then
+  pass "HTTP PUT rejected (HTTP 405, Allow: ${put_allow})"
+elif [[ "$probe_code" == "405" ]] && (( probe_rc == 0 )); then
+  fail "HTTP PUT rejected with HTTP 405 but missing Allow header"
+else
+  put_err_msg="$(read_err "$put_err")"
+  fail "HTTP PUT unexpected result: expected HTTP 405 with Allow header, got HTTP ${probe_code} (rc=${probe_rc})${put_err_msg:+ ${put_err_msg}}"
 fi
 
 # 5b. Landing page (GET /)
@@ -738,6 +773,8 @@ if [[ "$skip_disabled_checks" == "false" ]]; then
       "E2E_RELEASE_METADATA_REPO" \
       "${relay_url}/https://api.github.com/repos/${repo}/releases/latest"
   fi
+else
+  skip "default-disabled feature checks (--skip-disabled-checks)"
 fi
 
 # 7. Read-only boundary (git push rejected) when E2E_PUSH_REPO is unset
@@ -747,6 +784,8 @@ if [[ "$skip_disabled_checks" == "false" && -z "$push_repo" ]]; then
     "${tmp_dir}/push.out" \
     "read-only boundary enforced (git push rejected)" \
     ""
+elif [[ -z "$push_repo" ]]; then
+  skip "read-only push rejection check (--skip-disabled-checks)"
 fi
 
 # 8. Optional private repo check (unauthenticated 401 probe, clone, fetch, optional read-only push check)
@@ -783,7 +822,11 @@ if [[ -n "$private_repo" ]]; then
       "${tmp_dir}/priv-push.out" \
       "private repo read-only boundary enforced (${private_repo}, git push rejected)" \
       "private repo (${private_repo})"
+  elif [[ -z "$push_repo" ]]; then
+    skip "private repo read-only push rejection check (${private_repo}) (--skip-disabled-checks)"
   fi
+else
+  skip "private repo checks (E2E_PRIVATE_REPO unset)"
 fi
 
 # 9. Optional git push check (clone, local commit, push ephemeral branch, fetch verify, delete)
@@ -841,6 +884,8 @@ if [[ -n "$push_repo" ]]; then
       fi
     fi
   fi
+else
+  skip "git push checks (E2E_PUSH_REPO unset)"
 fi
 
 # 10. Optional public release asset download check (server-side redirect, HEAD, Range 206, query rejection)
@@ -878,6 +923,8 @@ if [[ -n "$release_url" ]]; then
   else
     fail "expected HTTP 400 for release URL with query, got ${rel_query_code}"
   fi
+else
+  skip "release asset download checks (E2E_RELEASE_URL unset)"
 fi
 
 # 11. Optional public archive download check (server-side redirect, HEAD, streamed GET, query rejection)
@@ -912,6 +959,8 @@ if [[ -n "$archive_url" ]]; then
   else
     fail "expected HTTP 400 for archive URL with query, got ${arc_query_code}"
   fi
+else
+  skip "archive download checks (E2E_ARCHIVE_URL unset)"
 fi
 
 # 12. Optional read-only Git LFS check (upload 403, query 400, download batch rewrite, and object streaming)
@@ -1028,16 +1077,19 @@ if [[ -n "$lfs_repo" ]]; then
               dt=$(( $(now_ms) - t0 ))
               pass "lfs object download (${lfs_repo}): HTTP ${probe_code}, ${lfs_dl_bytes} bytes (${dt}ms)"
             else
-              fail "lfs object download (${lfs_repo}) failed: expected HTTP 206 or 200, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${lfs_dl_bytes})"
+              lfs_dl_err_msg="$(read_err "$lfs_dl_err")"
+              fail "lfs object download (${lfs_repo}) failed: expected HTTP 206 or 200, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${lfs_dl_bytes})${lfs_dl_err_msg:+ ${lfs_dl_err_msg}}"
             fi
           fi
         fi
       fi
     fi
   fi
+else
+  skip "git lfs checks (E2E_LFS_REPO unset)"
 fi
 
-# 13. Optional public read-only Release/Tag metadata API check (HEAD/GET 200, tags pagination 200, disallowed path/query 400)
+# 13. Optional public read-only Release/Tag metadata API check (HEAD/GET 200, ETag 304, tags pagination Link, disallowed path/query 400)
 if [[ -n "$release_metadata_repo" ]]; then
   rmeta_latest_url="${relay_url}/https://api.github.com/repos/${release_metadata_repo}/releases/latest"
   rmeta_tags_url="${relay_url}/https://api.github.com/repos/${release_metadata_repo}/tags?per_page=1&page=1"
@@ -1054,26 +1106,57 @@ if [[ -n "$release_metadata_repo" ]]; then
     fail "release metadata HEAD (${release_metadata_repo}) failed: expected HTTP 200, got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$rmeta_head_err")"
   fi
 
+  rmeta_latest_hdr="${tmp_dir}/rmeta-latest.hdr"
   rmeta_latest_body="${tmp_dir}/rmeta-latest.json"
   rmeta_latest_err="${tmp_dir}/rmeta-latest.err"
   t0="$(now_ms)"
-  http_probe "$rmeta_latest_body" "$rmeta_latest_err" "$rmeta_latest_url"
+  http_probe "$rmeta_latest_body" "$rmeta_latest_err" "$rmeta_latest_url" -D "$rmeta_latest_hdr"
   rmeta_latest_bytes="$(wc -c <"$rmeta_latest_body" 2>/dev/null | tr -d ' ' || echo 0)"
   if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )) && (( rmeta_latest_bytes > 0 )); then
     dt=$(( $(now_ms) - t0 ))
     pass "release metadata GET latest (${release_metadata_repo}): HTTP 200, ${rmeta_latest_bytes} bytes (${dt}ms)"
+
+    rmeta_etag="$(tr -d '\r' <"$rmeta_latest_hdr" 2>/dev/null | awk 'tolower($1)=="etag:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' || true)"
+    if [[ -n "$rmeta_etag" ]]; then
+      rmeta_304_body="${tmp_dir}/rmeta-304.body"
+      rmeta_304_err="${tmp_dir}/rmeta-304.err"
+      t0="$(now_ms)"
+      http_probe "$rmeta_304_body" "$rmeta_304_err" "$rmeta_latest_url" -H "If-None-Match: ${rmeta_etag}"
+      rmeta_304_bytes="$(wc -c <"$rmeta_304_body" 2>/dev/null | tr -d ' ' || echo 0)"
+      if [[ "$probe_code" == "304" ]] && (( probe_rc == 0 )) && (( rmeta_304_bytes == 0 )); then
+        dt=$(( $(now_ms) - t0 ))
+        pass "release metadata conditional GET (${release_metadata_repo}): HTTP 304 Not Modified (${dt}ms)"
+      else
+        rmeta_304_err_msg="$(read_err "$rmeta_304_err")"
+        fail "release metadata conditional GET (${release_metadata_repo}) failed: expected HTTP 304 with empty body, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${rmeta_304_bytes})${rmeta_304_err_msg:+ ${rmeta_304_err_msg}}"
+      fi
+    else
+      fail "release metadata conditional GET (${release_metadata_repo}) failed: missing ETag header in releases/latest response"
+    fi
   else
     fail "release metadata GET latest (${release_metadata_repo}) failed: expected HTTP 200 with non-empty body, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${rmeta_latest_bytes}) $(read_err "$rmeta_latest_err")"
   fi
 
+  rmeta_tags_hdr="${tmp_dir}/rmeta-tags.hdr"
   rmeta_tags_body="${tmp_dir}/rmeta-tags.json"
   rmeta_tags_err="${tmp_dir}/rmeta-tags.err"
   t0="$(now_ms)"
-  http_probe "$rmeta_tags_body" "$rmeta_tags_err" "$rmeta_tags_url"
+  http_probe "$rmeta_tags_body" "$rmeta_tags_err" "$rmeta_tags_url" -D "$rmeta_tags_hdr"
   rmeta_tags_bytes="$(wc -c <"$rmeta_tags_body" 2>/dev/null | tr -d ' ' || echo 0)"
   if [[ "$probe_code" == "200" ]] && (( probe_rc == 0 )) && (( rmeta_tags_bytes > 0 )); then
     dt=$(( $(now_ms) - t0 ))
     pass "release metadata GET tags (${release_metadata_repo}): HTTP 200, ${rmeta_tags_bytes} bytes (${dt}ms)"
+
+    rmeta_link="$(tr -d '\r' <"$rmeta_tags_hdr" 2>/dev/null | awk 'tolower($1)=="link:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' || true)"
+    if [[ -n "$rmeta_link" ]]; then
+      if grep -qi 'rel=' <<<"$rmeta_link"; then
+        pass "release metadata tags pagination (${release_metadata_repo}): Link header present"
+      else
+        fail "release metadata tags pagination (${release_metadata_repo}) failed: Link header missing rel= (${rmeta_link})"
+      fi
+    else
+      skip "release metadata tags pagination (${release_metadata_repo}): no Link header returned (repo may have <= 1 tag)"
+    fi
   else
     fail "release metadata GET tags (${release_metadata_repo}) failed: expected HTTP 200 with non-empty body, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${rmeta_tags_bytes}) $(read_err "$rmeta_tags_err")"
   fi
@@ -1091,6 +1174,8 @@ if [[ -n "$release_metadata_repo" ]]; then
     else
       fail "release metadata GET tag (${release_metadata_repo} ${release_metadata_tag}) failed: expected HTTP 200 with non-empty body, got HTTP ${probe_code} (rc=${probe_rc}, bytes=${rmeta_tag_bytes}) $(read_err "$rmeta_tag_err")"
     fi
+  else
+    skip "release metadata tag lookup (${release_metadata_repo}) (E2E_RELEASE_METADATA_TAG unset)"
   fi
 
   rmeta_bad_tag_url="${relay_url}/https://api.github.com/repos/${release_metadata_repo}/releases/tags/v1%2F..%2Fv2"
@@ -1114,6 +1199,8 @@ if [[ -n "$release_metadata_repo" ]]; then
   else
     fail "expected HTTP 400 for release metadata URL with query, got ${rmeta_bad_query_code}"
   fi
+else
+  skip "release metadata checks (E2E_RELEASE_METADATA_REPO unset)"
 fi
 
 # 14. Optional public raw file download check (HEAD, GET/Range, query rejection)
@@ -1151,6 +1238,8 @@ if [[ -n "$raw_url" ]]; then
   else
     fail "expected HTTP 400 for raw URL with query, got ${raw_query_code}"
   fi
+else
+  skip "raw file download checks (E2E_RAW_URL unset)"
 fi
 
 # 15. Optional repository policy rejection check (E2E_BLOCKED_REPO -> HTTP 403 "repository not allowed")
@@ -1166,10 +1255,12 @@ if [[ -n "$blocked_repo" ]]; then
   else
     fail "blocked repo (${blocked_repo}): expected HTTP 403 with 'repository not allowed', got HTTP ${probe_code} (rc=${probe_rc}) $(read_err "$blocked_err")"
   fi
+else
+  skip "blocked repo policy check (E2E_BLOCKED_REPO unset)"
 fi
 
 total=$((pass_count + fail_count))
-echo "Summary: ${pass_count}/${total} passed, ${fail_count} failed"
+echo "Summary: ${pass_count}/${total} passed, ${fail_count} failed, ${skip_count} skipped"
 if (( fail_count > 0 )); then
   exit 1
 fi

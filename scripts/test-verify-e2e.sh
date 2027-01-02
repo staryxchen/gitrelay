@@ -52,6 +52,19 @@ case "${1:-}" in
     esac
     target="${*: -1}"
     mkdir -p "${target}/.git"
+    if [[ "${STUB_GIT_LFS_POINTER:-0}" == "1" ]]; then
+      cat > "${target}/sample.bin" <<'LFS_EOF'
+version https://git-lfs.github.com/spec/v1
+oid sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+size 128
+LFS_EOF
+    fi
+    exit 0
+    ;;
+  ls-files)
+    if [[ "${STUB_GIT_LFS_POINTER:-0}" == "1" ]]; then
+      printf 'sample.bin\0'
+    fi
     exit 0
     ;;
   rev-parse)
@@ -101,6 +114,8 @@ dump_hdr=""
 write_fmt=""
 url=""
 has_range=false
+if_none_match=""
+req_data=""
 noproxy_val=""
 
 while (( $# > 0 )); do
@@ -128,6 +143,9 @@ while (( $# > 0 )); do
     -H)
       if [[ "${2,,}" == range:* ]]; then
         has_range=true
+      elif [[ "${2,,}" == if-none-match:* ]]; then
+        if_none_match="${2#*:}"
+        if_none_match="${if_none_match#"${if_none_match%%[![:space:]]*}"}"
       fi
       shift 2
       ;;
@@ -135,7 +153,11 @@ while (( $# > 0 )); do
       noproxy_val="$2"
       shift 2
       ;;
-    --max-time|--data)
+    --data)
+      req_data="$2"
+      shift 2
+      ;;
+    --max-time)
       shift 2
       ;;
     -*)
@@ -168,6 +190,24 @@ if [[ "${STUB_FAIL_ON_PROXY:-0}" == "1" && -n "${HTTP_PROXY:-}${http_proxy:-}${A
   exit 7
 fi
 
+if [[ "$method" == "PUT" ]]; then
+  code="${STUB_PUT_CODE:-405}"
+  rc="${STUB_PUT_RC:-0}"
+  allow="${STUB_PUT_ALLOW-GET, POST}"
+  if [[ -n "${STUB_PUT_ERR:-}" ]]; then
+    printf '%s\n' "$STUB_PUT_ERR" >&2
+  fi
+  if [[ -n "$dump_hdr" ]]; then
+    if [[ -n "$allow" ]]; then
+      printf 'HTTP/1.1 %s Method Not Allowed\r\nAllow: %s\r\n\r\n' "$code" "$allow" > "$dump_hdr"
+    else
+      printf 'HTTP/1.1 %s Method Not Allowed\r\n\r\n' "$code" > "$dump_hdr"
+    fi
+  fi
+  emit_code "$code"
+  exit "$rc"
+fi
+
 case "$url" in
   https://relay.example.com/|http://127.0.0.1/|http://127.0.0.1:*/|http://\[::1\]/|http://\[::1\]:*/|http://localhost/|http://localhost:*/)
     code="${STUB_LANDING_CODE:-200}"
@@ -181,20 +221,36 @@ case "$url" in
     emit_code "$code"
     exit 0
     ;;
-  */healthz)
-    if [[ -z "$write_fmt" ]]; then
-      printf '%s' "${STUB_HEALTHZ_BODY:-ok}"
-    else
-      emit_code "404"
+  http://127.0.0.1/healthz|http://127.0.0.1:*/healthz|http://\[::1\]/healthz|http://\[::1\]:*/healthz|http://localhost/healthz|http://localhost:*/healthz)
+    code="${STUB_HEALTHZ_CODE:-200}"
+    rc="${STUB_HEALTHZ_RC:-0}"
+    if [[ -n "${STUB_HEALTHZ_ERR:-}" ]]; then
+      printf '%s\n' "$STUB_HEALTHZ_ERR" >&2
     fi
+    if [[ -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      printf '%s\n' "${STUB_HEALTHZ_BODY-ok}" > "$out_file"
+    fi
+    emit_code "$code"
+    exit "$rc"
+    ;;
+  http://127.0.0.1/metrics|http://127.0.0.1:*/metrics|http://\[::1\]/metrics|http://\[::1\]:*/metrics|http://localhost/metrics|http://localhost:*/metrics)
+    code="${STUB_METRICS_CODE:-200}"
+    rc="${STUB_METRICS_RC:-0}"
+    if [[ -n "${STUB_METRICS_ERR:-}" ]]; then
+      printf '%s\n' "$STUB_METRICS_ERR" >&2
+    fi
+    if [[ -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      printf '%s\n' "${STUB_METRICS_BODY-gitrelay_requests_total 1}" > "$out_file"
+    fi
+    emit_code "$code"
+    exit "$rc"
+    ;;
+  */healthz)
+    emit_code "404"
     exit 0
     ;;
   */metrics)
-    if [[ -z "$write_fmt" ]]; then
-      printf 'gitrelay_requests_total 1\n'
-    else
-      emit_code "404"
-    fi
+    emit_code "404"
     exit 0
     ;;
   */github.com:443)
@@ -248,7 +304,23 @@ case "$url" in
       emit_code "${STUB_RMETA_HEAD_CODE:-405}"
       exit 0
     fi
+    if [[ -n "$if_none_match" ]]; then
+      code="${STUB_RMETA_304_CODE:-304}"
+      if [[ -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+        printf '%s' "${STUB_RMETA_304_BODY-}" > "$out_file"
+      fi
+      emit_code "$code"
+      exit 0
+    fi
     code="${STUB_RMETA_GET_CODE:-403}"
+    etag="${STUB_RMETA_ETAG-W/\"abc123\"}"
+    if [[ "$code" == "200" && -n "$dump_hdr" ]]; then
+      if [[ -n "$etag" ]]; then
+        printf 'HTTP/1.1 200 OK\r\nETag: %s\r\n\r\n' "$etag" > "$dump_hdr"
+      else
+        printf 'HTTP/1.1 200 OK\r\n\r\n' > "$dump_hdr"
+      fi
+    fi
     if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
       printf '{"tag_name":"v1.0.0"}' > "$out_file"
     fi
@@ -270,6 +342,14 @@ case "$url" in
     ;;
   */api.github.com/repos/*/tags*)
     code="${STUB_RMETA_TAGS_CODE:-200}"
+    link="${STUB_RMETA_TAGS_LINK-<https://api.github.com/repositories/1/tags?per_page=1&page=2>; rel=\"next\"}"
+    if [[ "$code" == "200" && -n "$dump_hdr" ]]; then
+      if [[ -n "$link" ]]; then
+        printf 'HTTP/1.1 200 OK\r\nLink: %s\r\n\r\n' "$link" > "$dump_hdr"
+      else
+        printf 'HTTP/1.1 200 OK\r\n\r\n' > "$dump_hdr"
+      fi
+    fi
     if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
       printf '[{"name":"v1.0.0"}]' > "$out_file"
     fi
@@ -302,9 +382,33 @@ case "$url" in
     emit_code "${STUB_RELEASE_GET_CODE:-403}"
     exit 0
     ;;
-  */info/lfs/objects/batch)
-    emit_code "${STUB_LFS_BATCH_CODE:-403}"
+  */info/lfs/objects/batch\?*)
+    emit_code "400"
     exit 0
+    ;;
+  */info/lfs/objects/batch)
+    if [[ "$req_data" == *'"operation":"upload"'* ]]; then
+      emit_code "${STUB_LFS_UPLOAD_CODE:-403}"
+      exit 0
+    fi
+    code="${STUB_LFS_BATCH_CODE:-403}"
+    if [[ "$code" == "200" && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      printf '{"transfer":"basic","objects":[{"oid":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size":128,"actions":{"download":{"href":"https://relay.example.com/https://objects.githubusercontent.com/lfs/obj1"}}}]}' > "$out_file"
+    fi
+    emit_code "$code"
+    exit 0
+    ;;
+  */objects.githubusercontent.com/*)
+    code="${STUB_LFS_OBJ_CODE:-206}"
+    rc="${STUB_LFS_OBJ_RC:-0}"
+    if [[ -n "${STUB_LFS_OBJ_ERR:-}" ]]; then
+      printf '%s\n' "$STUB_LFS_OBJ_ERR" >&2
+    fi
+    if [[ ( "$code" == "206" || "$code" == "200" ) && -n "$out_file" && "$out_file" != "/dev/null" ]]; then
+      printf '0123456789abcdef' > "$out_file"
+    fi
+    emit_code "$code"
+    exit "$rc"
     ;;
   */info/refs\?service=git-upload-pack)
     if [[ -n "${STUB_BLOCKED_REPO:-}" && "$url" == *"/${STUB_BLOCKED_REPO}.git/info/refs?service=git-upload-pack" ]]; then
@@ -370,6 +474,7 @@ test_default_readonly_relay_head_405_then_get_403() {
     run_verify "$dir" --skip-large https://relay.example.com 2>&1
   )"
 
+  grep -q '^\[PASS\] HTTP PUT rejected (HTTP 405, Allow: GET, POST)$' <<< "$out"
   grep -q '^\[PASS\] landing page (GET /): HTTP 200, text/plain capability summary$' <<< "$out"
   grep -q '^\[PASS\] archive download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] release download disabled by default (HTTP 403)$' <<< "$out"
@@ -377,8 +482,9 @@ test_default_readonly_relay_head_405_then_get_403() {
   grep -q '^\[PASS\] git lfs disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] release metadata download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] read-only boundary enforced (git push rejected)$' <<< "$out"
-  grep -q '^Summary: 11/11 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 12/12 passed, 0 failed, 9 skipped$' <<< "$out"
 
+  grep -q '^PUT https://relay\.example\.com/$' "$curl_log"
   grep -q '^GET https://relay\.example\.com/$' "$curl_log"
   grep -q '^HEAD https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/archive/refs/heads/main\.tar\.gz$' "$curl_log"
   grep -q '^GET https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/archive/refs/heads/main\.tar\.gz$' "$curl_log"
@@ -408,7 +514,7 @@ test_direct_head_403_skips_extra_get() {
   grep -q '^\[PASS\] archive download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] release download disabled by default (HTTP 403)$' <<< "$out"
   grep -q '^\[PASS\] raw download disabled by default (HTTP 403)$' <<< "$out"
-  grep -q '^Summary: 11/11 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 12/12 passed, 0 failed, 9 skipped$' <<< "$out"
 
   grep -q '^HEAD .*/archive/refs/heads/main\.tar\.gz$' "$curl_log"
   grep -q '^HEAD .*/releases/latest/download/SHA256SUMS$' "$curl_log"
@@ -482,7 +588,7 @@ test_skip_disabled_checks_single_feature_release_run() {
   grep -q '^\[PASS\] release HEAD (server-side redirect): HTTP 200, Content-Length=128 ' <<< "$out"
   grep -q '^\[PASS\] release Range GET: HTTP 206, 16 bytes ' <<< "$out"
   grep -q '^\[PASS\] release query parameter rejected (HTTP 400)$' <<< "$out"
-  grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 9/9 passed, 0 failed, 10 skipped$' <<< "$out"
 
   if grep -q '/archive/' "$curl_log"; then
     return 1
@@ -513,7 +619,7 @@ test_skip_disabled_checks_skips_private_repo_push_rejection() {
 
   grep -q '^\[PASS\] private repo unauthenticated probe (acme/private-demo): HTTP 401 with WWW-Authenticate$' <<< "$out"
   grep -q '^\[PASS\] private repo clone (--depth=1) + fetch --prune (acme/private-demo): ' <<< "$out"
-  grep -q '^Summary: 7/7 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 8/8 passed, 0 failed, 11 skipped$' <<< "$out"
 
   if grep -q 'push' "$git_log"; then
     return 1
@@ -537,11 +643,13 @@ test_release_metadata_enabled_checks() {
 
   grep -q '^\[PASS\] release metadata HEAD (staryxchen/gitrelay): HTTP 200 ' <<< "$out"
   grep -q '^\[PASS\] release metadata GET latest (staryxchen/gitrelay): HTTP 200, ' <<< "$out"
+  grep -q '^\[PASS\] release metadata conditional GET (staryxchen/gitrelay): HTTP 304 Not Modified ' <<< "$out"
   grep -q '^\[PASS\] release metadata GET tags (staryxchen/gitrelay): HTTP 200, ' <<< "$out"
+  grep -q '^\[PASS\] release metadata tags pagination (staryxchen/gitrelay): Link header present$' <<< "$out"
   grep -q '^\[PASS\] release metadata traversal tag rejected (HTTP 400)$' <<< "$out"
   grep -q '^\[PASS\] release metadata disallowed API path rejected (HTTP 400)$' <<< "$out"
   grep -q '^\[PASS\] release metadata disallowed query parameter rejected (HTTP 400)$' <<< "$out"
-  grep -q '^Summary: 11/11 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 14/14 passed, 0 failed, 11 skipped$' <<< "$out"
 
   grep -q '^HEAD https://relay\.example\.com/https://api\.github\.com/repos/staryxchen/gitrelay/releases/latest$' "$curl_log"
   grep -q '^GET https://relay\.example\.com/https://api\.github\.com/repos/staryxchen/gitrelay/tags?per_page=1&page=1$' "$curl_log"
@@ -564,7 +672,7 @@ test_raw_download_enabled_both_hosts() {
   grep -q '^\[PASS\] raw HEAD: HTTP 200 ' <<< "$out"
   grep -q '^\[PASS\] raw GET: HTTP 206, 16 bytes ' <<< "$out"
   grep -q '^\[PASS\] raw query parameter rejected (HTTP 400)$' <<< "$out"
-  grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 9/9 passed, 0 failed, 10 skipped$' <<< "$out"
   grep -q '^HEAD https://relay\.example\.com/https://raw\.githubusercontent\.com/staryxchen/gitrelay/main/README\.md$' "$curl_log"
 
   : > "$curl_log"
@@ -578,7 +686,7 @@ test_raw_download_enabled_both_hosts() {
   grep -q '^\[PASS\] raw HEAD: HTTP 200 ' <<< "$out"
   grep -q '^\[PASS\] raw GET: HTTP 200, 14 bytes ' <<< "$out"
   grep -q '^\[PASS\] raw query parameter rejected (HTTP 400)$' <<< "$out"
-  grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 9/9 passed, 0 failed, 10 skipped$' <<< "$out"
   grep -q '^HEAD https://relay\.example\.com/https://github\.com/staryxchen/gitrelay/raw/main/scripts/verify-e2e\.sh$' "$curl_log"
 
   local segs_29="a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/1/2/3"
@@ -594,7 +702,7 @@ test_raw_download_enabled_both_hosts() {
     )"
     grep -q '^\[PASS\] raw HEAD: HTTP 200 ' <<< "$out"
     grep -q '^\[PASS\] raw GET: HTTP 200, 14 bytes ' <<< "$out"
-    grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+    grep -q '^Summary: 9/9 passed, 0 failed, 10 skipped$' <<< "$out"
   done
 }
 
@@ -643,14 +751,14 @@ test_landing_page_enabled_and_disabled() {
     run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
   )"
   grep -q '^\[PASS\] landing page disabled (GET /): HTTP 400$' <<< "$out"
-  grep -q '^Summary: 5/5 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 6/6 passed, 0 failed, 11 skipped$' <<< "$out"
 
   out="$(
     STUB_LANDING_CODE=400 \
     run_verify "$dir" --skip-large --skip-disabled-checks --landing-page-disabled https://relay.example.com 2>&1
   )"
   grep -q '^\[PASS\] landing page disabled (GET /): HTTP 400$' <<< "$out"
-  grep -q '^Summary: 5/5 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 6/6 passed, 0 failed, 11 skipped$' <<< "$out"
 
   if out="$(
     STUB_LANDING_CODE=400 \
@@ -700,7 +808,7 @@ test_slashed_and_encoded_release_tag_validation() {
       run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
     )"
     grep -q '^\[PASS\] release HEAD (server-side redirect): HTTP 200, Content-Length=128 ' <<< "$out"
-    grep -q '^Summary: 8/8 passed, 0 failed$' <<< "$out"
+    grep -q '^Summary: 9/9 passed, 0 failed, 10 skipped$' <<< "$out"
   done
 
   local seg200
@@ -789,7 +897,7 @@ test_blocked_repo_policy_checks() {
     run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
   )"
   grep -q '^\[PASS\] blocked repo rejected (my-org/blocked-repo): HTTP 403 repository not allowed$' <<< "$out"
-  grep -q '^Summary: 6/6 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 7/7 passed, 0 failed, 10 skipped$' <<< "$out"
   grep -q '^GET https://relay\.example\.com/https://github\.com/my-org/blocked-repo\.git/info/refs?service=git-upload-pack$' "$curl_log"
 
   out="$(
@@ -803,7 +911,7 @@ test_blocked_repo_policy_checks() {
   )"
   grep -q '^\[PASS\] landing page disabled (GET /): HTTP 400$' <<< "$out"
   grep -q '^\[PASS\] blocked repo rejected (my-org/blocked-repo): HTTP 403 repository not allowed$' <<< "$out"
-  grep -q '^Summary: 6/6 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 7/7 passed, 0 failed, 10 skipped$' <<< "$out"
 
   if out="$(
     STUB_BLOCKED_REPO="my-org/blocked-repo" \
@@ -866,7 +974,7 @@ test_release_metadata_tag_checks_and_validation() {
     )"
     grep -q "^\[PASS\] release metadata GET tag (my-org/demo ${valid_tag}): HTTP 200, " <<< "$out"
     grep -q '^\[PASS\] release metadata traversal tag rejected (HTTP 400)$' <<< "$out"
-    grep -q '^Summary: 12/12 passed, 0 failed$' <<< "$out"
+    grep -q '^Summary: 15/15 passed, 0 failed, 10 skipped$' <<< "$out"
     grep -Fq "GET https://relay.example.com/https://api.github.com/repos/my-org/demo/releases/tags/${valid_tag}" "$curl_log"
   done
 
@@ -974,10 +1082,11 @@ test_loopback_bypasses_proxy_and_public_keeps_proxy() {
       run_verify "$dir" --skip-large --skip-disabled-checks "$target" 2>&1
     )"
     grep -q '^\[PASS\] internal endpoints healthy on loopback (/healthz=ok, /metrics valid)$' <<< "$out"
-    grep -q '^Summary: 5/5 passed, 0 failed$' <<< "$out"
+    grep -q '^Summary: 6/6 passed, 0 failed, 11 skipped$' <<< "$out"
     grep -Fq "* GET ${target}/healthz" "$noproxy_log"
     grep -Fq "* GET ${target}/metrics" "$noproxy_log"
     grep -Fq "* GET ${target}/" "$noproxy_log"
+    grep -Fq "* PUT ${target}/" "$noproxy_log"
     grep -Fq "* CONNECT ${target}/github.com:443" "$noproxy_log"
     if grep -q '^<none> ' "$noproxy_log"; then
       echo "expected all loopback curl probes to pass --noproxy '*' for ${target}" >&2
@@ -992,16 +1101,193 @@ test_loopback_bypasses_proxy_and_public_keeps_proxy() {
     run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
   )"
   grep -q '^\[PASS\] internal endpoints hidden on public URL (/healthz=404, /metrics=404)$' <<< "$out"
-  grep -q '^Summary: 5/5 passed, 0 failed$' <<< "$out"
+  grep -q '^Summary: 6/6 passed, 0 failed, 11 skipped$' <<< "$out"
   grep -Fq "<none> GET https://relay.example.com/healthz" "$noproxy_log"
   grep -Fq "<none> GET https://relay.example.com/metrics" "$noproxy_log"
   grep -Fq "<none> GET https://relay.example.com/" "$noproxy_log"
+  grep -Fq "<none> PUT https://relay.example.com/" "$noproxy_log"
   grep -Fq "<none> CONNECT https://relay.example.com/github.com:443" "$noproxy_log"
   if grep -q '^\* ' "$noproxy_log"; then
     echo "expected public mode curl probes to omit --noproxy" >&2
     cat "$noproxy_log" >&2
     return 1
   fi
+}
+
+test_put_method_rejection_and_allow_header() {
+  local dir="$1"
+  make_stubs "$dir"
+  local out=""
+
+  out="$(
+    STUB_PUT_CODE=405 \
+    STUB_PUT_ALLOW="GET, HEAD, POST" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+  grep -q '^\[PASS\] HTTP PUT rejected (HTTP 405, Allow: GET, HEAD, POST)$' <<< "$out"
+
+  if out="$(
+    STUB_PUT_CODE=405 \
+    STUB_PUT_ALLOW="" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] HTTP PUT rejected with HTTP 405 but missing Allow header$' <<< "$out"
+
+  if out="$(
+    STUB_PUT_CODE=403 \
+    STUB_PUT_ERR="curl: upstream proxy denied PUT" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] HTTP PUT unexpected result: expected HTTP 405 with Allow header, got HTTP 403 (rc=0) curl: upstream proxy denied PUT[[:space:]]*$' <<< "$out"
+}
+
+test_release_metadata_etag_304_and_link_edge_cases() {
+  local dir="$1"
+  make_stubs "$dir"
+  local out=""
+
+  # Missing ETag header (e.g. stripped by reverse proxy) must fail clearly
+  if out="$(
+    STUB_RMETA_HEAD_CODE=200 \
+    STUB_RMETA_GET_CODE=200 \
+    STUB_RMETA_TAGS_CODE=200 \
+    STUB_RMETA_ETAG="" \
+    E2E_RELEASE_METADATA_REPO="staryxchen/gitrelay" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] release metadata conditional GET (staryxchen/gitrelay) failed: missing ETag header in releases/latest response$' <<< "$out"
+
+  # Non-304 response to If-None-Match must fail
+  if out="$(
+    STUB_RMETA_HEAD_CODE=200 \
+    STUB_RMETA_GET_CODE=200 \
+    STUB_RMETA_TAGS_CODE=200 \
+    STUB_RMETA_304_CODE=200 \
+    E2E_RELEASE_METADATA_REPO="staryxchen/gitrelay" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] release metadata conditional GET (staryxchen/gitrelay) failed: expected HTTP 304 with empty body, got HTTP 200 (rc=0, bytes=0)$' <<< "$out"
+
+  # 304 response with non-empty body must fail
+  if out="$(
+    STUB_RMETA_HEAD_CODE=200 \
+    STUB_RMETA_GET_CODE=200 \
+    STUB_RMETA_TAGS_CODE=200 \
+    STUB_RMETA_304_CODE=304 \
+    STUB_RMETA_304_BODY="unexpected" \
+    E2E_RELEASE_METADATA_REPO="staryxchen/gitrelay" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] release metadata conditional GET (staryxchen/gitrelay) failed: expected HTTP 304 with empty body, got HTTP 304 (rc=0, bytes=10)$' <<< "$out"
+
+  # Missing Link header on tags (repo with <= 1 tag) records [SKIP] and still passes
+  out="$(
+    STUB_RMETA_HEAD_CODE=200 \
+    STUB_RMETA_GET_CODE=200 \
+    STUB_RMETA_TAGS_CODE=200 \
+    STUB_RMETA_TAGS_LINK="" \
+    E2E_RELEASE_METADATA_REPO="staryxchen/gitrelay" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+  grep -q '^\[SKIP\] release metadata tags pagination (staryxchen/gitrelay): no Link header returned (repo may have <= 1 tag)$' <<< "$out"
+  grep -q '^Summary: 13/13 passed, 0 failed, 12 skipped$' <<< "$out"
+
+  # Link header present without rel= must fail
+  if out="$(
+    STUB_RMETA_HEAD_CODE=200 \
+    STUB_RMETA_GET_CODE=200 \
+    STUB_RMETA_TAGS_CODE=200 \
+    STUB_RMETA_TAGS_LINK="<https://api.github.com/repositories/1/tags?page=2>" \
+    E2E_RELEASE_METADATA_REPO="staryxchen/gitrelay" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] release metadata tags pagination (staryxchen/gitrelay) failed: Link header missing rel= ' <<< "$out"
+}
+
+test_loopback_health_and_metrics_failure_diagnostics() {
+  local dir="$1"
+  make_stubs "$dir"
+  local out=""
+
+  if out="$(
+    STUB_HEALTHZ_CODE=503 \
+    STUB_HEALTHZ_BODY="unhealthy" \
+    STUB_METRICS_CODE=000 \
+    STUB_METRICS_RC=7 \
+    STUB_METRICS_ERR="curl: (7) Failed to connect to 127.0.0.1 port 8080" \
+    run_verify "$dir" --skip-large --skip-disabled-checks http://127.0.0.1:8080 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] loopback /healthz or /metrics check failed: /healthz=HTTP 503 (rc=0) /metrics=HTTP 000 (rc=7, err=curl: (7) Failed to connect to 127\.0\.0\.1 port 8080[[:space:]]*)$' <<< "$out"
+}
+
+test_lfs_object_download_preserves_curl_stderr() {
+  local dir="$1"
+  make_stubs "$dir"
+  local out=""
+
+  out="$(
+    STUB_GIT_LFS_POINTER=1 \
+    STUB_LFS_UPLOAD_CODE=403 \
+    STUB_LFS_BATCH_CODE=200 \
+    STUB_LFS_OBJ_CODE=206 \
+    E2E_LFS_REPO="acme/lfs-demo" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+  grep -q '^\[PASS\] lfs object download (acme/lfs-demo): HTTP 206, 16 bytes ' <<< "$out"
+
+  if out="$(
+    STUB_GIT_LFS_POINTER=1 \
+    STUB_LFS_UPLOAD_CODE=403 \
+    STUB_LFS_BATCH_CODE=200 \
+    STUB_LFS_OBJ_CODE=502 \
+    STUB_LFS_OBJ_RC=22 \
+    STUB_LFS_OBJ_ERR="curl: (22) upstream storage timeout Authorization: Bearer ghp_secret123456" \
+    E2E_LFS_REPO="acme/lfs-demo" \
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"; then
+    return 1
+  fi
+  grep -q '^\[FAIL\] lfs object download (acme/lfs-demo) failed: expected HTTP 206 or 200, got HTTP 502 (rc=22, bytes=0) curl: (22) upstream storage timeout Authorization: Bearer \[REDACTED\][[:space:]]*$' <<< "$out"
+  if grep -q 'ghp_secret123456' <<< "$out"; then
+    echo "expected credentials to be redacted in LFS error output" >&2
+    return 1
+  fi
+}
+
+test_skip_reporting_lines_and_summary() {
+  local dir="$1"
+  make_stubs "$dir"
+  local out=""
+
+  out="$(
+    run_verify "$dir" --skip-large --skip-disabled-checks https://relay.example.com 2>&1
+  )"
+  grep -q '^\[SKIP\] shallow clone (golang/example) (--skip-large)$' <<< "$out"
+  grep -q '^\[SKIP\] default-disabled feature checks (--skip-disabled-checks)$' <<< "$out"
+  grep -q '^\[SKIP\] read-only push rejection check (--skip-disabled-checks)$' <<< "$out"
+  grep -q '^\[SKIP\] private repo checks (E2E_PRIVATE_REPO unset)$' <<< "$out"
+  grep -q '^\[SKIP\] git push checks (E2E_PUSH_REPO unset)$' <<< "$out"
+  grep -q '^\[SKIP\] release asset download checks (E2E_RELEASE_URL unset)$' <<< "$out"
+  grep -q '^\[SKIP\] archive download checks (E2E_ARCHIVE_URL unset)$' <<< "$out"
+  grep -q '^\[SKIP\] git lfs checks (E2E_LFS_REPO unset)$' <<< "$out"
+  grep -q '^\[SKIP\] release metadata checks (E2E_RELEASE_METADATA_REPO unset)$' <<< "$out"
+  grep -q '^\[SKIP\] raw file download checks (E2E_RAW_URL unset)$' <<< "$out"
+  grep -q '^\[SKIP\] blocked repo policy check (E2E_BLOCKED_REPO unset)$' <<< "$out"
+  grep -q '^Summary: 6/6 passed, 0 failed, 11 skipped$' <<< "$out"
 }
 
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
@@ -1020,5 +1306,10 @@ run_test "clone 403 failures emit E2E_REPO, E2E_LARGE_REPO, and --skip-large rec
 run_test "E2E_BLOCKED_REPO verifies HTTP 403 repository not allowed and rejects invalid or mismatched responses" test_blocked_repo_policy_checks
 run_test "E2E_RELEASE_METADATA_TAG verifies slashed/%2F tags and rejects invalid or traversal inputs" test_release_metadata_tag_checks_and_validation
 run_test "loopback mode passes --noproxy '*' on curl probes while public mode omits it" test_loopback_bypasses_proxy_and_public_keeps_proxy
+run_test "HTTP PUT check enforces 405 with non-empty Allow header" test_put_method_rejection_and_allow_header
+run_test "release metadata checks ETag/304 caching and Link pagination edge cases" test_release_metadata_etag_304_and_link_edge_cases
+run_test "loopback /healthz and /metrics failures preserve HTTP status, exit code, and stderr" test_loopback_health_and_metrics_failure_diagnostics
+run_test "LFS object download failures preserve redacted curl stderr" test_lfs_object_download_preserves_curl_stderr
+run_test "skipped suites emit [SKIP] lines and are tallied in Summary" test_skip_reporting_lines_and_summary
 
 finish_tests
