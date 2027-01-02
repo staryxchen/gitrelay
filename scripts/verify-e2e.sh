@@ -553,6 +553,21 @@ http_head_status() {
   printf '%s' "$probe_code"
 }
 
+http_header_value() {
+  local file="$1"
+  local name
+  name="$(lower_ascii "$2"):"
+  [[ -f "$file" ]] || return 0
+  tr -d '\r' <"$file" 2>/dev/null | LC_ALL=C awk -v hdr="$name" '
+    tolower($1) == hdr {
+      sub(/^[^:]*:[[:space:]]*/, "")
+      sub(/[[:space:]]+$/, "")
+      print
+      exit
+    }
+  ' || true
+}
+
 check_download_disabled() {
   local kind="$1"
   local env_var="$2"
@@ -722,7 +737,7 @@ fi
 put_hdr="${tmp_dir}/put.hdr"
 put_err="${tmp_dir}/put.err"
 http_probe /dev/null "$put_err" "${relay_url}/" -X PUT -D "$put_hdr"
-put_allow="$(tr -d '\r' <"$put_hdr" 2>/dev/null | awk 'tolower($1)=="allow:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' || true)"
+put_allow="$(http_header_value "$put_hdr" "Allow")"
 if [[ "$probe_code" == "405" ]] && (( probe_rc == 0 )) && [[ -n "$put_allow" ]]; then
   pass "HTTP PUT rejected (HTTP 405, Allow: ${put_allow})"
 elif [[ "$probe_code" == "405" ]] && (( probe_rc == 0 )); then
@@ -1137,7 +1152,7 @@ if [[ -n "$release_metadata_repo" ]]; then
     dt=$(( $(now_ms) - t0 ))
     pass "release metadata GET latest (${release_metadata_repo}): HTTP 200, ${rmeta_latest_bytes} bytes (${dt}ms)"
 
-    rmeta_etag="$(tr -d '\r' <"$rmeta_latest_hdr" 2>/dev/null | awk 'tolower($1)=="etag:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' || true)"
+    rmeta_etag="$(http_header_value "$rmeta_latest_hdr" "ETag")"
     if [[ -n "$rmeta_etag" ]]; then
       rmeta_304_body="${tmp_dir}/rmeta-304.body"
       rmeta_304_err="${tmp_dir}/rmeta-304.err"
@@ -1168,7 +1183,7 @@ if [[ -n "$release_metadata_repo" ]]; then
     dt=$(( $(now_ms) - t0 ))
     pass "release metadata GET tags (${release_metadata_repo}): HTTP 200, ${rmeta_tags_bytes} bytes (${dt}ms)"
 
-    rmeta_link="$(tr -d '\r' <"$rmeta_tags_hdr" 2>/dev/null | awk 'tolower($1)=="link:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); print; exit }' || true)"
+    rmeta_link="$(http_header_value "$rmeta_tags_hdr" "Link")"
     if [[ -n "$rmeta_link" ]]; then
       if grep -qi 'rel=' <<<"$rmeta_link"; then
         pass "release metadata tags pagination (${release_metadata_repo}): Link header present"
