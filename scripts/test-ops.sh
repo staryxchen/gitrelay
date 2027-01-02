@@ -2077,6 +2077,111 @@ EOF
   [[ "$allow_count" == "1" ]]
 }
 
+test_resolve_listen_addr_rejects_malformed_quotes_and_explicit_empty() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local metrics_file="${dir}/metrics.txt"
+  local curl_stub="${dir}/stubs/curl-metrics"
+
+  cat > "$metrics_file" <<'EOF'
+gitrelay_requests_total 10
+gitrelay_active_requests 0
+gitrelay_upstream_errors_total 0
+gitrelay_uptime_seconds 60
+EOF
+  cat > "$curl_stub" <<EOF
+#!/usr/bin/env bash
+cat "${metrics_file}"
+EOF
+  chmod 0755 "$curl_stub"
+
+  # 1. Malformed quotes on LISTEN_ADDR fail closed in status and resolve_validated_listen_addr without leaking raw text
+  local envf_malformed="${dir}/malformed-listen.env"
+  cat > "$envf_malformed" <<'EOF'
+LISTEN_ADDR="127.0.0.1:19999_secret_listen
+EOF
+
+  local status_out=""
+  local status_rc=0
+  if status_out="$(CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf_malformed" --bin "$bin" --skip-caddy-check)"; then
+    status_rc=0
+  else
+    status_rc=$?
+  fi
+  [[ "$status_rc" -ne 0 ]]
+  grep -q "^\[WARN\] env: ${envf_malformed}:1: LISTEN_ADDR: unterminated double-quoted value$" <<< "$status_out"
+  grep -q '^\[FAIL\] LISTEN_ADDR is not a valid loopback host:port: (invalid: unterminated double-quoted value)$' <<< "$status_out"
+  grep -q '^\[FAIL\] gitrelay healthcheck: skipped due to invalid LISTEN_ADDR$' <<< "$status_out"
+  if grep -q '19999_secret_listen' <<< "$status_out"; then
+    echo "raw malformed LISTEN_ADDR leaked in status output: ${status_out}" >&2
+    return 1
+  fi
+
+  local feat_err=""
+  local feat_rc=0
+  if feat_err="$(run_ops "$dir" feature enable --env-file "$envf_malformed" --bin "$bin" raw-download 2>&1)"; then
+    feat_rc=0
+  else
+    feat_rc=$?
+  fi
+  [[ "$feat_rc" -ne 0 ]]
+  grep -q '^error: LISTEN_ADDR is not a valid loopback host:port: (invalid: unterminated double-quoted value)$' <<< "$feat_err"
+  if grep -q '19999_secret_listen' <<< "$feat_err"; then
+    echo "raw malformed LISTEN_ADDR leaked in feature enable output: ${feat_err}" >&2
+    return 1
+  fi
+
+  # 2. A later malformed LISTEN_ADDR line overrides an earlier valid LISTEN_ADDR line and fails closed
+  local envf_override="${dir}/override-malformed-listen.env"
+  cat > "$envf_override" <<'EOF'
+LISTEN_ADDR=127.0.0.1:18080
+LISTEN_ADDR="127.0.0.1:19999_secret_override
+EOF
+
+  status_out=""
+  status_rc=0
+  if status_out="$(CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf_override" --bin "$bin" --skip-caddy-check)"; then
+    status_rc=0
+  else
+    status_rc=$?
+  fi
+  [[ "$status_rc" -ne 0 ]]
+  grep -q '^\[FAIL\] LISTEN_ADDR is not a valid loopback host:port: (invalid: unterminated double-quoted value)$' <<< "$status_out"
+  if grep -q '19999_secret_override' <<< "$status_out"; then
+    echo "raw malformed override LISTEN_ADDR leaked in status output: ${status_out}" >&2
+    return 1
+  fi
+
+  # 3. Explicit empty LISTEN_ADDR= and LISTEN_ADDR="" fail closed instead of falling back to 127.0.0.1:8080
+  local empty_case envf_empty
+  for empty_case in 'LISTEN_ADDR=' 'LISTEN_ADDR=""'; do
+    envf_empty="${dir}/empty-listen.env"
+    printf '%s\n' "$empty_case" > "$envf_empty"
+
+    status_out=""
+    status_rc=0
+    if status_out="$(CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf_empty" --bin "$bin" --skip-caddy-check)"; then
+      status_rc=0
+    else
+      status_rc=$?
+    fi
+    [[ "$status_rc" -ne 0 ]]
+    grep -q '^\[FAIL\] LISTEN_ADDR is not a valid loopback host:port: (empty)$' <<< "$status_out"
+    grep -q '^\[FAIL\] gitrelay healthcheck: skipped due to invalid LISTEN_ADDR$' <<< "$status_out"
+
+    feat_err=""
+    feat_rc=0
+    if feat_err="$(run_ops "$dir" feature enable --env-file "$envf_empty" --bin "$bin" raw-download 2>&1)"; then
+      feat_rc=0
+    else
+      feat_rc=$?
+    fi
+    [[ "$feat_rc" -ne 0 ]]
+    grep -q '^error: LISTEN_ADDR is not a valid loopback host:port: (empty)$' <<< "$feat_err"
+  done
+}
+
 test_version_and_rollback_restart_errors() {
   local dir="$1"
   setup_stub_env "$dir" "v0.1.0" "pass"
@@ -4559,6 +4664,7 @@ run_test "feature env update handles spaced assignments and CRLF lines via AWK_E
 run_test "env parser handles spaced assignments, quotes, escapes, and leading UTF-8 BOM" test_env_parser_spaced_assignments_quotes_escapes_and_bom
 run_test "env parser ignores export prefix and emits warnings without leaking raw values" test_env_parser_warns_and_ignores_export_prefix_without_leaking_values
 run_test "env parser flags malformed quotes and warns without leaking raw values" test_env_parser_malformed_quotes_warn_without_leaking_values
+run_test "resolve_listen_addr fails closed on malformed quotes and explicit empty LISTEN_ADDR" test_resolve_listen_addr_rejects_malformed_quotes_and_explicit_empty
 run_test "version helper strips CR/extra lines and rollback preserves restart error message" test_version_and_rollback_restart_errors
 run_test "upgrade and rollback honor FLOCK_BIN and handle lock timeout" test_upgrade_and_rollback_lock_timeout
 run_test "upgrade skips backup overwrite and restart when already at target version" test_upgrade_same_version_idempotent_preserves_backup

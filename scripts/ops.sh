@@ -199,7 +199,7 @@ readonly AWK_ENV_HELPERS='
   }
   function strip_env_line_prefix(raw_line, line_num,    line) {
     line = raw_line
-    if (line_num == 1) {
+    if (line_num <= 1) {
       sub(/^\357\273\277/, "", line)
     }
     sub(/\r$/, "", line)
@@ -271,7 +271,7 @@ readonly AWK_ENV_HELPERS='
     out["key"] = ""
     out["val"] = ""
     out["err"] = ""
-    line = strip_env_line_prefix(raw_line, NR)
+    line = strip_env_line_prefix(raw_line, FNR)
     if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") return 0
     eq = index(line, "=")
     if (eq <= 1) return 0
@@ -289,7 +289,7 @@ readonly AWK_ENV_HELPERS='
     return 1
   }
   function detect_export_known_key(raw_line,    line, rest, eq, key) {
-    line = strip_env_line_prefix(raw_line, NR)
+    line = strip_env_line_prefix(raw_line, FNR)
     if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") return ""
     if (line !~ /^export[ \t]+/) return ""
     rest = line
@@ -955,15 +955,29 @@ resolve_listen_addr() {
     return 0
   fi
   LC_ALL=C awk "${AWK_ENV_HELPERS}"'
-    BEGIN { val = "" }
+    BEGIN { seen = 0; val = ""; err = "" }
     {
-      if (parse_env_kv($0, kv) == 1 && kv["key"] == "LISTEN_ADDR") {
+      rc = parse_env_kv($0, kv)
+      if (rc == 0 || kv["key"] != "LISTEN_ADDR") next
+      seen = 1
+      if (rc == 1) {
         val = kv["val"]
+        err = ""
+      } else {
+        val = ""
+        err = kv["err"]
       }
     }
     END {
-      if (val == "") val = "127.0.0.1:8080"
-      printf "%s", val
+      if (!seen) {
+        printf "%s", "127.0.0.1:8080"
+      } else if (err != "") {
+        printf "(invalid: %s)", err
+      } else if (val == "") {
+        printf "%s", "(empty)"
+      } else {
+        printf "%s", val
+      }
     }
   ' "$ENV_FILE"
 }
