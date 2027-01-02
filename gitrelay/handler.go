@@ -22,11 +22,14 @@ import (
 )
 
 const (
-	copyBufSize          = 32 << 10
-	gitFlushInterval     = 50 * time.Millisecond
-	lfsBatchReadTimeout  = 10 * time.Second
-	gitBodyReadTimeout   = 10 * time.Second
-	maxLFSBatchReadSlots = 16
+	copyBufSize               = 32 << 10
+	gitFlushInterval          = 50 * time.Millisecond
+	lfsBatchReadTimeout       = 10 * time.Second
+	gitBodyReadTimeout        = 10 * time.Second
+	gitUploadPackMaxDuration  = 5 * time.Minute
+	gitReceivePackMaxDuration = 15 * time.Minute
+	gitBodyMinBytesPerSec     = 1024
+	maxLFSBatchReadSlots      = 16
 )
 
 var copyBufPool = sync.Pool{
@@ -37,11 +40,14 @@ var copyBufPool = sync.Pool{
 }
 
 type handlerOptions struct {
-	Client              *http.Client
-	Logger              *slog.Logger
-	Now                 func() time.Time
-	LFSBatchReadTimeout time.Duration
-	GitBodyReadTimeout  time.Duration
+	Client                    *http.Client
+	Logger                    *slog.Logger
+	Now                       func() time.Time
+	LFSBatchReadTimeout       time.Duration
+	GitBodyReadTimeout        time.Duration
+	GitUploadPackMaxDuration  time.Duration
+	GitReceivePackMaxDuration time.Duration
+	GitBodyMinBytesPerSec     int64
 }
 
 type counters struct {
@@ -66,20 +72,23 @@ type counters struct {
 }
 
 type handler struct {
-	cfg                 config
-	client              *http.Client
-	log                 *slog.Logger
-	now                 func() time.Time
-	lfsBatchReadTimeout time.Duration
-	gitBodyReadTimeout  time.Duration
-	landingBody         string
-	started             time.Time
-	slots               chan struct{}
-	lfsReadSlots        chan struct{}
-	stats               counters
-	mu                  sync.Mutex
-	tokens              float64
-	last                time.Time
+	cfg                       config
+	client                    *http.Client
+	log                       *slog.Logger
+	now                       func() time.Time
+	lfsBatchReadTimeout       time.Duration
+	gitBodyReadTimeout        time.Duration
+	gitUploadPackMaxDuration  time.Duration
+	gitReceivePackMaxDuration time.Duration
+	gitBodyMinBytesPerSec     int64
+	landingBody               string
+	started                   time.Time
+	slots                     chan struct{}
+	lfsReadSlots              chan struct{}
+	stats                     counters
+	mu                        sync.Mutex
+	tokens                    float64
+	last                      time.Time
 }
 
 func newHandler(cfg config, opts handlerOptions) *handler {
@@ -99,21 +108,43 @@ func newHandler(cfg config, opts handlerOptions) *handler {
 	if gitReadTimeout <= 0 {
 		gitReadTimeout = gitBodyReadTimeout
 	}
+	uploadPackMaxDuration := opts.GitUploadPackMaxDuration
+	if uploadPackMaxDuration <= 0 {
+		uploadPackMaxDuration = gitUploadPackMaxDuration
+	}
+	receivePackMaxDuration := opts.GitReceivePackMaxDuration
+	if receivePackMaxDuration <= 0 {
+		receivePackMaxDuration = gitReceivePackMaxDuration
+	}
+	minBytesPerSec := opts.GitBodyMinBytesPerSec
+	if minBytesPerSec <= 0 {
+		minBytesPerSec = gitBodyMinBytesPerSec
+	}
 	started := nowFn()
 	return &handler{
-		cfg:                 cfg,
-		client:              opts.Client,
-		log:                 log,
-		now:                 nowFn,
-		lfsBatchReadTimeout: readTimeout,
-		gitBodyReadTimeout:  gitReadTimeout,
-		landingBody:         renderLandingPage(cfg),
-		started:             started,
-		slots:               make(chan struct{}, cfg.Concurrency),
-		lfsReadSlots:        make(chan struct{}, min(cfg.Concurrency, maxLFSBatchReadSlots)),
-		tokens:              float64(cfg.Burst),
-		last:                started,
+		cfg:                       cfg,
+		client:                    opts.Client,
+		log:                       log,
+		now:                       nowFn,
+		lfsBatchReadTimeout:       readTimeout,
+		gitBodyReadTimeout:        gitReadTimeout,
+		gitUploadPackMaxDuration:  uploadPackMaxDuration,
+		gitReceivePackMaxDuration: receivePackMaxDuration,
+		gitBodyMinBytesPerSec:     minBytesPerSec,
+		landingBody:               renderLandingPage(cfg),
+		started:                   started,
+		slots:                     make(chan struct{}, cfg.Concurrency),
+		lfsReadSlots:              make(chan struct{}, min(cfg.Concurrency, maxLFSBatchReadSlots)),
+		tokens:                    float64(cfg.Burst),
+		last:                      started,
 	}
+}
+
+func (h *handler) gitBodyMaxDuration(action gitAction) time.Duration {
+	if action == actionReceivePack {
+		return h.gitReceivePackMaxDuration
+	}
+	return h.gitUploadPackMaxDuration
 }
 
 func (h *handler) allow() bool {
@@ -167,18 +198,43 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 type idleTimeoutReader struct {
-	r           io.Reader
-	rc          *http.ResponseController
-	timeout     time.Duration
-	now         func() time.Time
-	deadlineSet atomic.Bool
-	timedOut    atomic.Bool
-	unsupported atomic.Bool
+	r              io.Reader
+	rc             *http.ResponseController
+	timeout        time.Duration
+	maxDuration    time.Duration
+	minBytesPerSec int64
+	now            func() time.Time
+	started        time.Time
+	hardDeadline   time.Time
+	windowStart    time.Time
+	windowBytes    int64
+	deadlineSet    atomic.Bool
+	timedOut       atomic.Bool
+	unsupported    atomic.Bool
 }
 
 func (r *idleTimeoutReader) Read(p []byte) (int, error) {
-	if r.timeout > 0 && !r.unsupported.Load() {
-		if err := r.rc.SetReadDeadline(r.now().Add(r.timeout)); err == nil {
+	now := r.now()
+	if r.started.IsZero() {
+		r.started = now
+		r.windowStart = now
+		if r.maxDuration > 0 {
+			r.hardDeadline = now.Add(r.maxDuration)
+		}
+	}
+	if !r.hardDeadline.IsZero() && !now.Before(r.hardDeadline) {
+		r.timedOut.Store(true)
+		return 0, os.ErrDeadlineExceeded
+	}
+	var deadline time.Time
+	if r.timeout > 0 {
+		deadline = now.Add(r.timeout)
+	}
+	if !r.hardDeadline.IsZero() && (deadline.IsZero() || r.hardDeadline.Before(deadline)) {
+		deadline = r.hardDeadline
+	}
+	if !deadline.IsZero() && !r.unsupported.Load() {
+		if err := r.rc.SetReadDeadline(deadline); err == nil {
 			r.deadlineSet.Store(true)
 		} else if errors.Is(err, http.ErrNotSupported) {
 			r.unsupported.Store(true)
@@ -191,8 +247,28 @@ func (r *idleTimeoutReader) Read(p []byte) (int, error) {
 		} else if isReadTimeoutError(err) {
 			r.timedOut.Store(true)
 		}
+		return n, err
 	}
-	return n, err
+	now = r.now()
+	if !r.hardDeadline.IsZero() && !now.Before(r.hardDeadline) {
+		r.timedOut.Store(true)
+		return 0, os.ErrDeadlineExceeded
+	}
+	if r.minBytesPerSec > 0 && r.timeout > 0 {
+		r.windowBytes += int64(n)
+		if now.Sub(r.started) >= 2*r.timeout {
+			windowElapsed := now.Sub(r.windowStart)
+			if windowElapsed >= r.timeout {
+				if float64(r.windowBytes) < float64(r.minBytesPerSec)*windowElapsed.Seconds() {
+					r.timedOut.Store(true)
+					return 0, os.ErrDeadlineExceeded
+				}
+				r.windowStart = now
+				r.windowBytes = 0
+			}
+		}
+	}
+	return n, nil
 }
 
 func (r *idleTimeoutReader) clear() {
@@ -551,10 +627,12 @@ func (h *handler) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			return
 		}
 		bodyDeadline = &idleTimeoutReader{
-			r:       http.MaxBytesReader(w, r.Body, limit),
-			rc:      http.NewResponseController(w),
-			timeout: h.gitBodyReadTimeout,
-			now:     h.now,
+			r:              http.MaxBytesReader(w, r.Body, limit),
+			rc:             http.NewResponseController(w),
+			timeout:        h.gitBodyReadTimeout,
+			maxDuration:    h.gitBodyMaxDuration(target.Action),
+			minBytesPerSec: h.gitBodyMinBytesPerSec,
+			now:            h.now,
 		}
 		defer bodyDeadline.clear()
 		reqCounter = &countingReader{r: bodyDeadline}

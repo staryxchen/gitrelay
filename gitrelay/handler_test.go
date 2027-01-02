@@ -4562,6 +4562,340 @@ func TestGitBodyClearsReadDeadlineForKeepAliveReuse(t *testing.T) {
 	sendAndCheck(2)
 }
 
+func TestGitSlowDripBodyTimeoutReleasesSlots(t *testing.T) {
+	cases := []struct {
+		name         string
+		path         string
+		contentType  string
+		enablePush   bool
+		metricName   string
+		initialBurst int
+	}{
+		{
+			name:        "upload_pack",
+			path:        "/https://github.com/o/r.git/git-upload-pack",
+			contentType: "application/x-git-upload-pack-request",
+			metricName:  "gitrelay_upload_pack_total",
+		},
+		{
+			name:        "receive_pack",
+			path:        "/https://github.com/o/r.git/git-receive-pack",
+			contentType: "application/x-git-receive-pack-request",
+			enablePush:  true,
+			metricName:  "gitrelay_receive_pack_total",
+		},
+		{
+			name:         "upload_pack_burst_then_slow_drip",
+			path:         "/https://github.com/o/r.git/git-upload-pack",
+			contentType:  "application/x-git-upload-pack-request",
+			metricName:   "gitrelay_upload_pack_total",
+			initialBurst: 4 << 10,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+				_, _ = io.WriteString(w, "0000")
+			})
+
+			logger, logs := newTestLogger()
+			cfg := testConfig()
+			cfg.Concurrency = 2
+			cfg.Burst = 20
+			cfg.GitRequestBytes = 64 << 10
+			cfg.GitPushBytes = 64 << 10
+			if tc.enablePush {
+				cfg.EnablePush = true
+				cfg.AuthPassthrough = true
+			}
+			h := newHandler(cfg, handlerOptions{
+				Client:             client,
+				Logger:             logger,
+				GitBodyReadTimeout: 200 * time.Millisecond,
+			})
+
+			srv := httptest.NewServer(h)
+			t.Cleanup(srv.Close)
+
+			headers := fmt.Sprintf(
+				"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n",
+				tc.path,
+				srv.Listener.Addr().String(),
+				tc.contentType,
+			)
+
+			conns := make([]net.Conn, cfg.Concurrency)
+			stopDrip := make(chan struct{})
+			var wg sync.WaitGroup
+			t.Cleanup(func() {
+				select {
+				case <-stopDrip:
+				default:
+					close(stopDrip)
+				}
+				wg.Wait()
+			})
+
+			for i := range conns {
+				conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+				if err != nil {
+					t.Fatalf("dial slow-drip conn %d: %v", i, err)
+				}
+				conns[i] = conn
+				t.Cleanup(func() { _ = conn.Close() })
+				if _, err := io.WriteString(conn, headers); err != nil {
+					t.Fatalf("write headers on conn %d: %v", i, err)
+				}
+				if tc.initialBurst > 0 {
+					burst := fmt.Sprintf("%x\r\n%s\r\n", tc.initialBurst, strings.Repeat("a", tc.initialBurst))
+					if _, err := io.WriteString(conn, burst); err != nil {
+						t.Fatalf("write initial burst on conn %d: %v", i, err)
+					}
+				}
+				wg.Add(1)
+				go func(c net.Conn) {
+					defer wg.Done()
+					ticker := time.NewTicker(80 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						if _, err := io.WriteString(c, "1\r\na\r\n"); err != nil {
+							return
+						}
+						select {
+						case <-stopDrip:
+							return
+						case <-ticker.C:
+						}
+					}
+				}(conn)
+			}
+
+			for i, conn := range conns {
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatalf("read timeout response on conn %d: %v", i, err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusRequestTimeout {
+					t.Fatalf("conn %d status=%d body=%q, want 408", i, resp.StatusCode, string(body))
+				}
+				if !resp.Close {
+					t.Fatalf("conn %d resp.Close=false, want true (Connection: close)", i)
+				}
+				if !strings.Contains(string(body), "git request body read timed out") {
+					t.Fatalf("conn %d unexpected body: %q", i, string(body))
+				}
+			}
+			close(stopDrip)
+			wg.Wait()
+
+			// After all slow-drip connections time out, slots must be released so a legitimate info/refs succeeds.
+			validResp, err := srv.Client().Get(srv.URL + infoRefsPath)
+			if err != nil {
+				t.Fatalf("GET info/refs after slow-drip timeout: %v", err)
+			}
+			validBody, _ := io.ReadAll(validResp.Body)
+			_ = validResp.Body.Close()
+			if validResp.StatusCode != http.StatusOK || string(validBody) != "0000" {
+				t.Fatalf("GET info/refs after slow-drip timeout: status=%d body=%q, want 200 \"0000\"", validResp.StatusCode, string(validBody))
+			}
+
+			metricsResp, err := srv.Client().Get(srv.URL + "/metrics")
+			if err != nil {
+				t.Fatalf("GET /metrics: %v", err)
+			}
+			metricsBody, _ := io.ReadAll(metricsResp.Body)
+			_ = metricsResp.Body.Close()
+			for _, want := range []string{
+				"gitrelay_active_requests 0\n",
+				"gitrelay_upstream_errors_total 0\n",
+				fmt.Sprintf("%s %d\n", tc.metricName, cfg.Concurrency),
+			} {
+				if !strings.Contains(string(metricsBody), want) {
+					t.Fatalf("metrics missing %q:\n%s", want, string(metricsBody))
+				}
+			}
+
+			srv.Close()
+			if !strings.Contains(logs.String(), `"error_kind":"request_timeout"`) {
+				t.Fatalf("logs missing error_kind=request_timeout:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+func TestGitBodyMaxDurationTimeoutReleasesSlots(t *testing.T) {
+	cases := []struct {
+		name        string
+		path        string
+		contentType string
+		enablePush  bool
+		metricName  string
+	}{
+		{
+			name:        "upload_pack",
+			path:        "/https://github.com/o/r.git/git-upload-pack",
+			contentType: "application/x-git-upload-pack-request",
+			metricName:  "gitrelay_upload_pack_total",
+		},
+		{
+			name:        "receive_pack",
+			path:        "/https://github.com/o/r.git/git-receive-pack",
+			contentType: "application/x-git-receive-pack-request",
+			enablePush:  true,
+			metricName:  "gitrelay_receive_pack_total",
+		},
+	}
+
+	chunkPayload := strings.Repeat("b", 512)
+	chunkWire := fmt.Sprintf("%x\r\n%s\r\n", len(chunkPayload), chunkPayload)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := localUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+				_, _ = io.WriteString(w, "0000")
+			})
+
+			logger, logs := newTestLogger()
+			cfg := testConfig()
+			cfg.Concurrency = 2
+			cfg.Burst = 20
+			cfg.GitRequestBytes = 64 << 10
+			cfg.GitPushBytes = 64 << 10
+			if tc.enablePush {
+				cfg.EnablePush = true
+				cfg.AuthPassthrough = true
+			}
+			h := newHandler(cfg, handlerOptions{
+				Client:                    client,
+				Logger:                    logger,
+				GitBodyReadTimeout:        200 * time.Millisecond,
+				GitUploadPackMaxDuration:  250 * time.Millisecond,
+				GitReceivePackMaxDuration: 250 * time.Millisecond,
+			})
+
+			srv := httptest.NewServer(h)
+			t.Cleanup(srv.Close)
+
+			headers := fmt.Sprintf(
+				"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n",
+				tc.path,
+				srv.Listener.Addr().String(),
+				tc.contentType,
+			)
+
+			conns := make([]net.Conn, cfg.Concurrency)
+			stopStream := make(chan struct{})
+			var wg sync.WaitGroup
+			t.Cleanup(func() {
+				select {
+				case <-stopStream:
+				default:
+					close(stopStream)
+				}
+				wg.Wait()
+			})
+
+			for i := range conns {
+				conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 2*time.Second)
+				if err != nil {
+					t.Fatalf("dial conn %d: %v", i, err)
+				}
+				conns[i] = conn
+				t.Cleanup(func() { _ = conn.Close() })
+				if _, err := io.WriteString(conn, headers); err != nil {
+					t.Fatalf("write headers on conn %d: %v", i, err)
+				}
+				wg.Add(1)
+				go func(c net.Conn) {
+					defer wg.Done()
+					// 512 bytes every 60ms (~8.5 KiB/s) stays well above the 1 KiB/s throughput floor
+					// and below the 200ms idle timeout, so only the 250ms total duration cap triggers.
+					ticker := time.NewTicker(60 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						if _, err := io.WriteString(c, chunkWire); err != nil {
+							return
+						}
+						select {
+						case <-stopStream:
+							return
+						case <-ticker.C:
+						}
+					}
+				}(conn)
+			}
+
+			for i, conn := range conns {
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatalf("read timeout response on conn %d: %v", i, err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusRequestTimeout {
+					t.Fatalf("conn %d status=%d body=%q, want 408", i, resp.StatusCode, string(body))
+				}
+				if !resp.Close {
+					t.Fatalf("conn %d resp.Close=false, want true (Connection: close)", i)
+				}
+				if !strings.Contains(string(body), "git request body read timed out") {
+					t.Fatalf("conn %d unexpected body: %q", i, string(body))
+				}
+			}
+			close(stopStream)
+			wg.Wait()
+
+			validResp, err := srv.Client().Get(srv.URL + infoRefsPath)
+			if err != nil {
+				t.Fatalf("GET info/refs after max-duration timeout: %v", err)
+			}
+			validBody, _ := io.ReadAll(validResp.Body)
+			_ = validResp.Body.Close()
+			if validResp.StatusCode != http.StatusOK || string(validBody) != "0000" {
+				t.Fatalf("GET info/refs after max-duration timeout: status=%d body=%q, want 200 \"0000\"", validResp.StatusCode, string(validBody))
+			}
+
+			metricsResp, err := srv.Client().Get(srv.URL + "/metrics")
+			if err != nil {
+				t.Fatalf("GET /metrics: %v", err)
+			}
+			metricsBody, _ := io.ReadAll(metricsResp.Body)
+			_ = metricsResp.Body.Close()
+			for _, want := range []string{
+				"gitrelay_active_requests 0\n",
+				"gitrelay_upstream_errors_total 0\n",
+				fmt.Sprintf("%s %d\n", tc.metricName, cfg.Concurrency),
+			} {
+				if !strings.Contains(string(metricsBody), want) {
+					t.Fatalf("metrics missing %q:\n%s", want, string(metricsBody))
+				}
+			}
+
+			srv.Close()
+			if !strings.Contains(logs.String(), `"error_kind":"request_timeout"`) {
+				t.Fatalf("logs missing error_kind=request_timeout:\n%s", logs.String())
+			}
+		})
+	}
+}
+
 func mustRepoPolicy(t *testing.T, allowed, blocked string) repoPolicy {
 	t.Helper()
 	ao, ar, err := parseRepoRules("ALLOWED_REPOS", allowed)
