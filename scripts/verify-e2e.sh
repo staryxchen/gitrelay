@@ -27,7 +27,7 @@ Environment overrides:
   E2E_PUSH_REPO              Optional writable GitHub OWNER/REPO (must differ from E2E_REPO) for ephemeral branch push/fetch/delete
   E2E_RELEASE_URL            Optional public GitHub Release asset URL (https://github.com/OWNER/REPO/releases/...) for HEAD and Range checks
   E2E_ARCHIVE_URL            Optional public GitHub Archive URL (https://github.com/OWNER/REPO/archive/...[.tar.gz|.zip]) for HEAD and GET checks
-  E2E_RAW_URL                Optional public GitHub Raw file URL (https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH) for HEAD and GET checks
+  E2E_RAW_URL                Optional public GitHub Raw file URL (https://raw.githubusercontent.com/OWNER/REPO/REF/PATH, https://github.com/OWNER/REPO/raw/REF/PATH, or https://github.com/OWNER/REPO/blob/REF/PATH) for HEAD and GET checks
   E2E_LFS_REPO               Optional public GitHub OWNER/REPO with Git LFS objects for upload 403 rejection and read-only download checks
   E2E_RELEASE_METADATA_REPO  Optional public GitHub OWNER/REPO for read-only api.github.com release/tag metadata checks
   E2E_RELEASE_METADATA_TAG   Optional release tag (slashed or %2F-encoded) for /releases/tags/<tag> check (requires E2E_RELEASE_METADATA_REPO)
@@ -219,12 +219,13 @@ validate_raw_url() {
   local var_name="$1" value="$2"
   local LC_ALL=C
   local prefix="" tail="" base_segs=0
+  local expected="https://raw.githubusercontent.com/OWNER/REPO/REF/PATH, https://github.com/OWNER/REPO/raw/REF/PATH, or https://github.com/OWNER/REPO/blob/REF/PATH"
 
   if [[ "$value" == https://raw.githubusercontent.com/* ]]; then
     local raw_re="^https://raw\\.githubusercontent\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}/${github_url_seg}(/${github_url_seg})+\$"
     local bad_pct_re='%([01][0-9A-Fa-f]|7[Ff]|2[Ff5]|5[Cc])'
     if [[ ! "$value" =~ $raw_re ]] || [[ "$value" =~ $bad_pct_re ]]; then
-      echo "error: ${var_name} must be a public https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH URL without query" >&2
+      echo "error: ${var_name} must be a public ${expected} URL without query" >&2
       exit 1
     fi
     local rest="${value#https://raw.githubusercontent.com/}"
@@ -233,25 +234,42 @@ validate_raw_url() {
     local raw_repo="${rest%%/*}"
     tail="${rest#*/}"
     if [[ "$raw_repo" == *.git || "$raw_repo" == "." || "$raw_repo" == ".." ]]; then
-      echo "error: ${var_name} must be a public https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH URL without query" >&2
+      echo "error: ${var_name} must be a public ${expected} URL without query" >&2
       exit 1
     fi
     prefix="/${owner}/${raw_repo}"
     base_segs=2
   elif [[ "$value" == https://github.com/* ]]; then
-    validate_github_download_url "$var_name" "$value" "raw" \
-      "${github_url_seg}(/${github_url_seg})+" \
-      "https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH"
     local rest="${value#https://github.com/}"
     local owner="${rest%%/*}"
+    if [[ "$rest" != */* ]]; then
+      echo "error: ${var_name} must be a public ${expected} URL without query" >&2
+      exit 1
+    fi
     rest="${rest#*/}"
     local raw_repo="${rest%%/*}"
+    if [[ "$rest" != */* ]]; then
+      echo "error: ${var_name} must be a public ${expected} URL without query" >&2
+      exit 1
+    fi
     rest="${rest#*/}"
+    local kind="${rest%%/*}"
+    if [[ "$kind" != "raw" && "$kind" != "blob" ]] || [[ "$rest" != */* ]]; then
+      echo "error: ${var_name} must be a public ${expected} URL without query" >&2
+      exit 1
+    fi
     tail="${rest#*/}"
-    prefix="/${owner}/${raw_repo}/raw"
+    validate_github_download_url "$var_name" "$value" "$kind" \
+      "${github_url_seg}(/${github_url_seg})+" \
+      "$expected"
+    if [[ "$kind" == "blob" ]]; then
+      prefix="/${owner}/${raw_repo}"
+    else
+      prefix="/${owner}/${raw_repo}/raw"
+    fi
     base_segs=3
   else
-    echo "error: ${var_name} must be a public https://raw.githubusercontent.com/OWNER/REPO/REF/PATH or https://github.com/OWNER/REPO/raw/REF/PATH URL without query" >&2
+    echo "error: ${var_name} must be a public ${expected} URL without query" >&2
     exit 1
   fi
 

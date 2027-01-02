@@ -411,7 +411,7 @@ curl -fsS https://relay.example.com/
 | `ENABLE_PUSH` | `false` | 布尔值，规则同上。为 `true` 时要求同时 `ENABLE_AUTH_PASSTHROUGH=true` 否则拒绝启动，打开后放行 `git-receive-pack` |
 | `ENABLE_RELEASE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Release 资产流式下载（`GET`/`HEAD`，最多 2 跳白名单域名重定向，零凭据透传） |
 | `ENABLE_ARCHIVE_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Archive 源码包流式下载（`GET`/`HEAD`，`.tar.gz`/`.zip`，最多 2 跳至 `codeload.github.com`，零凭据透传） |
-| `ENABLE_RAW_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Raw 文件流式下载（`GET`/`HEAD`，`raw.githubusercontent.com` 与 `github.com/.../raw/...`，空查询参数，最多 2 跳隔离跟随，零凭据透传） |
+| `ENABLE_RAW_DOWNLOAD` | `false` | 布尔值，规则同上。开启后放行公开 GitHub Raw 文件流式下载（`GET`/`HEAD`，`raw.githubusercontent.com`、`github.com/.../raw/...` 与直接改写至 `raw.githubusercontent.com` 的 `github.com/.../blob/...`，空查询参数，最多 2 跳隔离跟随，零凭据透传） |
 | `ENABLE_LFS` | `false` | 布尔值，规则同上。开启后放行只读 Git LFS 代理（`POST /info/lfs/objects/batch` 仅放行 `operation: "download"` 并改写 `href` 至中继，无条件对 `upload` 返回 `403`；流式代理白名单对象存储 `GET` 下载，对象存储跳零凭据透传；公开仓库无需开启 `ENABLE_AUTH_PASSTHROUGH`） |
 | `ENABLE_RELEASE_METADATA` | `false` | 布尔值，规则同上。开启后放行公开只读 `api.github.com` 5 个 Release/Tag 元数据端点（`GET`/`HEAD`，`4 MiB` 流式上限，除无 `Location` 的 `304` 外拒绝全部 `3xx`，零凭据透传，不改写上游 `401`） |
 | `ENABLE_LANDING_PAGE` | `true` | 布尔值，规则同上。开启后在 `GET /`（空查询字符串且无请求体）返回预渲染的 `text/plain; charset=utf-8` 能力与路由说明页，受令牌桶限流保护但不占用上游并发槽 `MAX_CONCURRENT`；关闭后 `GET /` 恢复返回 `400 invalid upstream URL` |
