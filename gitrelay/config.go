@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -26,6 +27,27 @@ func (p repoPolicy) hasAllowlist() bool {
 
 func (p repoPolicy) hasBlocklist() bool {
 	return len(p.blockedOwners) > 0 || len(p.blockedRepos) > 0
+}
+
+func (p repoPolicy) allowlistSHA256() string {
+	return repoRulesSHA256(p.allowedOwners, p.allowedRepos)
+}
+
+func (p repoPolicy) blocklistSHA256() string {
+	return repoRulesSHA256(p.blockedOwners, p.blockedRepos)
+}
+
+func repoRulesSHA256(owners, repos map[string]struct{}) string {
+	rules := make([]string, 0, len(owners)+len(repos))
+	for owner := range owners {
+		rules = append(rules, owner+"/*")
+	}
+	for repo := range repos {
+		rules = append(rules, repo)
+	}
+	slices.Sort(rules)
+	sum := sha256.Sum256([]byte(strings.Join(rules, ",")))
+	return fmt.Sprintf("%x", sum)
 }
 
 type shadowedRepoRule struct {
