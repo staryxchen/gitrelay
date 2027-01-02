@@ -64,6 +64,7 @@ usage:
   ops.sh allow-add [--caddyfile PATH] [--site DOMAIN] [--restart] <IP_OR_CIDR>
   ops.sh allow-remove [--caddyfile PATH] [--site DOMAIN] [--restart] <IP_OR_CIDR>
   ops.sh status [--caddyfile PATH] [--site DOMAIN] [--env-file PATH] [--bin PATH] [--lines N] [--skip-caddy-check]
+  ops.sh check-config [--env-file PATH] [--bin PATH]
   ops.sh upgrade [--bin PATH] [--env-file PATH] [--base-url URL] [--no-rollback] [--with-ops] [--ops-path PATH] [--templates-dir DIR] <VERSION>
   ops.sh rollback [--bin PATH] [--env-file PATH]
   ops.sh feature list [--env-file PATH] [--skip-caddy-check]
@@ -1252,6 +1253,99 @@ run_gitrelay_healthcheck() {
   return "$rc"
 }
 
+CHECK_CONFIG_OUT=""
+CHECK_CONFIG_ERR=""
+
+run_gitrelay_check_config() {
+  local bin_path="$1"
+  local env_file="${2:-}"
+  local require_env_file="${3:-false}"
+
+  CHECK_CONFIG_OUT=""
+  CHECK_CONFIG_ERR=""
+
+  if [[ ! -x "$bin_path" ]]; then
+    CHECK_CONFIG_ERR="gitrelay binary not found or not executable: ${bin_path}"
+    return 1
+  fi
+
+  if [[ -n "$env_file" ]]; then
+    if [[ ! -e "$env_file" ]]; then
+      if [[ "$require_env_file" == true ]]; then
+        CHECK_CONFIG_ERR="env file not found: ${env_file}"
+        return 1
+      fi
+    elif [[ ! -r "$env_file" ]]; then
+      CHECK_CONFIG_ERR="env file not readable: ${env_file}"
+      return 1
+    elif [[ ! -f "$env_file" ]]; then
+      CHECK_CONFIG_ERR="env file is not a regular file: ${env_file}"
+      return 1
+    fi
+  fi
+
+  local out_tmp err_tmp
+  out_tmp="$(mktemp)" || return 1
+  err_tmp="$(mktemp)" || { rm -f "$out_tmp"; return 1; }
+
+  local clean_path="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+  local rc=0
+
+  if [[ -n "$env_file" && -f "$env_file" ]]; then
+    env -i "PATH=${clean_path}" "$bin_path" check-config --env-file "$env_file" >"$out_tmp" 2>"$err_tmp" || rc=$?
+    if (( rc == 2 )); then
+      local env_args=()
+      local kv_entry=""
+      while IFS= read -r -d '' kv_entry; do
+        env_args+=("$kv_entry")
+      done < <(LC_ALL=C awk "${AWK_ENV_HELPERS}"'
+        {
+          if (parse_env_kv($0, kv)) {
+            key = kv["key"]
+            if (key != "PATH" && key ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+              printf "%s=%s%c", key, kv["val"], 0
+            }
+          }
+        }
+      ' "$env_file")
+      rc=0
+      env -i "PATH=${clean_path}" ${env_args[@]+"${env_args[@]}"} "$bin_path" check-config >"$out_tmp" 2>"$err_tmp" || rc=$?
+    fi
+  else
+    env -i "PATH=${clean_path}" "$bin_path" check-config >"$out_tmp" 2>"$err_tmp" || rc=$?
+  fi
+
+  CHECK_CONFIG_OUT="$(cat "$out_tmp")"
+  CHECK_CONFIG_ERR="$(cat "$err_tmp")"
+  rm -f "$out_tmp" "$err_tmp"
+  return "$rc"
+}
+
+cmd_check_config() {
+  local require_env_file="${1:-false}"
+  local rc=0
+  run_gitrelay_check_config "$BIN_PATH" "$ENV_FILE" "$require_env_file" || rc=$?
+  if (( rc == 0 )); then
+    if [[ -n "$CHECK_CONFIG_ERR" ]]; then
+      printf '%s\n' "$CHECK_CONFIG_ERR" >&2
+    fi
+    if [[ -n "$CHECK_CONFIG_OUT" ]]; then
+      printf '%s\n' "$CHECK_CONFIG_OUT"
+    fi
+    return 0
+  fi
+  if (( rc == 2 )); then
+    echo "error: ${BIN_PATH} does not support check-config" >&2
+    return 1
+  fi
+  if [[ -n "$CHECK_CONFIG_ERR" ]]; then
+    printf '%s\n' "$CHECK_CONFIG_ERR" >&2
+  else
+    echo "error: config validation failed (exit ${rc})" >&2
+  fi
+  return "$rc"
+}
+
 check_systemd_unit() {
   local unit="$1"
   local state
@@ -1553,6 +1647,30 @@ cmd_status() {
     else
       printf '[WARN] version: unavailable (%s --version failed)\n' "$BIN_PATH"
       warn_count=$((warn_count + 1))
+    fi
+  fi
+
+  if [[ "$env_readable" == true && -x "$BIN_PATH" ]]; then
+    local cfg_rc=0
+    run_gitrelay_check_config "$BIN_PATH" "$ENV_FILE" false || cfg_rc=$?
+    if (( cfg_rc == 0 )); then
+      if [[ -f "$ENV_FILE" ]]; then
+        printf '[OK] config: valid (%s)\n' "$ENV_FILE"
+      else
+        printf '[OK] config: valid (defaults; %s not present)\n' "$ENV_FILE"
+      fi
+    elif (( cfg_rc == 2 )); then
+      printf '[WARN] config: skipped (%s does not support check-config)\n' "$BIN_PATH"
+      warn_count=$((warn_count + 1))
+    else
+      local cfg_summary=""
+      cfg_summary="$(join_lines_semicolon "$CHECK_CONFIG_ERR")"
+      if [[ -n "$cfg_summary" ]]; then
+        printf '[FAIL] config: %s\n' "$cfg_summary"
+      else
+        printf '[FAIL] config: validation failed (exit %d)\n' "$cfg_rc"
+      fi
+      fail_count=$((fail_count + 1))
     fi
   fi
 
@@ -2366,6 +2484,18 @@ cmd_upgrade() {
     fi
   fi
 
+  local preflight_rc=0
+  run_gitrelay_check_config "${tmp_dir}/${bin_name}" "$ENV_FILE" false || preflight_rc=$?
+  if (( preflight_rc == 2 )); then
+    echo "warn: downloaded binary does not support check-config; skipping preflight config validation" >&2
+  elif (( preflight_rc != 0 )); then
+    echo "error: downloaded binary rejected configuration in ${ENV_FILE}; upgrade aborted before replacing ${BIN_PATH}" >&2
+    if [[ -n "$CHECK_CONFIG_ERR" ]]; then
+      printf '%s\n' "$CHECK_CONFIG_ERR" >&2
+    fi
+    return 1
+  fi
+
   local backup_path="${BIN_PATH}.bak"
   local had_backup=false
   if [[ -f "$BIN_PATH" ]]; then
@@ -3067,22 +3197,36 @@ apply_env_update_with_rollback() {
   shift 4
 
   local had_env_file=false
-  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
+  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")" || return 1
   if [[ -f "$ENV_FILE" ]]; then
     had_env_file=true
-    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")"
-    cp -p "$ENV_FILE" "$backup_env"
+    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")" || return 1
+    cp -p "$ENV_FILE" "$backup_env" || return 1
     chown --reference="$ENV_FILE" "$backup_env" 2>/dev/null || true
-    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
-    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
+    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env" || return 1
+    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env" || return 1
     chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
   else
-    src_empty="$(mktemp)"
-    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env"
-    chmod 0644 "$tmp_env"
+    src_empty="$(mktemp)" || return 1
+    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env" || return 1
+    chmod 0644 "$tmp_env" || return 1
   fi
 
-  mv -f "$tmp_env" "$ENV_FILE"
+  if [[ -x "$BIN_PATH" ]]; then
+    local preflight_rc=0
+    run_gitrelay_check_config "$BIN_PATH" "$tmp_env" true || preflight_rc=$?
+    if (( preflight_rc == 2 )); then
+      echo "warn: ${BIN_PATH} does not support check-config; skipping preflight config validation" >&2
+    elif (( preflight_rc != 0 )); then
+      echo "error: preflight config validation failed for ${change_label} change; ${ENV_FILE} was not modified" >&2
+      if [[ -n "$CHECK_CONFIG_ERR" ]]; then
+        printf '%s\n' "$CHECK_CONFIG_ERR" >&2
+      fi
+      return 1
+    fi
+  fi
+
+  mv -f "$tmp_env" "$ENV_FILE" || return 1
   tmp_env=""
 
   local restart_since
@@ -3317,6 +3461,19 @@ _cmd_feature_modify_locked() {
       if [[ -n "$startup_log_line" ]]; then
         feat_drift="$(check_feature_runtime_drift "$startup_log_line")"
         if [[ -n "$feat_drift" ]]; then
+          if [[ -x "$BIN_PATH" ]]; then
+            local preflight_rc=0
+            run_gitrelay_check_config "$BIN_PATH" "$ENV_FILE" false || preflight_rc=$?
+            if (( preflight_rc == 2 )); then
+              echo "warn: ${BIN_PATH} does not support check-config; skipping preflight config validation" >&2
+            elif (( preflight_rc != 0 )); then
+              echo "error: preflight config validation failed; refusing to restart gitrelay for drift reconciliation" >&2
+              if [[ -n "$CHECK_CONFIG_ERR" ]]; then
+                printf '%s\n' "$CHECK_CONFIG_ERR" >&2
+              fi
+              return 1
+            fi
+          fi
           local restart_since
           restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed" || return 1
@@ -3584,6 +3741,19 @@ _cmd_policy_modify_locked() {
       if [[ -n "$startup_log_line" ]]; then
         policy_drift="$(check_repo_policy_runtime_drift "$startup_log_line")"
         if [[ -n "$policy_drift" ]]; then
+          if [[ -x "$BIN_PATH" ]]; then
+            local preflight_rc=0
+            run_gitrelay_check_config "$BIN_PATH" "$ENV_FILE" false || preflight_rc=$?
+            if (( preflight_rc == 2 )); then
+              echo "warn: ${BIN_PATH} does not support check-config; skipping preflight config validation" >&2
+            elif (( preflight_rc != 0 )); then
+              echo "error: preflight config validation failed; refusing to restart gitrelay for drift reconciliation" >&2
+              if [[ -n "$CHECK_CONFIG_ERR" ]]; then
+                printf '%s\n' "$CHECK_CONFIG_ERR" >&2
+              fi
+              return 1
+            fi
+          fi
           local restart_since
           restart_since="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
           restart_gitrelay_and_wait "$listen_addr" "error: systemctl restart gitrelay failed" || return 1
@@ -3636,7 +3806,7 @@ case "$1" in
     usage
     exit 0
     ;;
-  allow-list|allow-add|allow-remove|status|upgrade|rollback|feature|policy)
+  allow-list|allow-add|allow-remove|status|check-config|upgrade|rollback|feature|policy)
     subcmd="$1"
     shift
     ;;
@@ -3660,6 +3830,7 @@ push_max_bytes=""
 with_auth_passthrough=false
 skip_caddy_check_cli=false
 skip_caddy_check="$SKIP_CADDY_CHECK_ENV"
+env_file_cli_set=false
 positional=()
 
 while (( $# > 0 )); do
@@ -3686,6 +3857,7 @@ while (( $# > 0 )); do
         exit 1
       fi
       ENV_FILE="$2"
+      env_file_cli_set=true
       shift 2
       ;;
     --bin)
@@ -3848,6 +4020,18 @@ case "$subcmd" in
       exit 1
     fi
     cmd_status "$log_lines" "$skip_caddy_check"
+    ;;
+  check-config)
+    reject_upgrade_feature_flags
+    if [[ "$do_restart" == true ]]; then
+      echo "error: --restart is not valid with check-config" >&2
+      exit 1
+    fi
+    if (( ${#positional[@]} != 0 )); then
+      echo "error: check-config takes no positional arguments" >&2
+      exit 1
+    fi
+    cmd_check_config "$env_file_cli_set"
     ;;
   upgrade)
     if [[ "$do_restart" == true ]]; then

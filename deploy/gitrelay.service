@@ -5,12 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+ExecStartPre=/usr/local/bin/gitrelay check-config
 ExecStart=/usr/local/bin/gitrelay
 EnvironmentFile=-/etc/gitrelay/gitrelay.env
 Environment=GOMEMLIMIT=128MiB
 Environment=GOMAXPROCS=2
 Restart=on-failure
 RestartSec=3s
+RestartPreventExitStatus=78
 TimeoutStopSec=35s
 
 DynamicUser=yes

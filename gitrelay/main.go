@@ -32,6 +32,10 @@ const (
 	cmdHelp
 )
 
+// exitCodeConfig matches sysexits.h EX_CONFIG so systemd RestartPreventExitStatus=78
+// can distinguish fatal configuration errors from transient runtime failures.
+const exitCodeConfig = 78
+
 const cliUsage = "usage: gitrelay [check-config | healthcheck | --version | version | --help | -h | help]"
 
 const cliHelp = cliUsage + `
@@ -264,6 +268,10 @@ func runCLI(args []string, stdout, stderr io.Writer, info buildInfo, runCheckCon
 		summary, hint, err := runCheckConfig(parsed.envFile)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
+			var cfgErr *configError
+			if errors.As(err, &cfgErr) {
+				return exitCodeConfig
+			}
 			return 1
 		}
 		if hint != "" {
@@ -286,6 +294,7 @@ func runCLI(args []string, stdout, stderr io.Writer, info buildInfo, runCheckCon
 			var cfgErr *configError
 			if errors.As(err, &cfgErr) {
 				fmt.Fprintln(stderr, cfgErr)
+				return exitCodeConfig
 			}
 			return 1
 		}

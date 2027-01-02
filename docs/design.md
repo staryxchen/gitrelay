@@ -48,7 +48,7 @@
 
 ## ADR-6 原生 systemd 静态二进制部署，不引入 Docker
 
-- **决策**：采用单个静态编译二进制配合加固后的 `systemd` 单元和宿主机反代部署，通过 GitHub Release 产物与 `SHA256SUMS` 校验完成原子替换升级，不维护 Docker Compose 方案。
+- **决策**：采用单个静态编译二进制配合加固后的 `systemd` 单元和宿主机反代部署，通过 GitHub Release 产物与 `SHA256SUMS` 校验完成原子替换升级，不维护 Docker Compose 方案。`gitrelay check-config` 与服务启动在遇到配置错误（`*configError`）时统一返回 `78`（`EX_CONFIG`），运行/IO/健康检查错误保持 `1`，CLI 参数错误保持 `2`；`deploy/gitrelay.service` 通过 `ExecStartPre=/usr/local/bin/gitrelay check-config` 与 `RestartPreventExitStatus=78` 在配置非法时立即进入 `failed` 状态而不触发 `RestartSec=3s` 重试循环；`scripts/ops.sh` 在 `status`、`check-config`、`feature`、`policy` 与 `upgrade` 中于替换线上文件或重启服务前统一执行预检。
 - **原因与取舍**：低配 VPS 通常未预装 Docker，引入容器引擎会常驻额外内存与磁盘开销，并增加宿主机端口与网络命名空间排查复杂度。Go 静态二进制天然无运行时依赖，配合 `DynamicUser=yes`、`ProtectSystem=strict`、`PrivateTmp=yes`、`NoNewPrivileges=yes` 与 cgroup 资源上限即可获得清晰隔离。
 - **接受的代价**：多机规模化编排不如容器镜像统一，需要依赖宿主机 `systemd`。
 - **重估条件**：如果未来部署目标转向 Kubernetes 或多节点容器平台，再按需补充极简 scratch/distroless 镜像构建流程。
