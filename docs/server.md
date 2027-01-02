@@ -489,38 +489,28 @@ E2E_RELEASE_METADATA_TAG=v1/sub/v1.0.0 \
   ./scripts/verify-e2e.sh https://relay.example.com
 ```
 
-若服务端配置了 `ALLOWED_REPOS` 或 `BLOCKED_REPOS` 仓库访问策略，默认测试仓库（`staryxchen/gitrelay` 与 `golang/example`）会因未命中白名单返回 `403`；此时需通过 `E2E_REPO`、`E2E_LARGE_REPO`（或 `--skip-large`）指定白名单内的公开仓库，并可传入 `E2E_BLOCKED_REPO`（须与 `E2E_REPO` 不同）同时验证被拦截仓库返回 HTTP `403` 且响应体包含 `repository not allowed`：
-
-```sh
-# 白名单/黑名单策略中继验收（指定允许仓库与被拦截仓库）
-E2E_REPO=my-org/allowed-repo \
-E2E_LARGE_REPO=my-org/allowed-large-repo \
-E2E_BLOCKED_REPO=my-org/blocked-repo \
-  ./scripts/verify-e2e.sh https://relay.example.com
-
-# 白名单中仅放行单个公开仓库时，可用 --skip-large 跳过大仓库浅克隆
-E2E_REPO=my-org/allowed-repo \
-E2E_BLOCKED_REPO=my-org/blocked-repo \
-  ./scripts/verify-e2e.sh --skip-large https://relay.example.com
-```
-
 同时在非白名单公网机器访问 `https://relay.example.com`，确认连接在反代层被直接断开且 `gitrelay_requests_total` 计数不增加。
 
-若服务端配置了 `ALLOWED_REPOS` 或 `BLOCKED_REPOS`，额外完成以下仓库策略验收：
+若服务端配置了 `ALLOWED_REPOS` 或 `BLOCKED_REPOS` 仓库访问策略，额外按以下清单完成仓库策略验收：
 
-1. **允许仓库放行校验**：当 `ALLOWED_REPOS` 不包含默认测试仓库（`staryxchen/gitrelay` 或 `golang/example`）时，通过 `E2E_REPO` 指定白名单内公开仓库（必要时同步指定 `E2E_LARGE_REPO` 或传入 `--skip-large`）执行 `verify-e2e.sh`：
+1. **放行与拦截端到端校验（`verify-e2e.sh`）**：当 `ALLOWED_REPOS` 不包含默认测试仓库（`staryxchen/gitrelay` 与 `golang/example`）时，通过 `E2E_REPO`、`E2E_LARGE_REPO`（仅放行单个仓库时改用 `--skip-large`）指定白名单内公开仓库，并传入 `E2E_BLOCKED_REPO`（须与 `E2E_REPO` 不同）同时验证被拦截仓库返回 HTTP `403` 且响应体包含 `repository not allowed`：
 
 ```sh
+# 指定白名单允许仓库与被拦截仓库（多仓库场景）
 E2E_REPO=OWNER/ALLOWED_REPO \
+E2E_LARGE_REPO=OWNER/ALLOWED_LARGE_REPO \
+E2E_BLOCKED_REPO=OWNER/BLOCKED_REPO \
+  ./scripts/verify-e2e.sh https://relay.example.com
+
+# 若白名单仅放行单个公开仓库，可用 --skip-large 跳过大仓库浅克隆
+E2E_REPO=OWNER/ALLOWED_REPO \
+E2E_BLOCKED_REPO=OWNER/BLOCKED_REPO \
   ./scripts/verify-e2e.sh --skip-large https://relay.example.com
 ```
 
-2. **拒绝仓库拦截校验**：在白名单客户端请求一个命中 `BLOCKED_REPOS` 或不在 `ALLOWED_REPOS` 内的仓库，确认返回 HTTP `403` 与 `repository not allowed`，并在服务端核对 `journalctl` 记录 `error_kind="repo_not_allowed"` 以及回环 `/metrics` 中 `gitrelay_rejected_repo_policy_total` 递增：
+2. **服务端日志与回环指标核对**：完成上述拦截探测（或手动执行 `curl -i "https://relay.example.com/https://github.com/OWNER/BLOCKED_REPO.git/info/refs?service=git-upload-pack"` 确认返回 HTTP `403` 与 `repository not allowed`）后，在服务端宿主机核对 `journalctl` 已记录 `error_kind="repo_not_allowed"` 且回环 `/metrics` 中 `gitrelay_rejected_repo_policy_total` 递增：
 
 ```sh
-# 白名单客户端：预期返回 HTTP 403 且正文为 repository not allowed
-curl -i "https://relay.example.com/https://github.com/my-org/huge-assets.git/info/refs?service=git-upload-pack"
-
 # 服务端宿主机：核对日志 error_kind 与回环指标计数
 journalctl -u gitrelay -n 20 --no-pager | grep 'repo_not_allowed'
 curl -s http://127.0.0.1:8080/metrics | grep gitrelay_rejected_repo_policy_total
