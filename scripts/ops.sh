@@ -149,7 +149,13 @@ resolve_default_ops_path() {
 
 CADDYFILE_PATH="${CADDYFILE:-/etc/caddy/Caddyfile}"
 SITE_NAME="${RELAY_SITE:-}"
-ENV_FILE="${GITRELAY_ENV_FILE:-/etc/gitrelay/gitrelay.env}"
+ENV_FILE_ENV_SET=false
+if [[ "${GITRELAY_ENV_FILE+set}" == "set" ]]; then
+  ENV_FILE="$GITRELAY_ENV_FILE"
+  ENV_FILE_ENV_SET=true
+else
+  ENV_FILE="/etc/gitrelay/gitrelay.env"
+fi
 BIN_PATH="${GITRELAY_BIN:-/usr/local/bin/gitrelay}"
 OPS_PATH_ENV="${OPS_SCRIPT_PATH:-}"
 CADDY_CMD="$(resolve_caddy_bin)"
@@ -1269,19 +1275,22 @@ run_gitrelay_check_config() {
     return 1
   fi
 
-  if [[ -n "$env_file" ]]; then
-    if [[ ! -e "$env_file" ]]; then
-      if [[ "$require_env_file" == true ]]; then
-        CHECK_CONFIG_ERR="env file not found: ${env_file}"
-        return 1
-      fi
-    elif [[ ! -r "$env_file" ]]; then
-      CHECK_CONFIG_ERR="env file not readable: ${env_file}"
-      return 1
-    elif [[ ! -f "$env_file" ]]; then
-      CHECK_CONFIG_ERR="env file is not a regular file: ${env_file}"
+  if [[ -z "$env_file" ]]; then
+    if [[ "$require_env_file" == true ]]; then
+      CHECK_CONFIG_ERR="env file path must not be empty"
       return 1
     fi
+  elif [[ ! -e "$env_file" ]]; then
+    if [[ "$require_env_file" == true ]]; then
+      CHECK_CONFIG_ERR="env file not found: ${env_file}"
+      return 1
+    fi
+  elif [[ ! -r "$env_file" ]]; then
+    CHECK_CONFIG_ERR="env file not readable: ${env_file}"
+    return 1
+  elif [[ ! -f "$env_file" ]]; then
+    CHECK_CONFIG_ERR="env file is not a regular file: ${env_file}"
+    return 1
   fi
 
   local out_tmp err_tmp
@@ -1294,22 +1303,163 @@ run_gitrelay_check_config() {
   if [[ -n "$env_file" && -f "$env_file" ]]; then
     env -i "PATH=${clean_path}" "$bin_path" check-config --env-file "$env_file" >"$out_tmp" 2>"$err_tmp" || rc=$?
     if (( rc == 2 )); then
-      local env_args=()
-      local kv_entry=""
-      while IFS= read -r -d '' kv_entry; do
-        env_args+=("$kv_entry")
-      done < <(LC_ALL=C awk "${AWK_ENV_HELPERS}"'
-        {
-          if (parse_env_kv($0, kv)) {
-            key = kv["key"]
-            if (key != "PATH" && key ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
-              printf "%s=%s%c", key, kv["val"], 0
+      local kv_tmp=""
+      kv_tmp="$(mktemp)" || { rm -f "$out_tmp" "$err_tmp"; return 1; }
+      : > "$out_tmp"
+      : > "$err_tmp"
+      local awk_rc=0
+      LC_ALL=C awk -v file="$env_file" '
+        function is_known_env_key(k) {
+          return (k == "LISTEN_ADDR" || k == "MAX_CONCURRENT" || k == "REQUESTS_PER_SECOND" || k == "REQUEST_BURST" || k == "GIT_REQUEST_MAX_BYTES" || k == "GIT_PUSH_MAX_BYTES" || k == "ENABLE_AUTH_PASSTHROUGH" || k == "ENABLE_PUSH" || k == "ENABLE_RELEASE_DOWNLOAD" || k == "ENABLE_ARCHIVE_DOWNLOAD" || k == "ENABLE_RAW_DOWNLOAD" || k == "ENABLE_LFS" || k == "ENABLE_RELEASE_METADATA" || k == "ENABLE_LANDING_PAGE" || k == "ALLOWED_REPOS" || k == "BLOCKED_REPOS" || k == "GOMEMLIMIT" || k == "GOMAXPROCS")
+        }
+        function parse_strict_val(raw, out_err,    v, c1, rest, q, val, trailing, i, n, ch, esc) {
+          out_err["err"] = ""
+          v = raw
+          sub(/^[ \t]+/, "", v)
+          if (v == "") return ""
+          c1 = substr(v, 1, 1)
+          if (c1 == "'"'"'") {
+            rest = substr(v, 2)
+            q = index(rest, "'"'"'")
+            if (q == 0) {
+              out_err["err"] = "unterminated single-quoted value"
+              return ""
             }
+            val = substr(rest, 1, q - 1)
+            trailing = substr(rest, q + 1)
+            if (trailing ~ /[^ \t]/) {
+              out_err["err"] = "unexpected characters after closing single quote"
+              return ""
+            }
+            return val
+          }
+          if (c1 == "\"") {
+            val = ""
+            n = length(v)
+            for (i = 2; i <= n; i++) {
+              ch = substr(v, i, 1)
+              if (ch == "\\") {
+                i++
+                if (i > n) {
+                  out_err["err"] = "unterminated double-quoted value"
+                  return ""
+                }
+                esc = substr(v, i, 1)
+                if (esc == "\"" || esc == "\\" || esc == "$") {
+                  val = val esc
+                } else if (esc == "n") {
+                  val = val "\n"
+                } else if (esc == "r") {
+                  val = val "\r"
+                } else if (esc == "t") {
+                  val = val "\t"
+                } else {
+                  val = val "\\" esc
+                }
+              } else if (ch == "\"") {
+                trailing = substr(v, i + 1)
+                if (trailing ~ /[^ \t]/) {
+                  out_err["err"] = "unexpected characters after closing double quote"
+                  return ""
+                }
+                return val
+              } else {
+                val = val ch
+              }
+            }
+            out_err["err"] = "unterminated double-quoted value"
+            return ""
+          }
+          sub(/[ \t]+$/, "", v)
+          return v
+        }
+        BEGIN {
+          had_err = 0
+          n_keys = 0
+        }
+        {
+          line = $0
+          if (NR == 1) {
+            sub(/^\357\273\277/, "", line)
+          }
+          sub(/\r$/, "", line)
+          sub(/^[ \t]+/, "", line)
+          if (line == "" || substr(line, 1, 1) == "#" || substr(line, 1, 1) == ";") next
+
+          if (line ~ /^export[ \t]+/) {
+            rest = line
+            sub(/^export[ \t]+/, "", rest)
+            eq = index(rest, "=")
+            exp_key = (eq > 1 ? substr(rest, 1, eq - 1) : "")
+            sub(/[ \t]+$/, "", exp_key)
+            if (exp_key ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+              printf "%s:%d: %s: '\''export'\'' prefix is not supported in systemd EnvironmentFile\n", file, NR, exp_key > "/dev/stderr"
+            } else {
+              printf "%s:%d: '\''export'\'' prefix is not supported in systemd EnvironmentFile\n", file, NR > "/dev/stderr"
+            }
+            had_err = 1
+            next
+          }
+
+          eq = index(line, "=")
+          if (eq == 0) {
+            printf "%s:%d: malformed line: missing '\''='\''\n", file, NR > "/dev/stderr"
+            had_err = 1
+            next
+          }
+          key = substr(line, 1, eq - 1)
+          sub(/[ \t]+$/, "", key)
+          if (key == "") {
+            printf "%s:%d: malformed line: empty key\n", file, NR > "/dev/stderr"
+            had_err = 1
+            next
+          }
+          if (key !~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+            printf "%s:%d: malformed line: invalid configuration key\n", file, NR > "/dev/stderr"
+            had_err = 1
+            next
+          }
+          if (!is_known_env_key(key)) {
+            printf "%s:%d: unknown configuration key \"%s\"\n", file, NR, key > "/dev/stderr"
+            had_err = 1
+            next
+          }
+
+          raw_val = substr(line, eq + 1)
+          val = parse_strict_val(raw_val, qerr)
+          if (qerr["err"] != "") {
+            printf "%s:%d: %s: %s\n", file, NR, key, qerr["err"] > "/dev/stderr"
+            had_err = 1
+            next
+          }
+
+          if (!(key in seen)) {
+            seen[key] = 1
+            order[++n_keys] = key
+          }
+          vals[key] = val
+        }
+        END {
+          if (had_err) exit 78
+          for (i = 1; i <= n_keys; i++) {
+            k = order[i]
+            printf "%s=%s%c", k, vals[k], 0
           }
         }
-      ' "$env_file")
-      rc=0
-      env -i "PATH=${clean_path}" ${env_args[@]+"${env_args[@]}"} "$bin_path" check-config >"$out_tmp" 2>"$err_tmp" || rc=$?
+      ' "$env_file" >"$kv_tmp" 2>"$err_tmp" || awk_rc=$?
+      if (( awk_rc != 0 )); then
+        rm -f "$kv_tmp"
+        rc=$awk_rc
+      else
+        local env_args=()
+        local kv_entry=""
+        while IFS= read -r -d '' kv_entry; do
+          env_args+=("$kv_entry")
+        done < "$kv_tmp"
+        rm -f "$kv_tmp"
+        rc=0
+        env -i "PATH=${clean_path}" ${env_args[@]+"${env_args[@]}"} "$bin_path" check-config >"$out_tmp" 2>"$err_tmp" || rc=$?
+      fi
     fi
   else
     env -i "PATH=${clean_path}" "$bin_path" check-config >"$out_tmp" 2>"$err_tmp" || rc=$?
@@ -2576,6 +2726,20 @@ cmd_rollback() {
     return 1
   fi
 
+  if [[ -x "$backup_path" ]]; then
+    local preflight_rc=0
+    run_gitrelay_check_config "$backup_path" "$ENV_FILE" false || preflight_rc=$?
+    if (( preflight_rc == 2 )); then
+      echo "warn: backup binary does not support check-config; skipping preflight config validation" >&2
+    elif (( preflight_rc != 0 )); then
+      echo "error: backup binary rejected configuration in ${ENV_FILE}; rollback aborted before replacing ${BIN_PATH}" >&2
+      if [[ -n "$CHECK_CONFIG_ERR" ]]; then
+        printf '%s\n' "$CHECK_CONFIG_ERR" >&2
+      fi
+      return 1
+    fi
+  fi
+
   if ! atomic_install_bin "$backup_path" "$BIN_PATH"; then
     echo "error: failed to restore ${backup_path} to ${BIN_PATH}" >&2
     return 1
@@ -3220,7 +3384,7 @@ apply_env_update_with_rollback() {
     elif (( preflight_rc != 0 )); then
       echo "error: preflight config validation failed for ${change_label} change; ${ENV_FILE} was not modified" >&2
       if [[ -n "$CHECK_CONFIG_ERR" ]]; then
-        printf '%s\n' "$CHECK_CONFIG_ERR" >&2
+        printf '%s\n' "${CHECK_CONFIG_ERR//"${tmp_env}"/"${ENV_FILE}"}" >&2
       fi
       return 1
     fi
@@ -3856,6 +4020,10 @@ while (( $# > 0 )); do
         echo "error: --env-file requires a path" >&2
         exit 1
       fi
+      if [[ -z "$2" ]]; then
+        echo "error: --env-file requires a non-empty path" >&2
+        exit 1
+      fi
       ENV_FILE="$2"
       env_file_cli_set=true
       shift 2
@@ -3983,6 +4151,11 @@ reject_upgrade_feature_flags() {
   fi
 }
 
+if [[ "$ENV_FILE_ENV_SET" == true && -z "$ENV_FILE" ]]; then
+  echo "error: GITRELAY_ENV_FILE must not be empty" >&2
+  exit 1
+fi
+
 case "$subcmd" in
   allow-list)
     reject_upgrade_feature_flags
@@ -4031,7 +4204,11 @@ case "$subcmd" in
       echo "error: check-config takes no positional arguments" >&2
       exit 1
     fi
-    cmd_check_config "$env_file_cli_set"
+    require_env_file=false
+    if [[ "$env_file_cli_set" == true || "$ENV_FILE_ENV_SET" == true ]]; then
+      require_env_file=true
+    fi
+    cmd_check_config "$require_env_file"
     ;;
   upgrade)
     if [[ "$do_restart" == true ]]; then

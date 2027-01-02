@@ -1880,6 +1880,9 @@ case "${1:-}" in
   healthcheck)
     exit 0
     ;;
+  check-config)
+    exit 0
+    ;;
   *)
     exit 1
     ;;
@@ -4342,7 +4345,7 @@ test_check_config_subcommand_and_awk_fallback() {
   fi
   grep -Fq 'MAX_CONCURRENT must be an integer from 1 to 10000, got "0"' <<< "$out"
 
-  # 3. Missing explicit --env-file fails cleanly
+  # 3. Missing explicit --env-file, missing GITRELAY_ENV_FILE, and empty paths fail cleanly
   rc=0
   out="$(run_ops "$dir" check-config --env-file "${dir}/does-not-exist.env" --bin "$bin_pass" 2>&1)" || rc=$?
   if (( rc == 0 )); then
@@ -4350,6 +4353,30 @@ test_check_config_subcommand_and_awk_fallback() {
     return 1
   fi
   grep -Fq 'env file not found:' <<< "$out"
+
+  rc=0
+  out="$(GITRELAY_ENV_FILE="${dir}/does-not-exist.env" run_ops "$dir" check-config --bin "$bin_pass" 2>&1)" || rc=$?
+  if (( rc == 0 )); then
+    echo "expected check-config to fail for missing GITRELAY_ENV_FILE" >&2
+    return 1
+  fi
+  grep -Fq 'env file not found:' <<< "$out"
+
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "" --bin "$bin_pass" 2>&1)" || rc=$?
+  if (( rc == 0 )); then
+    echo "expected check-config to fail for empty --env-file" >&2
+    return 1
+  fi
+  grep -Fq 'non-empty path' <<< "$out"
+
+  rc=0
+  out="$(GITRELAY_ENV_FILE="" run_ops "$dir" check-config --bin "$bin_pass" 2>&1)" || rc=$?
+  if (( rc == 0 )); then
+    echo "expected check-config to fail for empty GITRELAY_ENV_FILE" >&2
+    return 1
+  fi
+  grep -Fq 'must not be empty' <<< "$out"
 
   # 4. Legacy binary (exit 2) surfaces clear error
   rc=0
@@ -4360,11 +4387,11 @@ test_check_config_subcommand_and_awk_fallback() {
   fi
   grep -Fq 'does not support check-config' <<< "$out"
 
-  # 5. AWK_ENV_HELPERS fallback passes globs and shell metacharacters without sourcing or globbing
+  # 5. Strict AWK fallback passes valid globs and shell metacharacters without sourcing or globbing
   local marker="${dir}/pwned"
   local tricky_env="${dir}/tricky.env"
   # shellcheck disable=SC2016
-  printf 'ALLOWED_REPOS="my-org/*"\n# comment\nexport MAX_CONCURRENT=16\nLISTEN_ADDR=$(touch %s)\n' "$marker" > "$tricky_env"
+  printf 'ALLOWED_REPOS="my-org/*"\n# comment\nMAX_CONCURRENT=16\nLISTEN_ADDR=$(touch %s)\n' "$marker" > "$tricky_env"
   out="$(MAX_CONCURRENT=0 run_ops "$dir" check-config --env-file "$tricky_env" --bin "$bin_env_only")"
   if [[ -e "$marker" ]]; then
     echo "command substitution in env file was executed!" >&2
@@ -4373,7 +4400,44 @@ test_check_config_subcommand_and_awk_fallback() {
   grep -q '^configuration valid$' <<< "$out"
   grep -Fq 'ALLOWED_REPOS=my-org/*' <<< "$out"
 
-  # 6. AWK_ENV_HELPERS fallback catches invalid MAX_CONCURRENT from env file
+  # 6. Strict AWK fallback fails closed (exit 78, redacted) on malformed quotes, export, missing '=', and unknown keys
+  printf 'ALLOWED_REPOS="unterminated_secret_val\n' > "$tricky_env"
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "$tricky_env" --bin "$bin_env_only" 2>&1)" || rc=$?
+  if (( rc != 78 )); then
+    echo "expected exit 78 from fallback on unterminated quote, got ${rc}: ${out}" >&2
+    return 1
+  fi
+  grep -Fq "${tricky_env}:1: ALLOWED_REPOS: unterminated double-quoted value" <<< "$out"
+  if grep -Fq 'unterminated_secret_val' <<< "$out"; then
+    echo "fallback diagnostic leaked raw value!" >&2
+    return 1
+  fi
+
+  printf 'export MAX_CONCURRENT=16\n' > "$tricky_env"
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "$tricky_env" --bin "$bin_env_only" 2>&1)" || rc=$?
+  if (( rc != 78 )); then
+    echo "expected exit 78 from fallback on export prefix, got ${rc}: ${out}" >&2
+    return 1
+  fi
+  grep -Fq "${tricky_env}:1: MAX_CONCURRENT: 'export' prefix is not supported" <<< "$out"
+
+  printf 'MALFORMED_LINE_NO_EQUALS\nUNKNOWN_KEY=secret_value_123\n' > "$tricky_env"
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "$tricky_env" --bin "$bin_env_only" 2>&1)" || rc=$?
+  if (( rc != 78 )); then
+    echo "expected exit 78 from fallback on malformed/unknown lines, got ${rc}: ${out}" >&2
+    return 1
+  fi
+  grep -Fq "${tricky_env}:1: malformed line: missing '='" <<< "$out"
+  grep -Fq "${tricky_env}:2: unknown configuration key \"UNKNOWN_KEY\"" <<< "$out"
+  if grep -Fq 'secret_value_123' <<< "$out"; then
+    echo "fallback unknown-key diagnostic leaked raw value!" >&2
+    return 1
+  fi
+
+  # 7. Strict AWK fallback catches invalid MAX_CONCURRENT from env file via env_only binary
   printf 'MAX_CONCURRENT=0\n' > "$tricky_env"
   rc=0
   out="$(run_ops "$dir" check-config --env-file "$tricky_env" --bin "$bin_env_only" 2>&1)" || rc=$?
@@ -4382,7 +4446,7 @@ test_check_config_subcommand_and_awk_fallback() {
     return 1
   fi
 
-  # 7. Rejects unsupported flags and extra positional args
+  # 8. Rejects unsupported flags and extra positional args
   if run_ops "$dir" check-config --restart --env-file "$envf" --bin "$bin_pass" >/dev/null 2>&1; then
     echo "expected --restart to be rejected for check-config" >&2
     return 1
@@ -4446,7 +4510,8 @@ test_preflight_blocks_feature_policy_and_upgrade_before_mutation() {
   (cd "${repo_root}" && go build -o "$real_bin" ./gitrelay)
 
   # 1. feature enable aborts before modifying ENV_FILE or restarting when preflight fails
-  printf 'LISTEN_ADDR=127.0.0.1:8080\nMAX_CONCURRENT=0\n' > "$envf"
+  #    and rewrites temporary filename to ENV_FILE in line diagnostics
+  printf 'LISTEN_ADDR=127.0.0.1:8080\nUNKNOWN_BOGUS_KEY=1\nMAX_CONCURRENT=0\n' > "$envf"
   : > "$sc_log"
   local err_out=""
   if err_out="$(
@@ -4457,7 +4522,11 @@ test_preflight_blocks_feature_policy_and_upgrade_before_mutation() {
     return 1
   fi
   grep -Fq 'preflight config validation failed' <<< "$err_out"
-  grep -Fq 'MAX_CONCURRENT must be an integer from 1 to 10000, got "0"' <<< "$err_out"
+  grep -Fq "${envf}:2: unknown configuration key" <<< "$err_out"
+  if grep -Fq '.tmp.' <<< "$err_out"; then
+    echo "preflight error should not expose .tmp.XXXXXX path: ${err_out}" >&2
+    return 1
+  fi
   if grep -q 'ENABLE_RELEASE_DOWNLOAD' "$envf"; then
     echo "ENV_FILE should not have been modified on preflight failure" >&2
     return 1
@@ -4531,6 +4600,36 @@ test_preflight_blocks_feature_policy_and_upgrade_before_mutation() {
   grep -Fq 'does not support check-config; skipping preflight config validation' <<< "$up_out"
   grep -Fq 'upgraded:' <<< "$up_out"
   "$bin" --version | grep -q 'v0.1.5'
+
+  # 5. rollback aborts before replacing BIN_PATH or restarting when backup binary rejects ENV_FILE
+  make_stub_gitrelay "$bin" "v0.2.0" "pass" "pass"
+  make_stub_gitrelay "${bin}.bak" "v0.1.9" "pass" "fail"
+  : > "$sc_log"
+  if err_out="$(
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" rollback --bin "$bin" --env-file "$envf" 2>&1
+  )"; then
+    echo "expected rollback to abort when backup binary fails check-config" >&2
+    return 1
+  fi
+  grep -Fq 'rollback aborted before replacing' <<< "$err_out"
+  "$bin" --version | grep -q 'v0.2.0'
+  if grep -q '^restart gitrelay$' "$sc_log"; then
+    echo "systemctl restart gitrelay should not have been called on rollback preflight failure" >&2
+    return 1
+  fi
+
+  # 6. rollback with legacy backup binary (exit 2) warns and still completes rollback
+  make_stub_gitrelay "${bin}.bak" "v0.1.0" "pass" "legacy"
+  : > "$sc_log"
+  local rb_out=""
+  rb_out="$(
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" rollback --bin "$bin" --env-file "$envf" 2>&1
+  )"
+  grep -Fq 'backup binary does not support check-config; skipping preflight config validation' <<< "$rb_out"
+  grep -Fq 'rolled back:' <<< "$rb_out"
+  "$bin" --version | grep -q 'v0.1.0'
 }
 
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
