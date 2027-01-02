@@ -1068,6 +1068,9 @@ func renderLandingPage(cfg config) string {
 	b.WriteString("\nexamples (replace relay.example.com with your relay host):\n")
 	b.WriteString("  git_clone: git clone https://relay.example.com/https://github.com/<owner>/<repo>.git\n")
 	b.WriteString("  git_instead_of: git config --global url.\"https://relay.example.com/https://github.com/\".insteadOf \"https://github.com/\"\n")
+	if !cfg.EnablePush {
+		b.WriteString("  git_push_instead_of: git config --global url.\"https://github.com/\".pushInsteadOf \"https://github.com/\"\n")
+	}
 	if cfg.EnableReleaseDownload {
 		b.WriteString("  release_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>\n")
 	}
