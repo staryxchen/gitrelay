@@ -370,7 +370,7 @@ systemctl restart gitrelay
 ./scripts/ops.sh policy block-clear
 ```
 
-`scripts/ops.sh policy` 变更命令会在修改 `/etc/gitrelay/gitrelay.env` 前按与 `gitrelay` 相同的语法规则校验输入（非法规则直接报错退出，不改写配置也不重启服务），通过 `${ENV_FILE}.ops.lock` 加锁并原子替换文件、重启 `gitrelay`、等待 `healthcheck` 通过并校验启动日志中的 `repo_allowlist_enabled` 与 `repo_blocklist_enabled` 字段；任一步失败都会自动回滚 env 文件并恢复服务。仓库策略仅由 `gitrelay` 进程内部执行，因此 `policy` 子命令不会检查或改动 Caddy 配置，规则已存在/不存在/已清空时直接幂等返回 `unchanged:`。
+`scripts/ops.sh policy` 变更命令会在修改 `/etc/gitrelay/gitrelay.env` 前按与 `gitrelay` 相同的语法规则校验输入（非法规则直接报错退出，不改写配置也不重启服务），通过 `${ENV_FILE}.ops.lock` 加锁并原子替换文件、重启 `gitrelay`、等待 `healthcheck` 通过并校验启动日志中的 `repo_allowlist_enabled`、`repo_blocklist_enabled` 以及规范化策略摘要 `repo_allowlist_sha256`、`repo_blocklist_sha256` 字段（兼容旧版二进制时回退至布尔字段校验）；任一步失败都会自动回滚 env 文件并恢复服务。仓库策略仅由 `gitrelay` 进程内部执行，因此 `policy` 子命令不会检查或改动 Caddy 配置；若磁盘配置已满足目标状态且运行中进程与磁盘一致，直接幂等返回 `unchanged:`；若检测到运行中进程已相对磁盘漂移，则自动重启 `gitrelay`、执行健康检查并核验新启动日志（返回 `reconciled:`）。
 
 也可以手工编辑 `/etc/gitrelay/gitrelay.env` 后重启 `gitrelay`（参考 `deploy/gitrelay.env.example`）：
 
@@ -440,7 +440,7 @@ curl -s http://127.0.0.1:8080/metrics
 
 ### 6.3 日志字段
 
-服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`，以及布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled`、`archive_download_enabled`、`raw_download_enabled`、`lfs_enabled`、`release_metadata_enabled`、`landing_page_enabled`、`repo_allowlist_enabled` 和 `repo_blocklist_enabled`。
+服务启动时输出 `service started` JSON 日志，包含 `listen`、`version`、`commit`、`built`、`git_push_max_bytes`、布尔字段 `auth_passthrough`、`push_enabled`、`release_download_enabled`、`archive_download_enabled`、`raw_download_enabled`、`lfs_enabled`、`release_metadata_enabled`、`landing_page_enabled`、`repo_allowlist_enabled`、`repo_blocklist_enabled`，以及规范化策略规则集的 SHA-256 摘要 `repo_allowlist_sha256` 和 `repo_blocklist_sha256`（仅记录摘要，不输出原始仓库名）。
 
 每条请求输出一行 `request` JSON 日志，包含 `method`、`status`、`req_bytes`、`resp_bytes` 和 `duration_ms`。通过路径校验的请求额外记录 `action`（`info_refs`、`upload_pack`、`receive_pack`、`release_download`、`archive_download`、`raw_download`、`lfs_batch`、`lfs_download` 或 `release_metadata`）、`repo`（校验后的 `owner/repo`；`lfs_download` 为对象存储 URL 时不记录 `repo`）与 `upstream_ms`（上游请求耗时毫秒数）。
 

@@ -688,14 +688,26 @@ func TestChildProcess(t *testing.T) {
 	}
 
 	addr := reserveLoopbackAddr(t)
-	code, stdout, stderr = runCoverChild(t, "", []string{"LISTEN_ADDR=" + addr}, func(p *os.Process) {
+	code, stdout, stderr = runCoverChild(t, "", []string{
+		"LISTEN_ADDR=" + addr,
+		"GIT_PUSH_MAX_BYTES=67108864",
+		"ALLOWED_REPOS=My-Org/*,GoLang/Go.git",
+		"BLOCKED_REPOS=My-Org/Secret-Repo",
+	}, func(p *os.Process) {
 		waitForHealthz(t, addr, 3*time.Second)
 		if sigErr := p.Signal(syscall.SIGTERM); sigErr != nil {
 			t.Fatal(sigErr)
 		}
 	})
-	if code != 0 || !strings.Contains(stdout, "service started") || !strings.Contains(stdout, `"raw_download_enabled":false`) || !strings.Contains(stdout, `"release_metadata_enabled":false`) || !strings.Contains(stdout, `"landing_page_enabled":true`) || stderr != "" {
+	wantAllowDigest := repoRulesSHA256(map[string]struct{}{"my-org": {}}, map[string]struct{}{"golang/go": {}})
+	wantBlockDigest := repoRulesSHA256(nil, map[string]struct{}{"my-org/secret-repo": {}})
+	if code != 0 || !strings.Contains(stdout, "service started") || !strings.Contains(stdout, `"raw_download_enabled":false`) || !strings.Contains(stdout, `"release_metadata_enabled":false`) || !strings.Contains(stdout, `"landing_page_enabled":true`) || !strings.Contains(stdout, `"git_push_max_bytes":67108864`) || !strings.Contains(stdout, `"repo_allowlist_sha256":"`+wantAllowDigest+`"`) || !strings.Contains(stdout, `"repo_blocklist_sha256":"`+wantBlockDigest+`"`) || stderr != "" {
 		t.Fatalf("serve = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
+	}
+	for _, secret := range []string{"my-org", "golang/go", "secret-repo"} {
+		if strings.Contains(strings.ToLower(stdout), secret) {
+			t.Fatalf("startup log leaked raw repository policy rule %q: %s", secret, stdout)
+		}
 	}
 }
 

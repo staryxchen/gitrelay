@@ -81,6 +81,41 @@ case "${1:-}" in
     fi
     exit 3
     ;;
+  show)
+    prop=""
+    shift
+    while (( $# > 0 )); do
+      case "$1" in
+        -p)
+          prop="${2:-}"
+          shift 2
+          ;;
+        -p*)
+          prop="${1#-p}"
+          shift
+          ;;
+        --value)
+          shift
+          ;;
+        *)
+          shift
+          ;;
+      esac
+    done
+    case "$prop" in
+      InvocationID)
+        if [[ -n "${STUB_SYSTEMCTL_INVOCATION_ID:-}" ]]; then
+          echo "$STUB_SYSTEMCTL_INVOCATION_ID"
+        fi
+        ;;
+      ActiveEnterTimestamp)
+        if [[ -n "${STUB_SYSTEMCTL_ACTIVE_ENTER_TS:-}" ]]; then
+          echo "$STUB_SYSTEMCTL_ACTIVE_ENTER_TS"
+        fi
+        ;;
+    esac
+    exit 0
+    ;;
   *)
     exit 0
     ;;
@@ -201,8 +236,10 @@ if [[ -n "${STUB_JOURNAL_FILE:-}" && -f "$STUB_JOURNAL_FILE" ]]; then
   exit 0
 fi
 if [[ -n "${STUB_ENV_FILE:-}" ]]; then
+  listen="127.0.0.1:8080"
   auth="false"
   push="false"
+  pmax="134217728"
   rel="false"
   arc="false"
   raw="false"
@@ -211,22 +248,71 @@ if [[ -n "${STUB_ENV_FILE:-}" ]]; then
   landing="true"
   repo_allow="false"
   repo_block="false"
+  allow_canon=""
+  block_canon=""
   if [[ -f "$STUB_ENV_FILE" ]]; then
+    listen_raw="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?LISTEN_ADDR=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
+    [[ -n "$listen_raw" ]] && listen="$listen_raw"
     grep -Eq '^[[:space:]]*ENABLE_AUTH_PASSTHROUGH=(true|1)$' "$STUB_ENV_FILE" && auth="true"
     grep -Eq '^[[:space:]]*ENABLE_PUSH=(true|1)$' "$STUB_ENV_FILE" && push="true"
+    pmax_raw="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?GIT_PUSH_MAX_BYTES=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
+    if [[ "$pmax_raw" =~ ^[1-9][0-9]*$ ]]; then
+      pmax="$pmax_raw"
+    fi
     grep -Eq '^[[:space:]]*ENABLE_RELEASE_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && rel="true"
     grep -Eq '^[[:space:]]*ENABLE_ARCHIVE_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && arc="true"
     grep -Eq '^[[:space:]]*ENABLE_RAW_DOWNLOAD=(true|1)$' "$STUB_ENV_FILE" && raw="true"
     grep -Eq '^[[:space:]]*ENABLE_LFS=(true|1)$' "$STUB_ENV_FILE" && lfs="true"
     grep -Eq '^[[:space:]]*ENABLE_RELEASE_METADATA=(true|1)$' "$STUB_ENV_FILE" && rmeta="true"
     grep -Eq '^[[:space:]]*ENABLE_LANDING_PAGE=(false|0)$' "$STUB_ENV_FILE" && landing="false"
-    allow_val="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?ALLOWED_REPOS=/{sub(/^[^=]*=/,""); v=$0} END{gsub(/[[:space:],"]/,"",v); print v}' "$STUB_ENV_FILE")"
-    block_val="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?BLOCKED_REPOS=/{sub(/^[^=]*=/,""); v=$0} END{gsub(/[[:space:],"]/,"",v); print v}' "$STUB_ENV_FILE")"
-    [[ -n "$allow_val" ]] && repo_allow="true"
-    [[ -n "$block_val" ]] && repo_block="true"
+    allow_raw="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?ALLOWED_REPOS=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
+    block_raw="$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?BLOCKED_REPOS=/{sub(/^[^=]*=/,""); sub(/\r$/,""); gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/,""); v=$0} END{print v}' "$STUB_ENV_FILE")"
+    canon_rules() {
+      LC_ALL=C RAW_RULES="$1" awk '
+        BEGIN {
+          n = split(ENVIRON["RAW_RULES"], parts, ",")
+          cnt = 0
+          for (i = 1; i <= n; i++) {
+            s = parts[i]
+            sub(/^[ \t\r\n]+/, "", s)
+            sub(/[ \t\r\n]+$/, "", s)
+            if (s == "") continue
+            s = tolower(s)
+            if (length(s) >= 4 && substr(s, length(s) - 3) == ".git") {
+              s = substr(s, 1, length(s) - 4)
+            }
+            if (!(s in seen)) {
+              seen[s] = 1
+              cnt++
+              rules[cnt] = s
+            }
+          }
+          for (i = 2; i <= cnt; i++) {
+            k = rules[i]
+            j = i - 1
+            while (j >= 1 && rules[j] > k) {
+              rules[j + 1] = rules[j]
+              j--
+            }
+            rules[j + 1] = k
+          }
+          out = ""
+          for (i = 1; i <= cnt; i++) {
+            out = (out == "" ? rules[i] : out "," rules[i])
+          }
+          printf "%s", out
+        }
+      '
+    }
+    allow_canon="$(canon_rules "$allow_raw")"
+    block_canon="$(canon_rules "$block_raw")"
+    [[ -n "$allow_canon" ]] && repo_allow="true"
+    [[ -n "$block_canon" ]] && repo_block="true"
   fi
-  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","version":"v0.2.0","auth_passthrough":%s,"push_enabled":%s,"release_download_enabled":%s,"archive_download_enabled":%s,"raw_download_enabled":%s,"lfs_enabled":%s,"release_metadata_enabled":%s,"landing_page_enabled":%s,"repo_allowlist_enabled":%s,"repo_blocklist_enabled":%s}\n' \
-    "$auth" "$push" "$rel" "$arc" "$raw" "$lfs" "$rmeta" "$landing" "$repo_allow" "$repo_block"
+  allow_sha="$(printf '%s' "$allow_canon" | sha256sum | awk '{print tolower($1)}')"
+  block_sha="$(printf '%s' "$block_canon" | sha256sum | awk '{print tolower($1)}')"
+  printf '{"level":"INFO","msg":"service started","listen":"%s","version":"v0.2.0","auth_passthrough":%s,"push_enabled":%s,"git_push_max_bytes":%s,"release_download_enabled":%s,"archive_download_enabled":%s,"raw_download_enabled":%s,"lfs_enabled":%s,"release_metadata_enabled":%s,"landing_page_enabled":%s,"repo_allowlist_enabled":%s,"repo_blocklist_enabled":%s,"repo_allowlist_sha256":"%s","repo_blocklist_sha256":"%s"}\n' \
+    "$listen" "$auth" "$push" "$pmax" "$rel" "$arc" "$raw" "$lfs" "$rmeta" "$landing" "$repo_allow" "$repo_block" "$allow_sha" "$block_sha"
 fi
 EOF
   chmod 0755 "${stubs}/journalctl"
@@ -1533,7 +1619,10 @@ test_feature_landing_page_default_true_lifecycle_and_rollback() {
   )"
   grep -q '^unchanged: landing-page already enabled ' <<< "$out"
   [[ ! -e "$envf" ]]
-  [[ ! -e "$sc_log" ]]
+  if [[ -e "$sc_log" ]] && grep -Eq '^(restart|reload) ' "$sc_log"; then
+    echo "did not expect restart/reload on unchanged landing-page enable" >&2
+    return 1
+  fi
 
   # 2. Disabling when unset transitions true -> false, writes ENABLE_LANDING_PAGE=false, verifies startup log
   out="$(
@@ -1905,9 +1994,13 @@ EOF
   )"
   grep -q '^unchanged:' <<< "$out"
   cmp -s "$envf" "${envf}.orig"
-  [[ ! -e "${dir}/systemctl.log" ]]
+  if [[ -e "${dir}/systemctl.log" ]] && grep -Eq '^(restart|reload) ' "${dir}/systemctl.log"; then
+    echo "did not expect restart/reload on unchanged feature enable" >&2
+    return 1
+  fi
 
   # 2. Disabling already-disabled feature is a no-op
+  rm -f "${dir}/systemctl.log"
   out="$(
     STUB_ENV_FILE="$envf" \
     STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
@@ -1915,9 +2008,13 @@ EOF
   )"
   grep -q '^unchanged:' <<< "$out"
   cmp -s "$envf" "${envf}.orig"
-  [[ ! -e "${dir}/systemctl.log" ]]
+  if [[ -e "${dir}/systemctl.log" ]] && grep -Eq '^(restart|reload) ' "${dir}/systemctl.log"; then
+    echo "did not expect restart/reload on unchanged feature disable" >&2
+    return 1
+  fi
 
   # 3. Re-enabling push with matching --push-max-bytes is a no-op
+  rm -f "${dir}/systemctl.log"
   out="$(
     STUB_ENV_FILE="$envf" \
     STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
@@ -1925,9 +2022,13 @@ EOF
   )"
   grep -q '^unchanged:' <<< "$out"
   cmp -s "$envf" "${envf}.orig"
-  [[ ! -e "${dir}/systemctl.log" ]]
+  if [[ -e "${dir}/systemctl.log" ]] && grep -Eq '^(restart|reload) ' "${dir}/systemctl.log"; then
+    echo "did not expect restart/reload on unchanged push enable" >&2
+    return 1
+  fi
 
   # 4. Disabling default-false feature when ENV_FILE does not exist leaves ENV_FILE absent
+  rm -f "${dir}/systemctl.log"
   local missing_env="${dir}/absent/gitrelay.env"
   out="$(
     STUB_SYSTEMCTL_LOG="${dir}/systemctl.log" \
@@ -1935,7 +2036,10 @@ EOF
   )"
   grep -q '^unchanged:' <<< "$out"
   [[ ! -e "$missing_env" ]]
-  [[ ! -e "${dir}/systemctl.log" ]]
+  if [[ -e "${dir}/systemctl.log" ]] && grep -Eq '^(restart|reload) ' "${dir}/systemctl.log"; then
+    echo "did not expect restart/reload on unchanged missing-env disable" >&2
+    return 1
+  fi
 
   # 5. Updating --push-max-bytes while ENABLE_PUSH is already true still rewrites ENV_FILE and restarts gitrelay
   out="$(
@@ -3200,26 +3304,37 @@ EOF
     run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "GoLang/Go.git"
   )"
   grep -q '^unchanged: golang/go already in ALLOWED_REPOS ' <<< "$out"
-  [[ ! -e "$sc_log" ]]
+  if [[ -e "$sc_log" ]] && grep -Eq '^(restart|reload) ' "$sc_log"; then
+    echo "did not expect restart/reload on unchanged allow-add" >&2
+    return 1
+  fi
   [[ "$(cat "$envf")" == "$before" ]]
 
   # Removing absent rule is a no-op
+  rm -f "$sc_log"
   out="$(
     STUB_ENV_FILE="$envf" \
     STUB_SYSTEMCTL_LOG="$sc_log" \
     run_ops "$dir" policy allow-remove --env-file "$envf" --bin "$bin" "other/repo"
   )"
   grep -q '^unchanged: other/repo not in ALLOWED_REPOS ' <<< "$out"
-  [[ ! -e "$sc_log" ]]
+  if [[ -e "$sc_log" ]] && grep -Eq '^(restart|reload) ' "$sc_log"; then
+    echo "did not expect restart/reload on unchanged allow-remove" >&2
+    return 1
+  fi
 
   # Clearing already-empty BLOCKED_REPOS is a no-op
+  rm -f "$sc_log"
   out="$(
     STUB_ENV_FILE="$envf" \
     STUB_SYSTEMCTL_LOG="$sc_log" \
     run_ops "$dir" policy block-clear --env-file "$envf" --bin "$bin"
   )"
   grep -q '^unchanged: BLOCKED_REPOS already empty ' <<< "$out"
-  [[ ! -e "$sc_log" ]]
+  if [[ -e "$sc_log" ]] && grep -Eq '^(restart|reload) ' "$sc_log"; then
+    echo "did not expect restart/reload on unchanged block-clear" >&2
+    return 1
+  fi
   [[ "$(cat "$envf")" == "$before" ]]
 }
 
@@ -3449,6 +3564,7 @@ EOF
   local out
   out="$(
     CURL_BIN="$curl_stub" \
+    STUB_ENV_FILE="$envf" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -q '^\[OK\] repo_policy: allow=my-org/\*,golang/go block=my-org/huge mode=allowlist-with-blocklist$' <<< "$out"
@@ -3458,6 +3574,7 @@ EOF
   printf 'LISTEN_ADDR=127.0.0.1:8080\n' > "$envf"
   out="$(
     CURL_BIN="$curl_stub" \
+    STUB_ENV_FILE="$envf" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty) mode=unrestricted$' <<< "$out"
@@ -3466,6 +3583,7 @@ EOF
   printf 'ALLOWED_REPOS=*/*\nBLOCKED_REPOS=good/repo\n' > "$envf"
   out="$(
     CURL_BIN="$curl_stub" \
+    STUB_ENV_FILE="$envf" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -q '^\[WARN\] repo_policy: allow=invalid block=good/repo mode=invalid (invalid rule in ALLOWED_REPOS: \*/\*)$' <<< "$out"
@@ -3495,6 +3613,7 @@ EOF
 
   out="$(
     CURL_BIN="$curl_stub" \
+    STUB_ENV_FILE="$envf" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -q '^\[OK\] repo_policy: allow=my-org/\* block=my-org/secret mode=allowlist-with-blocklist$' <<< "$out"
@@ -3522,6 +3641,7 @@ EOF
   # status reports [WARN] repo_policy and increments warn_count
   out="$(
     CURL_BIN="$curl_stub" \
+    STUB_ENV_FILE="$envf" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -q '^\[WARN\] repo_policy: allow=my-org/app block=my-org/\* mode=deny-all (ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*; all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories)$' <<< "$out"
@@ -3751,7 +3871,7 @@ ENABLE_RELEASE_DOWNLOAD=true
 ALLOWED_REPOS=my-org/*
 EOF
 
-  # 1. Journal has no "service started" entry -> no false drift warning
+  # 1. Journal has no "service started" entry on active unit -> [WARN] runtime drift unavailable
   cat > "$jfile" <<'EOF'
 {"level":"INFO","msg":"request completed","status":200}
 EOF
@@ -3761,11 +3881,12 @@ EOF
     STUB_JOURNAL_FILE="$jfile" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
+  grep -Fq '[WARN] runtime drift: unable to verify against active startup log (no "service started" entry found in journalctl)' <<< "$out"
   grep -q '^\[OK\] features: ' <<< "$out"
   grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty) mode=allowlist-only$' <<< "$out"
-  grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
 
-  # 2. journalctl failure -> no false drift warning on features or repo_policy
+  # 2. journalctl failure on active unit -> [WARN] runtime drift unavailable + journalctl read failure
   local fail_jctl="${dir}/stubs/journalctl-fail"
   cat > "$fail_jctl" <<'EOF'
 #!/usr/bin/env bash
@@ -3777,10 +3898,11 @@ EOF
     JOURNALCTL_BIN="$fail_jctl" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
+  grep -Fq '[WARN] runtime drift: unable to verify against active startup log (no "service started" entry found in journalctl)' <<< "$out"
   grep -q '^\[OK\] features: ' <<< "$out"
   grep -q '^\[OK\] repo_policy: allow=my-org/\* block=(empty) mode=allowlist-only$' <<< "$out"
   grep -q '^\[WARN\] failed to read journalctl for gitrelay$' <<< "$out"
-  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=2$' <<< "$out"
 
   # 3. gitrelay systemd unit inactive -> drift check skipped even when startup log mismatches
   local inactive_sc="${dir}/stubs/systemctl-inactive"
@@ -3857,6 +3979,285 @@ EOF
   grep -q '^Summary: failures=0, warnings=2$' <<< "$out"
 }
 
+test_status_runtime_drift_invocation_id_and_timestamp_beyond_500_lines() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  local jfile="${dir}/journal_busy.log"
+  local j_log="${dir}/journal_args.log"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
+
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_RELEASE_DOWNLOAD=true
+EOF
+
+  # Build a journal with 1 startup line (release_download_enabled=false) followed by 600 request lines
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","auth_passthrough":false,"push_enabled":false,"git_push_max_bytes":134217728,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false}\n' > "$jfile"
+  awk 'BEGIN { for (i = 1; i <= 600; i++) printf "{\"level\":\"INFO\",\"msg\":\"request\",\"status\":200,\"seq\":%d}\n", i }' >> "$jfile"
+
+  # Custom journalctl stub that honors -n N (simulating real journald tail truncation)
+  # while returning the full invocation log when _SYSTEMD_INVOCATION_ID= or --since is passed without -n.
+  local jctl_stub="${dir}/stubs/journalctl_windowed"
+  cat > "$jctl_stub" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${STUB_JOURNAL_LOG:-}" ]]; then
+  echo "$*" >> "$STUB_JOURNAL_LOG"
+fi
+n_val=""
+while (( $# > 0 )); do
+  case "$1" in
+    -n)
+      n_val="${2:-}"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+if [[ -n "$n_val" ]]; then
+  tail -n "$n_val" "$STUB_JOURNAL_FILE"
+else
+  cat "$STUB_JOURNAL_FILE"
+fi
+EOF
+  chmod 0755 "$jctl_stub"
+
+  # 1. With InvocationID available, ops.sh queries by _SYSTEMD_INVOCATION_ID and detects drift past 600 lines
+  local out
+  out="$(
+    CURL_BIN="$curl_stub" \
+    JOURNALCTL_BIN="$jctl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    STUB_JOURNAL_LOG="$j_log" \
+    STUB_SYSTEMCTL_INVOCATION_ID="0123456789abcdef0123456789abcdef" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq '_SYSTEMD_INVOCATION_ID=0123456789abcdef0123456789abcdef' "$j_log"
+  grep -Fq '[WARN] features: ' <<< "$out"
+  grep -Fq 'runtime drift: release_download_enabled(disk=true, running=false); run systemctl restart gitrelay' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+
+  # 2. Without InvocationID, ops.sh falls back to ActiveEnterTimestamp (--since) and still detects drift past 600 lines
+  : > "$j_log"
+  out="$(
+    CURL_BIN="$curl_stub" \
+    JOURNALCTL_BIN="$jctl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    STUB_JOURNAL_LOG="$j_log" \
+    STUB_SYSTEMCTL_ACTIVE_ENTER_TS="Thu 2026-01-01 00:00:00 UTC" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq -- '--since Thu 2026-01-01 00:00:00 UTC' "$j_log"
+  grep -Fq 'runtime drift: release_download_enabled(disk=true, running=false); run systemctl restart gitrelay' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+}
+
+test_status_runtime_drift_policy_digests_and_canonical_equivalence() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  local jfile="${dir}/journal_digest.log"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
+
+  local allow_sha block_sha
+  allow_sha="$(printf '%s' 'golang/go,my-org/*' | sha256sum | awk '{print tolower($1)}')"
+  block_sha="$(printf '%s' 'my-org/secret' | sha256sum | awk '{print tolower($1)}')"
+
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","auth_passthrough":false,"push_enabled":false,"git_push_max_bytes":134217728,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":true,"repo_blocklist_enabled":true,"repo_allowlist_sha256":"%s","repo_blocklist_sha256":"%s"}\n' \
+    "$allow_sha" "$block_sha" > "$jfile"
+
+  # 1. Reordered, mixed-case, whitespace, .git suffix, and duplicate rules match canonical digest -> [OK]
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ALLOWED_REPOS= MY-ORG/* , GoLang/Go.git , my-org/*
+BLOCKED_REPOS= My-Org/Secret.GIT
+EOF
+  local out
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\*,golang/go block=my-org/secret mode=allowlist-with-blocklist$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
+
+  # 2. Replacing a rule inside non-empty ALLOWED_REPOS triggers digest drift [WARN]
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ALLOWED_REPOS=my-org/*,golang/tools
+BLOCKED_REPOS=my-org/secret
+EOF
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq '[WARN] repo_policy: allow=my-org/*,golang/tools block=my-org/secret mode=allowlist-with-blocklist (runtime drift: repo_allowlist_sha256(' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+
+  # 3. Adding a rule to non-empty BLOCKED_REPOS triggers blocklist digest drift [WARN]
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ALLOWED_REPOS=my-org/*,golang/go
+BLOCKED_REPOS=my-org/secret,other/bad
+EOF
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq 'runtime drift: repo_blocklist_sha256(' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+}
+
+test_status_runtime_drift_listen_addr_and_push_max_bytes() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  local jfile="${dir}/journal_listen.log"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
+
+  local empty_sha
+  empty_sha="$(printf '' | sha256sum | awk '{print tolower($1)}')"
+
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:18080
+ENABLE_AUTH_PASSTHROUGH=true
+ENABLE_PUSH=true
+GIT_PUSH_MAX_BYTES=67108864
+EOF
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","auth_passthrough":true,"push_enabled":true,"git_push_max_bytes":134217728,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false,"repo_allowlist_sha256":"%s","repo_blocklist_sha256":"%s"}\n' \
+    "$empty_sha" "$empty_sha" > "$jfile"
+
+  local out
+  out="$(
+    CURL_BIN="$curl_stub" \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq '[WARN] features: ' <<< "$out"
+  grep -Fq 'runtime drift: git_push_max_bytes(disk=67108864, running=134217728); run systemctl restart gitrelay' <<< "$out"
+  grep -Fq '[WARN] listen: runtime drift: listen(disk=127.0.0.1:18080, running=127.0.0.1:8080); run systemctl restart gitrelay' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=2$' <<< "$out"
+}
+
+test_feature_and_policy_reconcile_live_runtime_drift() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local sc_log="${dir}/systemctl.log"
+  local restarted_flag="${dir}/restarted.flag"
+
+  # Custom systemctl stub that creates restarted_flag on restart
+  local sc_stub="${dir}/stubs/systemctl_reconcile"
+  cat > "$sc_stub" <<EOF
+#!/usr/bin/env bash
+if [[ -n "\${STUB_SYSTEMCTL_LOG:-}" ]]; then
+  echo "\$*" >> "\$STUB_SYSTEMCTL_LOG"
+fi
+case "\${1:-}" in
+  restart)
+    : > "${restarted_flag}"
+    exit 0
+    ;;
+  is-active)
+    if [[ "\${2:-}" != "--quiet" ]]; then
+      echo "active"
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+  chmod 0755 "$sc_stub"
+
+  # Custom journalctl stub: before restart returns stale startup log, after restart delegates to default stub
+  local jctl_stub="${dir}/stubs/journalctl_reconcile"
+  cat > "$jctl_stub" <<EOF
+#!/usr/bin/env bash
+if [[ -f "${restarted_flag}" ]]; then
+  exec "${dir}/stubs/journalctl" "\$@"
+fi
+cat "\$STUB_STALE_JOURNAL_FILE"
+EOF
+  chmod 0755 "$jctl_stub"
+
+  local stale_j="${dir}/stale.log"
+  local empty_sha
+  empty_sha="$(printf '' | sha256sum | awk '{print tolower($1)}')"
+
+  # 1. feature enable reconciles drifted live process when disk already has ENABLE_RELEASE_DOWNLOAD=true
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ENABLE_RELEASE_DOWNLOAD=true
+EOF
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","auth_passthrough":false,"push_enabled":false,"git_push_max_bytes":134217728,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false,"repo_allowlist_sha256":"%s","repo_blocklist_sha256":"%s"}\n' \
+    "$empty_sha" "$empty_sha" > "$stale_j"
+  rm -f "$restarted_flag" "$sc_log"
+
+  local out
+  out="$(
+    SYSTEMCTL_BIN="$sc_stub" \
+    JOURNALCTL_BIN="$jctl_stub" \
+    STUB_STALE_JOURNAL_FILE="$stale_j" \
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" feature enable --env-file "$envf" --bin "$bin" release-download
+  )"
+  grep -q '^reconciled: release-download ' <<< "$out"
+  grep -q '^\[OK\] startup log verified:' <<< "$out"
+  grep -q '^restart gitrelay$' "$sc_log"
+
+  # 2. policy allow-add reconciles drifted live process when disk already contains the rule
+  local old_allow_sha
+  old_allow_sha="$(printf '%s' 'other-org/*' | sha256sum | awk '{print tolower($1)}')"
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ALLOWED_REPOS=my-org/*
+EOF
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","auth_passthrough":false,"push_enabled":false,"git_push_max_bytes":134217728,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":true,"repo_blocklist_enabled":false,"repo_allowlist_sha256":"%s","repo_blocklist_sha256":"%s"}\n' \
+    "$old_allow_sha" "$empty_sha" > "$stale_j"
+  rm -f "$restarted_flag" "$sc_log"
+
+  out="$(
+    SYSTEMCTL_BIN="$sc_stub" \
+    JOURNALCTL_BIN="$jctl_stub" \
+    STUB_STALE_JOURNAL_FILE="$stale_j" \
+    STUB_ENV_FILE="$envf" \
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "my-org/*"
+  )"
+  grep -q '^reconciled: ALLOWED_REPOS ' <<< "$out"
+  grep -q '^\[OK\] startup log verified: repo_allowlist_enabled=true repo_blocklist_enabled=false$' <<< "$out"
+  grep -q '^restart gitrelay$' "$sc_log"
+
+  # 3. policy modify rolls back when startup log has matching boolean but mismatched digest
+  local bad_digest_j="${dir}/bad_digest.log"
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","repo_allowlist_enabled":true,"repo_blocklist_enabled":false,"repo_allowlist_sha256":"%s","repo_blocklist_sha256":"%s"}\n' \
+    "$old_allow_sha" "$empty_sha" > "$bad_digest_j"
+  local err_out=""
+  if err_out="$(
+    STUB_JOURNAL_FILE="$bad_digest_j" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "golang/go" 2>&1
+  )"; then
+    echo "expected policy allow-add to fail on startup log digest mismatch" >&2
+    return 1
+  fi
+  grep -Fq 'repo_allowlist_sha256(expected=' <<< "$err_out"
+  grep -q '^ALLOWED_REPOS=my-org/\*$' "$envf"
+}
+
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
 run_test "help documents new commands and flags" test_help_output
 run_test "upgrade succeeds on x86_64/amd64 with backup and atomic swap" test_upgrade_success_amd64
@@ -3920,8 +4321,12 @@ run_test "policy rolls back env file on restart, healthcheck, or startup log mis
 run_test "status reports repo_policy state/warnings and rejected_repo_policy metric" test_status_reports_repo_policy_and_rejected_metric
 run_test "status detects runtime feature drift against startup logs and stays OK when matching" test_status_runtime_drift_matching_and_feature_drift
 run_test "status detects runtime repo_policy enable and disable drift against startup logs" test_status_runtime_drift_policy_enable_and_disable
-run_test "status skips runtime drift warnings when startup logs are absent or gitrelay is inactive" test_status_runtime_drift_absent_logs_and_inactive_unit
+run_test "status skips runtime drift warnings when gitrelay is inactive and warns when active startup log is absent" test_status_runtime_drift_absent_logs_and_inactive_unit
 run_test "status runtime drift tolerates absent default flags on older binaries and warns on non-default disk values" test_status_runtime_drift_older_binary_compatibility
+run_test "status detects runtime drift beyond 500 lines via InvocationID and ActiveEnterTimestamp fallback" test_status_runtime_drift_invocation_id_and_timestamp_beyond_500_lines
+run_test "status detects policy rule drift via canonical SHA-256 digests and ignores order/case/whitespace" test_status_runtime_drift_policy_digests_and_canonical_equivalence
+run_test "status detects LISTEN_ADDR and GIT_PUSH_MAX_BYTES runtime drift" test_status_runtime_drift_listen_addr_and_push_max_bytes
+run_test "feature and policy commands reconcile live runtime drift and verify policy digests" test_feature_and_policy_reconcile_live_runtime_drift
 run_test "policy list, modify, and status report deterministic shadowing and deny-all warnings" test_policy_shadowing_warnings_list_modify_and_status
 
 finish_tests
