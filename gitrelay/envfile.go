@@ -58,12 +58,13 @@ func isReadableRegularFile(path string) bool {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	return err == nil && !info.IsDir()
+	return err == nil && info.Mode().IsRegular()
 }
 
 // parseEnvFile reads and parses a systemd-style EnvironmentFile without shell execution,
-// variable expansion, or glob expansion. Syntax and unknown-key errors never include raw values.
-func parseEnvFile(path string) (map[string]string, error) {
+// variable expansion, or glob expansion. When strictKeys is true, unknown keys are rejected;
+// when false, unknown keys are ignored. Syntax and unknown-key errors never include raw values.
+func parseEnvFile(path string, strictKeys bool) (map[string]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("read env file %q: %w", path, err)
@@ -83,10 +84,10 @@ func parseEnvFile(path string) (map[string]string, error) {
 	if len(data) > maxEnvFileBytes {
 		return nil, fmt.Errorf("read env file %q: file exceeds %d bytes", path, maxEnvFileBytes)
 	}
-	return parseEnvContent(path, data)
+	return parseEnvContent(path, data, strictKeys)
 }
 
-func parseEnvContent(path string, data []byte) (map[string]string, error) {
+func parseEnvContent(path string, data []byte, strictKeys bool) (map[string]string, error) {
 	content := strings.TrimPrefix(string(data), "\xef\xbb\xbf")
 	values := make(map[string]string)
 	var errs []error
@@ -110,7 +111,9 @@ func parseEnvContent(path string, data []byte) (map[string]string, error) {
 			continue
 		}
 		if _, allowed := allowedEnvFileKeys[key]; !allowed {
-			errs = append(errs, fmt.Errorf("%s:%d: unknown configuration key %q", path, lineNum, key))
+			if strictKeys {
+				errs = append(errs, fmt.Errorf("%s:%d: unknown configuration key %q", path, lineNum, key))
+			}
 			continue
 		}
 		val, err := parseEnvValue(rawVal)

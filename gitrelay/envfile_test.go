@@ -27,7 +27,7 @@ func TestParseEnvContentValid(t *testing.T) {
 		"MAX_CONCURRENT=16",
 	}, "\n")
 
-	got, err := parseEnvContent("test.env", []byte(input))
+	got, err := parseEnvContent("test.env", []byte(input), true)
 	if err != nil {
 		t.Fatalf("parseEnvContent() unexpected err = %v", err)
 	}
@@ -110,7 +110,7 @@ func TestParseEnvContentErrorsAndNoSecretLeakage(t *testing.T) {
 		`BLOCKED_REPOS='unterminated_` + secret,
 	}, "\n")
 
-	vals, err := parseEnvContent("/etc/gitrelay/gitrelay.env", []byte(input))
+	vals, err := parseEnvContent("/etc/gitrelay/gitrelay.env", []byte(input), true)
 	if err == nil {
 		t.Fatal("parseEnvContent() expected error, got nil")
 	}
@@ -141,7 +141,7 @@ func TestParseEnvContentErrorsAndNoSecretLeakage(t *testing.T) {
 
 func TestParseEnvFileErrors(t *testing.T) {
 	t.Run("missing_file", func(t *testing.T) {
-		_, err := parseEnvFile(filepath.Join(t.TempDir(), "missing.env"))
+		_, err := parseEnvFile(filepath.Join(t.TempDir(), "missing.env"), true)
 		if err == nil || !strings.Contains(err.Error(), "missing.env") {
 			t.Fatalf("parseEnvFile(missing) err = %v", err)
 		}
@@ -149,7 +149,7 @@ func TestParseEnvFileErrors(t *testing.T) {
 
 	t.Run("directory_path", func(t *testing.T) {
 		dir := t.TempDir()
-		_, err := parseEnvFile(dir)
+		_, err := parseEnvFile(dir, true)
 		if err == nil || !strings.Contains(err.Error(), "is a directory") {
 			t.Fatalf("parseEnvFile(dir) err = %v", err)
 		}
@@ -164,11 +164,63 @@ func TestParseEnvFileErrors(t *testing.T) {
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := parseEnvFile(path)
+		_, err := parseEnvFile(path, true)
 		if err == nil || !strings.Contains(err.Error(), "exceeds") {
 			t.Fatalf("parseEnvFile(huge) err = %v", err)
 		}
 	})
+}
+
+func TestParseEnvContentNonStrictIgnoresUnknownKeys(t *testing.T) {
+	input := strings.Join([]string{
+		"LISTEN_ADDR=127.0.0.1:19090",
+		"FUTURE_RELEASE_KEY=enabled",
+		"GOGC=50",
+		"TZ=UTC",
+	}, "\n")
+
+	got, err := parseEnvContent("rollback.env", []byte(input), false)
+	if err != nil {
+		t.Fatalf("parseEnvContent(strictKeys=false) unexpected err = %v", err)
+	}
+	if len(got) != 1 || got["LISTEN_ADDR"] != "127.0.0.1:19090" {
+		t.Fatalf("got = %#v, want only LISTEN_ADDR", got)
+	}
+
+	// Malformed lines and invalid quotes on known keys are still rejected when strictKeys=false.
+	bad := "FUTURE_KEY=ok\nNO_EQUALS\nLISTEN_ADDR=\"unterminated\n"
+	_, err = parseEnvContent("bad.env", []byte(bad), false)
+	if err == nil || !strings.Contains(err.Error(), "missing '='") || !strings.Contains(err.Error(), "unterminated double-quoted value") {
+		t.Fatalf("parseEnvContent(bad, strictKeys=false) err = %v", err)
+	}
+}
+
+func TestIsReadableRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	regPath := filepath.Join(dir, "gitrelay.env")
+	if err := os.WriteFile(regPath, []byte("LISTEN_ADDR=127.0.0.1:8080\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link.env")
+	if err := os.Symlink(regPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if !isReadableRegularFile(regPath) {
+		t.Fatalf("isReadableRegularFile(%q) = false, want true", regPath)
+	}
+	if !isReadableRegularFile(linkPath) {
+		t.Fatalf("isReadableRegularFile(%q) = false, want true for symlink to regular file", linkPath)
+	}
+	if isReadableRegularFile(dir) {
+		t.Fatalf("isReadableRegularFile(%q) = true, want false for directory", dir)
+	}
+	if isReadableRegularFile(filepath.Join(dir, "missing.env")) {
+		t.Fatal("isReadableRegularFile(missing) = true, want false")
+	}
+	if isReadableRegularFile(os.DevNull) {
+		t.Fatalf("isReadableRegularFile(%q) = true, want false for device file", os.DevNull)
+	}
 }
 
 func TestParseEnvFileExample(t *testing.T) {

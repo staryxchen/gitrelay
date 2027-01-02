@@ -617,7 +617,7 @@ func TestChildProcess(t *testing.T) {
 	}))
 	t.Cleanup(hcSrv.Close)
 	hcEnv := filepath.Join(envDir, "hc.env")
-	if err := os.WriteFile(hcEnv, []byte("LISTEN_ADDR="+strings.TrimPrefix(hcSrv.URL, "http://")+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(hcEnv, []byte("LISTEN_ADDR="+strings.TrimPrefix(hcSrv.URL, "http://")+"\nFUTURE_KEY=true\nGOGC=50\nTZ=UTC\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	code, stdout, stderr = runCoverChild(t, "healthcheck --env-file "+hcEnv, []string{"LISTEN_ADDR=0.0.0.0:99999"}, nil)

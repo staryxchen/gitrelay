@@ -151,7 +151,7 @@ func loadConfig() (config, error) {
 }
 
 func loadConfigFromEnvFile(path string) (config, error) {
-	envMap, parseErr := parseEnvFile(path)
+	envMap, parseErr := parseEnvFile(path, true)
 	if parseErr != nil {
 		var cfgErr *configError
 		if !errors.As(parseErr, &cfgErr) {
@@ -267,7 +267,7 @@ func resolveListenAddr() string {
 }
 
 func resolveListenAddrFromEnvFile(path string) (string, error) {
-	envMap, err := parseEnvFile(path)
+	envMap, err := parseEnvFile(path, false)
 	if err != nil {
 		return "", err
 	}

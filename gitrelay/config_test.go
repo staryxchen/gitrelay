@@ -636,5 +636,18 @@ func TestLoadConfigFromEnvFileIsolationAndValidation(t *testing.T) {
 		if err != nil || addr != defaultListenAddr {
 			t.Fatalf("resolveListenAddrFromEnvFile(unset) = (%q, %v), want %q", addr, err, defaultListenAddr)
 		}
+
+		unknownKeysPath := filepath.Join(dir, "rollback.env")
+		rollbackContent := "LISTEN_ADDR=127.0.0.1:19091\nFUTURE_FLAG=true\nGOGC=50\nTZ=UTC\n"
+		if err := os.WriteFile(unknownKeysPath, []byte(rollbackContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		addr, err = resolveListenAddrFromEnvFile(unknownKeysPath)
+		if err != nil || addr != "127.0.0.1:19091" {
+			t.Fatalf("resolveListenAddrFromEnvFile(unknown keys) = (%q, %v), want 127.0.0.1:19091", addr, err)
+		}
+		if _, err := loadConfigFromEnvFile(unknownKeysPath); err == nil || !strings.Contains(err.Error(), `unknown configuration key "FUTURE_FLAG"`) {
+			t.Fatalf("loadConfigFromEnvFile(unknown keys) err = %v, want unknown key error", err)
+		}
 	})
 }
