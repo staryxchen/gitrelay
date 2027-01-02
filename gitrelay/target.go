@@ -92,19 +92,25 @@ func infoRefsQueryError(allowPush bool) error {
 	return errors.New("missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack")
 }
 
+func unsupportedGitHubAPIPathError(allowReleaseMetadata bool) error {
+	if allowReleaseMetadata {
+		return errors.New("unsupported GitHub API path: expected /repos/<owner>/<repo>/releases, /releases/latest, /releases/tags/<tag>, /releases/<id>, or /tags")
+	}
+	return errors.New("unsupported GitHub API path: " + errReleaseMetadataDisabled.Error())
+}
+
 var (
-	errUnsupportedRedirect      = errors.New("unsupported upstream redirect")
-	errRedirectLoop             = errors.New("upstream redirect loop")
-	errRedirectLimit            = errors.New("upstream redirect limit exceeded")
-	errFeatureDisabled          = errors.New("feature disabled")
-	errAuthPassthroughDisabled  = featureDisabledError("authentication passthrough is disabled on this relay")
-	errPushDisabled             = featureDisabledError("git push is disabled on this relay")
-	errReleaseDisabled          = featureDisabledError("release downloads are disabled on this relay")
-	errArchiveDisabled          = featureDisabledError("archive downloads are disabled on this relay")
-	errRawDisabled              = featureDisabledError("raw downloads are disabled on this relay")
-	errLFSDisabled              = featureDisabledError("git lfs is disabled on this relay")
-	errReleaseMetadataDisabled  = featureDisabledError("release metadata proxy is disabled on this relay")
-	errUnsupportedGitHubAPIPath = errors.New("unsupported GitHub API path: expected /repos/<owner>/<repo>/releases, /releases/latest, /releases/tags/<tag>, /releases/<id>, or /tags")
+	errUnsupportedRedirect     = errors.New("unsupported upstream redirect")
+	errRedirectLoop            = errors.New("upstream redirect loop")
+	errRedirectLimit           = errors.New("upstream redirect limit exceeded")
+	errFeatureDisabled         = errors.New("feature disabled")
+	errAuthPassthroughDisabled = featureDisabledError("authentication passthrough is disabled on this relay")
+	errPushDisabled            = featureDisabledError("git push is disabled on this relay")
+	errReleaseDisabled         = featureDisabledError("release downloads are disabled on this relay")
+	errArchiveDisabled         = featureDisabledError("archive downloads are disabled on this relay")
+	errRawDisabled             = featureDisabledError("raw downloads are disabled on this relay")
+	errLFSDisabled             = featureDisabledError("git lfs is disabled on this relay")
+	errReleaseMetadataDisabled = featureDisabledError("release metadata proxy is disabled on this relay")
 )
 
 func isASCIIAlphaNum(b byte) bool {
@@ -528,7 +534,7 @@ func parseReleaseMetadataTarget(method string, u *url.URL, allowReleaseMetadata 
 	}
 	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
 	if len(escapedParts) < 4 || escapedParts[0] != "repos" || slices.Contains(escapedParts, "") {
-		return target{}, errUnsupportedGitHubAPIPath
+		return target{}, unsupportedGitHubAPIPathError(allowReleaseMetadata)
 	}
 	owner, okOwner := decodePathSegment(escapedParts[1])
 	repo, okRepo := decodePathSegment(escapedParts[2])
@@ -566,7 +572,7 @@ func parseReleaseMetadataTarget(method string, u *url.URL, allowReleaseMetadata 
 		apiPath = "/repos/" + owner + "/" + repo + "/tags"
 		allowPaging = true
 	default:
-		return target{}, errUnsupportedGitHubAPIPath
+		return target{}, unsupportedGitHubAPIPathError(allowReleaseMetadata)
 	}
 	var canonicalQuery string
 	if allowPaging {
@@ -621,6 +627,9 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 			}
 			owner, repo, rawPath, ok := parseRawHostPath(u)
 			if !ok {
+				if !allowRaw {
+					return target{}, errors.New("invalid raw file download path: " + errRawDisabled.Error())
+				}
 				return target{}, errors.New("invalid raw file download path: expected /<owner>/<repo>/<ref>/<path>")
 			}
 			if !allowRaw {
@@ -769,6 +778,9 @@ func parseGitHubDownloadTarget(
 	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
 	downloadPath, ok := parsePath(owner, repo, escapedParts)
 	if !ok {
+		if !allowed {
+			return target{}, errors.New("invalid " + label + " path: " + disabledErr.Error())
+		}
 		return target{}, errors.New("invalid " + label + " path: expected " + formatHint)
 	}
 	if !allowed {

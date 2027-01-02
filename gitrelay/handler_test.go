@@ -5433,14 +5433,15 @@ func TestRouteMethodMismatch405AndAllow(t *testing.T) {
 
 func TestActionableURLHints400(t *testing.T) {
 	tests := []struct {
-		name          string
-		path          string
-		enablePush    bool
-		enableRelease bool
-		enableRaw     bool
-		enableLFS     bool
-		wantBody      string
-		forbid        []string
+		name                  string
+		path                  string
+		enablePush            bool
+		enableRelease         bool
+		enableRaw             bool
+		enableLFS             bool
+		enableReleaseMetadata bool
+		wantBody              string
+		forbid                []string
 	}{
 		{
 			name:     "bare_repo_default",
@@ -5508,16 +5509,30 @@ func TestActionableURLHints400(t *testing.T) {
 			forbid:   []string{"secret-org", "secret-repo"},
 		},
 		{
-			name:     "malformed_api_metadata_path",
+			name:     "malformed_api_metadata_path_disabled",
 			path:     "/https://api.github.com/repos/secret-org/secret-repo/issues",
-			wantBody: "unsupported GitHub API path: expected /repos/<owner>/<repo>/releases, /releases/latest, /releases/tags/<tag>, /releases/<id>, or /tags\n",
-			forbid:   []string{"secret-org", "secret-repo", "issues"},
+			wantBody: "unsupported GitHub API path: release metadata proxy is disabled on this relay\n",
+			forbid:   []string{"expected", "secret-org", "secret-repo", "issues"},
 		},
 		{
-			name:     "malformed_raw_host_path",
+			name:                  "malformed_api_metadata_path_enabled",
+			path:                  "/https://api.github.com/repos/secret-org/secret-repo/issues",
+			enableReleaseMetadata: true,
+			wantBody:              "unsupported GitHub API path: expected /repos/<owner>/<repo>/releases, /releases/latest, /releases/tags/<tag>, /releases/<id>, or /tags\n",
+			forbid:                []string{"secret-org", "secret-repo", "issues"},
+		},
+		{
+			name:     "malformed_raw_host_path_disabled",
 			path:     "/https://raw.githubusercontent.com/secret-org/secret-repo/main",
-			wantBody: "invalid raw file download path: expected /<owner>/<repo>/<ref>/<path>\n",
-			forbid:   []string{"secret-org", "secret-repo", "main"},
+			wantBody: "invalid raw file download path: raw downloads are disabled on this relay\n",
+			forbid:   []string{"expected", "secret-org", "secret-repo", "main"},
+		},
+		{
+			name:      "malformed_raw_host_path_enabled",
+			path:      "/https://raw.githubusercontent.com/secret-org/secret-repo/main",
+			enableRaw: true,
+			wantBody:  "invalid raw file download path: expected /<owner>/<repo>/<ref>/<path>\n",
+			forbid:    []string{"secret-org", "secret-repo", "main"},
 		},
 		{
 			name:     "info_refs_unknown_service_no_echo",
@@ -5538,6 +5553,7 @@ func TestActionableURLHints400(t *testing.T) {
 			cfg.EnableReleaseDownload = tt.enableRelease
 			cfg.EnableRawDownload = tt.enableRaw
 			cfg.EnableLFS = tt.enableLFS
+			cfg.EnableReleaseMetadata = tt.enableReleaseMetadata
 
 			logger, logs := newTestLogger()
 			h := newHandler(cfg, handlerOptions{Client: noUpstreamClient(t, nil), Logger: logger})
