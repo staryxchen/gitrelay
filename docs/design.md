@@ -24,7 +24,7 @@
 ## ADR-3 无状态流式转发与低配 VPS 资源裁剪
 
 - **决策**：不设本地磁盘缓存，不落盘临时 packfile；使用 `sync.Pool` 复用 32 KiB 缓冲逐块流式转发并立即 `Flush`；上下游 `gzip` 请求与响应原样透传，不在进程内解压。
-- **原因与取舍**：低配 VPS 磁盘与内存都有限，磁盘缓存会引入淘汰策略、锁竞争、残缺缓存清理和冷热膨胀等一整套状态复杂度。流式转发配合全局并发槽（默认 `8`）、令牌桶限流（默认 `10 req/s`、突发 `20`）、请求体上限（`git-upload-pack` 默认 `32 MiB`，`git-receive-pack` 默认 `128 MiB`）、Git `POST` 请求体单次读取空闲超时（通过 `http.ResponseController.SetReadDeadline` 施加默认 `10s` 空闲读超时，超时返回 `408 Request Timeout`、`Connection: close` 且 `error_kind="request_timeout"` 并释放并发槽，读取完成后重置为 `time.Time{}` 以保留 Keep-Alive 复用）与 `systemd` 内存配额（`GOMEMLIMIT=128MiB`、`MemoryHigh=128M`、`MemoryMax=192M`），可以把最坏情况资源占用锁死在可控区间，同时避免压缩炸弹攻击与慢速/停滞请求体长期占满并发槽。
+- **原因与取舍**：低配 VPS 磁盘与内存都有限，磁盘缓存会引入淘汰策略、锁竞争、残缺缓存清理和冷热膨胀等一整套状态复杂度。流式转发配合全局并发槽（默认 `8`）、令牌桶限流（默认 `10 req/s`、突发 `20`）、请求体上限（`git-upload-pack` 默认 `32 MiB`，`git-receive-pack` 默认 `128 MiB`）、Git `POST` 请求体读取保护（通过 `http.ResponseController.SetReadDeadline` 施加默认 `10s` 单次空闲读超时并按总读取时长上限钳位——`git-upload-pack` 默认 `5m`、`git-receive-pack` 默认 `15m`——同时在初始宽限窗口 `20s` 后按 `10s` 窗口强制至少 `1 KiB/s` 最低吞吐；任一超时或慢速滴流触发时返回 `408 Request Timeout`、`Connection: close` 且 `error_kind="request_timeout"` 并释放并发槽，读取完成后重置为 `time.Time{}` 以保留 Keep-Alive 复用）与 `systemd` 内存配额（`GOMEMLIMIT=128MiB`、`MemoryHigh=128M`、`MemoryMax=192M`），可以把最坏情况资源占用锁死在可控区间，同时避免压缩炸弹攻击与慢速/停滞请求体长期占满并发槽。
 - **接受的代价**：多个客户端重复克隆同一大仓库时每次都会回源 GitHub，无法复用本地磁盘缓存。
 - **重估条件**：当团队级高频重复拉取同一超大仓库、且部署机器具备独立大容量存储与足够内存时，再评估是否单独引入外部缓存层。
 
