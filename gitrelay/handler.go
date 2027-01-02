@@ -1069,16 +1069,16 @@ func renderLandingPage(cfg config) string {
 	b.WriteString("  git_clone: git clone https://relay.example.com/https://github.com/<owner>/<repo>.git\n")
 	b.WriteString("  git_instead_of: git config --global url.\"https://relay.example.com/https://github.com/\".insteadOf \"https://github.com/\"\n")
 	if cfg.EnableReleaseDownload {
-		b.WriteString("  release_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>\n")
+		b.WriteString("  release_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>\n")
 	}
 	if cfg.EnableArchiveDownload {
-		b.WriteString("  archive_download: curl -fLO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz\n")
+		b.WriteString("  archive_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz\n")
 	}
 	if cfg.EnableRawDownload {
-		b.WriteString("  raw_download: curl -fsSL https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>\n")
+		b.WriteString("  raw_download: curl -fsS https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>\n")
 	}
 	if cfg.EnableReleaseMetadata {
-		b.WriteString("  release_metadata: curl -fsSL https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest\n")
+		b.WriteString("  release_metadata: curl -fsS https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest\n")
 	}
 	b.WriteString("\nunsupported:\n")
 	b.WriteString("  - GitHub web pages (HTML)\n")

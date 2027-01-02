@@ -90,9 +90,17 @@ GIT_TERMINAL_PROMPT=0 git \
 
 ## 4. 常见工具链适配
 
-- **Git 子模块（`git submodule`）**：`.gitmodules` 中使用 `https://github.com/...` 的子模块会自动继承全局 `url.<relay>.insteadOf` 配置。
-- **Go 模块拉取（`go get`）**：当为私有仓库设置了 `GOPRIVATE=github.com/ORG/*` 时，`go` 会直接调用本机 `git` 拉取代码，自动复用上述 `insteadOf` 与 `credential.helper`。
-- **公开 GitHub Release 资产流式下载（需服务端开启 `ENABLE_RELEASE_DOWNLOAD=true`）**：直接在中继域名后拼接原始公开 Release 资产地址（支持 `/releases/download/<tag>/<asset>`、`/releases/latest/download/<asset>`、`HEAD` 探测与 `Range` 断点续传；仅限公开资产，不支持私有 Release）。其中 `/releases/download/<tag>/<asset>` 支持含 `/` 的多段标签与 `%2F` 编码标签（如 `pkg/v1.0.0` 或 `pkg%2Fv1.0.0`，服务端会将 `%2F` 规范化为 `/`），展开后路径总段数不超过 16 段且规范化路径不超过 512 字节，`<asset>` 不允许包含 `%2F`；`/releases/latest/download/<asset>` 仍严格限定为 6 段：
+### Git 子模块（`git submodule`）
+
+`.gitmodules` 中使用 `https://github.com/...` 的子模块会自动继承全局 `url.<relay>.insteadOf` 配置。
+
+### Go 模块拉取（`go get`）
+
+当为私有仓库设置了 `GOPRIVATE=github.com/ORG/*` 时，`go` 会直接调用本机 `git` 拉取代码，自动复用上述 `insteadOf` 与 `credential.helper`。
+
+### 公开 GitHub Release 资产流式下载（需服务端开启 `ENABLE_RELEASE_DOWNLOAD=true`）
+
+直接在中继域名后拼接原始公开 Release 资产地址（支持 `/releases/download/<tag>/<asset>`、`/releases/latest/download/<asset>`、`HEAD` 探测、`Range` 断点续传与基于 `If-None-Match` / `If-Modified-Since` 的 `304 Not Modified` 条件缓存；仅限公开资产，不支持私有 Release）。其中 `/releases/download/<tag>/<asset>` 支持含 `/` 的多段标签与 `%2F` 编码标签（如 `pkg/v1.0.0` 或 `pkg%2Fv1.0.0`，服务端会将 `%2F` 规范化为 `/`），展开后路径总段数不超过 16 段且规范化路径不超过 512 字节，`<asset>` 不允许包含 `%2F`；`/releases/latest/download/<asset>` 仍严格限定为 6 段：
 
 ```sh
 curl -f -C - -o asset.tar.xz \
@@ -105,7 +113,9 @@ curl -fI \
   https://relay.example.com/https://github.com/OWNER/REPO/releases/latest/download/asset.tar.xz
 ```
 
-- **公开 GitHub Archive 源码包流式下载（需服务端开启 `ENABLE_ARCHIVE_DOWNLOAD=true`）**：直接在中继域名后拼接公开仓库的 `/archive/...` 地址（后缀支持 `.tar.gz` 与 `.zip`，支持分支、标签、多级分支名及 commit SHA；仅限公开仓库，由 `codeload.github.com` 实时打包，不支持断点续传）：
+### 公开 GitHub Archive 源码包流式下载（需服务端开启 `ENABLE_ARCHIVE_DOWNLOAD=true`）
+
+直接在中继域名后拼接公开仓库的 `/archive/...` 地址（后缀支持 `.tar.gz` 与 `.zip`，支持分支、标签、多级分支名及 commit SHA，支持 `If-None-Match` / `If-Modified-Since` 的 `304 Not Modified` 条件缓存；仅限公开仓库，由 `codeload.github.com` 实时打包，不支持断点续传）：
 
 ```sh
 curl -f -o source.tar.gz \
@@ -114,7 +124,9 @@ curl -f -o commit.zip \
   https://relay.example.com/https://github.com/OWNER/REPO/archive/COMMIT_SHA.zip
 ```
 
-- **公开 GitHub Raw 文件流式下载（需服务端开启 `ENABLE_RAW_DOWNLOAD=true`）**：直接在中继域名后拼接公开仓库的 `raw.githubusercontent.com`、`github.com/.../raw/...` 或 `github.com/.../blob/...` 地址（`/blob/` 会直接改写为 `raw.githubusercontent.com` 原始文件拉取，跳过一次上游跳转且不代理 HTML 页面；支持 `GET`/`HEAD`、`Range` 断点续传与最多 2 跳服务端重定向跟随，无需在 `curl` 中启用 `-L`；拒绝查询参数、`.git` 后缀与其他 GitHub 网页路径；仅限公开仓库，绝不转发 `Authorization` 或 `Cookie`）：
+### 公开 GitHub Raw 文件流式下载（需服务端开启 `ENABLE_RAW_DOWNLOAD=true`）
+
+直接在中继域名后拼接公开仓库的 `raw.githubusercontent.com`、`github.com/.../raw/...` 或 `github.com/.../blob/...` 地址（`/blob/` 会直接改写为 `raw.githubusercontent.com` 原始文件拉取，跳过一次上游跳转且不代理 HTML 页面；支持 `GET`/`HEAD`、`Range` 断点续传、`If-None-Match` / `If-Modified-Since` 的 `304 Not Modified` 条件缓存与最多 2 跳服务端重定向跟随，无需在 `curl` 中启用 `-L`；拒绝查询参数、`.git` 后缀与其他 GitHub 网页路径；仅限公开仓库，绝不转发 `Authorization` 或 `Cookie`）：
 
 ```sh
 curl -fsS \
@@ -125,8 +137,21 @@ curl -fsS \
   https://relay.example.com/https://github.com/OWNER/REPO/blob/main/scripts/install.sh
 ```
 
-- **Git LFS 只读拉取（需服务端开启 `ENABLE_LFS=true`）**：当服务端开启 `ENABLE_LFS=true` 后，客户端按常规方式通过中继克隆或拉取包含 Git LFS 资产的公开仓库即可；服务端会自动代理 `POST /info/lfs/objects/batch`、将响应中的 `actions.download.href` 改写为中继地址，并流式转发白名单对象存储（`objects.githubusercontent.com`、`github-cloud.githubusercontent.com`、`github-cloud.s3.amazonaws.com`、`media.githubusercontent.com`）的下载流量（支持 `Range` 断点续传）。克隆私密 LFS 仓库需服务端同时开启 `ENABLE_AUTH_PASSTHROUGH=true`，客户端沿用第 3 节的本地 `credential.helper`，凭据仅在 batch 请求阶段发往 `github.com`，对象存储下载跳会自动剥离 `Authorization` 与 `Cookie`。本功能为只读模式，不支持 LFS 上传推送。
-- **公开 Release/Tag 元数据 API 查询（需服务端开启 `ENABLE_RELEASE_METADATA=true`）**：仅限公开仓库，支持无请求体的 `GET`/`HEAD` 访问 `api.github.com/repos/OWNER/REPO` 下的 `/releases`、`/releases/latest`、`/releases/tags/<tag>`、`/releases/ID` 与 `/tags`（仅 `/releases` 与 `/tags` 支持正整数 `per_page` 与 `page`）。其中 `/releases/tags/<tag>` 支持含 `/` 的多段标签与 `%2F` 编码标签（如 `pkg/v1.0.0` 或 `pkg%2Fv1.0.0`，服务端会将 `%2F` 规范化为 `/`），展开后路径总段数不超过 16 段且规范化路径不超过 512 字节。无论是否开启 `ENABLE_AUTH_PASSTHROUGH`，该路径均绝不转发 `Authorization` 或 `Cookie`；响应体上限 `4 MiB` 且不改写 JSON 中的 `browser_download_url`。建议配合 `If-None-Match` / `ETag`（支持 `304 Not Modified`）节省未认证 API 配额（共享 VPS 出口 IP 每小时 60 次）：
+### Git LFS 只读拉取（需服务端开启 `ENABLE_LFS=true`）
+
+当服务端开启 `ENABLE_LFS=true` 后，客户端按常规方式通过中继克隆或拉取包含 Git LFS 资产的公开仓库即可；服务端会自动代理 `POST /info/lfs/objects/batch`、将响应中的 `actions.download.href` 改写为中继地址，并流式转发白名单对象存储（`objects.githubusercontent.com`、`github-cloud.githubusercontent.com`、`github-cloud.s3.amazonaws.com`、`media.githubusercontent.com`）的下载流量（支持 `Range` 断点续传与 `If-None-Match` / `If-Modified-Since` 的 `304 Not Modified` 条件缓存）。克隆私密 LFS 仓库需服务端同时开启 `ENABLE_AUTH_PASSTHROUGH=true`，客户端沿用第 3 节的本地 `credential.helper`，凭据仅在 batch 请求阶段发往 `github.com`，对象存储下载跳会自动剥离 `Authorization` 与 `Cookie`。本功能为只读模式，不支持 LFS 上传推送：
+
+```sh
+git lfs install
+git clone https://relay.example.com/https://github.com/OWNER/REPO.git
+git -C REPO lfs pull
+```
+
+### 公开 Release/Tag 元数据 API 查询（需服务端开启 `ENABLE_RELEASE_METADATA=true`）
+
+仅限公开仓库，支持无请求体的 `GET`/`HEAD` 访问 `api.github.com/repos/OWNER/REPO` 下的 `/releases`、`/releases/latest`、`/releases/tags/<tag>`、`/releases/ID` 与 `/tags`（仅 `/releases` 与 `/tags` 支持正整数 `per_page` 与 `page`）。其中 `/releases/tags/<tag>` 支持含 `/` 的多段标签与 `%2F` 编码标签（如 `pkg/v1.0.0` 或 `pkg%2Fv1.0.0`，服务端会将 `%2F` 规范化为 `/`），展开后路径总段数不超过 16 段且规范化路径不超过 512 字节。无论是否开启 `ENABLE_AUTH_PASSTHROUGH`，该路径均绝不转发 `Authorization` 或 `Cookie`；响应体上限 `4 MiB` 且不改写 JSON 中的 `browser_download_url`。
+
+响应会透传 `ETag`、`Last-Modified`、`X-RateLimit-Limit`、`X-RateLimit-Remaining`、`X-RateLimit-Reset`、`Retry-After` 与原样 `Link` 分页头：建议配合 `If-None-Match` / `If-Modified-Since`（支持 `304 Not Modified`）与 `X-RateLimit-*` / `Retry-After` 控制轮询频率，以节省未认证 API 配额（共享 VPS 出口 IP 每小时 60 次）；由于 `Link` 中的分页 URL 保持原始 `https://api.github.com/...` 未改写，受限网络客户端继续翻页时请在 `Link` 中的目标 URL 前拼接中继前缀 `https://relay.example.com/`：
 
 ```sh
 curl -fsS https://relay.example.com/https://api.github.com/repos/OWNER/REPO/releases/latest
@@ -135,7 +160,9 @@ curl -fsS https://relay.example.com/https://api.github.com/repos/OWNER/REPO/rele
 curl -fsS "https://relay.example.com/api.github.com/repos/OWNER/REPO/tags?per_page=10&page=1"
 ```
 
-- **边界提醒**：`gitrelay` 默认仅代理 Git Smart HTTP；公开 Release 资产下载、公开 Archive 源码包下载、公开 Raw 文件下载、只读 Git LFS 代理与公开 Release/Tag 元数据 API 需服务端分别显式开启 `ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true`、`ENABLE_RAW_DOWNLOAD=true`、`ENABLE_LFS=true` 与 `ENABLE_RELEASE_METADATA=true`。未开启对应开关时，上述合法路径的请求统一返回 `403`（`HEAD` 在未开启对应能力时返回 `405`）。
+### 边界提醒
+
+`gitrelay` 默认仅代理 Git Smart HTTP；公开 Release 资产下载、公开 Archive 源码包下载、公开 Raw 文件下载、只读 Git LFS 代理与公开 Release/Tag 元数据 API 需服务端分别显式开启 `ENABLE_RELEASE_DOWNLOAD=true`、`ENABLE_ARCHIVE_DOWNLOAD=true`、`ENABLE_RAW_DOWNLOAD=true`、`ENABLE_LFS=true` 与 `ENABLE_RELEASE_METADATA=true`。未开启对应开关时，上述合法路径的请求统一返回 `403`（`HEAD` 在未开启对应能力时返回 `405`）。
 
 ## 5. 端到端自检与常见报错排查
 
@@ -200,8 +227,8 @@ E2E_RELEASE_URL=https://github.com/OWNER/REPO/releases/latest/download/SHA256SUM
 | Git LFS 拉取或推送返回 `403`（`git lfs is disabled on this relay` / `git lfs upload is disabled on this relay`） | 服务端未开启 `ENABLE_LFS=true`，或触发了 LFS 上传（只读 LFS 代理无条件拒绝 `operation: "upload"`，与 `ENABLE_PUSH` 无关） | 联系服务端开启 `ENABLE_LFS=true`；只读中继不支持 LFS 上传，推送请直连上游 |
 | 查询 Release/Tag 元数据 API 返回 `403`（`release metadata proxy is disabled on this relay`） | 路径格式合法，但服务端未开启 `ENABLE_RELEASE_METADATA=true` | 联系服务端开启 `ENABLE_RELEASE_METADATA=true` |
 | 请求返回 `403`（`repository not allowed`） | 服务端配置了 `ALLOWED_REPOS` / `BLOCKED_REPOS` 仓库访问策略，目标仓库不在允许范围或位于黑名单 | 确认目标仓库是否应被放行，联系服务端调整 `ALLOWED_REPOS` / `BLOCKED_REPOS` 后重启，或改用直连访问 |
-| 请求返回 `400`（如 `missing GitHub path suffix`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（缺少 Git Smart HTTP 或下载后缀）、使用了非 `https://github.com` 协议/主机、携带非法查询参数，或访问了不支持的 GitHub 路径（如 `/tree/main`） | 核对目标地址格式并使用 `git clone` / `curl` 请求受支持端点 |
-| 请求返回 `405`（`method not allowed`，响应含 `Allow` 头） | 发送了 `CONNECT` 或其他非允许 HTTP 方法（如 `PUT` / `DELETE` / `PATCH`），或对未开启的可选下载/元数据路由、`/healthz`、`/metrics` 或 Git Smart HTTP 路径发起了 `HEAD` 探测（未开启对应可选路由时，`HEAD` 会在限流与并发槽之前直接返回 `405`，而 `GET` 会返回 `403`） | 核对响应 `Allow` 头并改用 `GET` / `POST`；若需对公开下载或 Release/Tag 元数据端点使用 `HEAD`，请先联系服务端开启对应可选开关 |
+| 请求返回 `400`（按当前已开启能力返回针对性提示，如 `missing GitHub path suffix`、`missing or unsupported Git Smart HTTP service query`、`invalid upstream URL scheme`、`disallowed upstream host`、`unsupported GitHub path or HTTP method`） | 仅提供了裸仓库地址（提示会随服务端是否开启下载/LFS 能力变化）、`info/refs` 缺少或传入非法 `service` 参数（提示会随 `ENABLE_PUSH` 变化）、使用了未启用的上游协议/主机、携带非法查询参数，或访问了不支持的 GitHub 路径（如 `/tree/main`） | 按响应正文提示核对目标地址与查询参数，并使用 `git clone` / `curl` 请求当前实例支持的端点（可先 `curl -fsS https://relay.example.com/` 查看路由模板） |
+| 请求返回 `405`（`method not allowed` 或 `unsupported HTTP method for ...; allowed: ...`，响应含路由级 `Allow` 头） | 发送了 `CONNECT` 或其他非允许 HTTP 方法（如 `PUT` / `DELETE` / `PATCH`），对未开启的可选下载/元数据路由、`/healthz`、`/metrics` 或 Git Smart HTTP 路径发起了 `HEAD` 探测（在限流与并发槽之前直接返回 `405`），或对已识别路由使用了错误方法（如 `POST /info/refs` 返回 `Allow: GET`、`GET /git-upload-pack` 或 `GET /info/lfs/objects/batch` 返回 `Allow: POST`、`POST` 访问公开下载或元数据路由返回 `Allow: GET` 或 `Allow: GET, HEAD`） | 按响应 `Allow` 头（`GET`、`POST` 或 `GET, HEAD`）调整请求方法；若需对公开下载或 Release/Tag 元数据端点使用 `HEAD`，请先联系服务端开启对应可选开关 |
 | 请求返回 `408`（`git request body read timed out` / `git lfs batch request body read timed out`，响应含 `Connection: close`） | Git `POST` 请求体单次读取触发 10 秒空闲超时，或 LFS batch 请求体整体读取超过 10 秒总超时（客户端上传停滞或慢速连接超时） | 检查客户端上传网络稳定性与本地代理缓冲配置后重试 |
 | 请求返回 `413`（响应体包含当前生效的 MiB 与字节上限） | 请求体超过服务端上限（拉取默认 32 MiB、推送默认 128 MiB、LFS batch 固定 1 MiB） | 拆分提交历史后再推送，或按需由服务端调整 `GIT_REQUEST_MAX_BYTES` / `GIT_PUSH_MAX_BYTES` |
 | 请求返回 `429` | 触发全局令牌桶限流或并发槽上限 | 稍等后重试 |
