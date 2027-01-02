@@ -1780,14 +1780,20 @@ EOF
   grep -q '^ENABLE_ARCHIVE_DOWNLOAD=true$' <<< "$feat_out"
   grep -q '^ENABLE_LFS=false$' <<< "$feat_out"
   grep -q '^ENABLE_LANDING_PAGE=false$' <<< "$feat_out"
-  ! grep -q '^warning:' <<< "$feat_out"
+  if grep -q '^warning:' <<< "$feat_out"; then
+    echo "unexpected warning in feature list output: ${feat_out}" >&2
+    return 1
+  fi
 
   local policy_out
   policy_out="$("$OPS_SH" policy list --env-file "$envf")"
   grep -q '^ALLOWED_REPOS=octocat/hello-world,golang/go$' <<< "$policy_out"
   grep -q '^BLOCKED_REPOS=octocat/secret$' <<< "$policy_out"
   grep -q '^REPO_POLICY_MODE=allowlist-with-blocklist$' <<< "$policy_out"
-  ! grep -q '^warning:' <<< "$policy_out"
+  if grep -q '^warning:' <<< "$policy_out"; then
+    echo "unexpected warning in policy list output: ${policy_out}" >&2
+    return 1
+  fi
 
   # status probes the BOM + spaced + quoted LISTEN_ADDR (127.0.0.1:18080)
   local status_out
@@ -1799,7 +1805,10 @@ EOF
   grep -q 'archive_download=true' <<< "$status_out"
   grep -q 'landing_page=false' <<< "$status_out"
   grep -q '^\[OK\] repo_policy: allow=octocat/hello-world,golang/go block=octocat/secret mode=allowlist-with-blocklist$' <<< "$status_out"
-  ! grep -q '^\[WARN\] env:' <<< "$status_out"
+  if grep -q '^\[WARN\] env:' <<< "$status_out"; then
+    echo "unexpected env warning in status output: ${status_out}" >&2
+    return 1
+  fi
 
   # feature disable replaces spaced assignment in place with zero duplicates
   STUB_ENV_FILE="$envf" \
@@ -1864,14 +1873,23 @@ EOF
   grep -q "^warning: ${envf}:1: ALLOWED_REPOS: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$policy_out"
   grep -q "^warning: ${envf}:2: ENABLE_RAW_DOWNLOAD: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$policy_out"
   grep -q "^warning: ${envf}:3: LISTEN_ADDR: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$policy_out"
-  ! grep -q 'secret-repo-do-not-leak' <<< "$policy_out"
-  ! grep -q '19999' <<< "$policy_out"
+  if grep -q 'secret-repo-do-not-leak' <<< "$policy_out"; then
+    echo "raw repo value leaked in policy list output: ${policy_out}" >&2
+    return 1
+  fi
+  if grep -q '19999' <<< "$policy_out"; then
+    echo "raw listen addr value leaked in policy list output: ${policy_out}" >&2
+    return 1
+  fi
 
   local feat_out
   feat_out="$("$OPS_SH" feature list --env-file "$envf")"
   grep -q '^ENABLE_RAW_DOWNLOAD=false (default)$' <<< "$feat_out"
   grep -q "^warning: ${envf}:2: ENABLE_RAW_DOWNLOAD: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$feat_out"
-  ! grep -q 'secret-repo-do-not-leak' <<< "$feat_out"
+  if grep -q 'secret-repo-do-not-leak' <<< "$feat_out"; then
+    echo "raw repo value leaked in feature list output: ${feat_out}" >&2
+    return 1
+  fi
 
   local status_out
   status_out="$(CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf" --bin "$bin" --skip-caddy-check)"
@@ -1882,8 +1900,14 @@ EOF
   grep -q "^\[WARN\] env: ${envf}:2: ENABLE_RAW_DOWNLOAD: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$status_out"
   grep -q "^\[WARN\] env: ${envf}:3: LISTEN_ADDR: 'export' prefix is ignored by systemd EnvironmentFile and rejected by gitrelay check-config$" <<< "$status_out"
   grep -q '^Summary: failures=0, warnings=3$' <<< "$status_out"
-  ! grep -q 'secret-repo-do-not-leak' <<< "$status_out"
-  ! grep -q '19999' <<< "$status_out"
+  if grep -q 'secret-repo-do-not-leak' <<< "$status_out"; then
+    echo "raw repo value leaked in status output: ${status_out}" >&2
+    return 1
+  fi
+  if grep -q '19999' <<< "$status_out"; then
+    echo "raw listen addr value leaked in status output: ${status_out}" >&2
+    return 1
+  fi
 }
 
 test_env_parser_malformed_quotes_warn_without_leaking_values() {
@@ -1924,7 +1948,10 @@ EOF
   grep -q "^warning: ${envf}:3: ALLOWED_REPOS: unexpected characters after closing double quote$" <<< "$feat_out"
   grep -q "^warning: ${envf}:4: BLOCKED_REPOS: unexpected characters after closing single quote$" <<< "$feat_out"
   grep -q "^warning: ${envf}:5: ENABLE_PUSH: unterminated double-quoted value$" <<< "$feat_out"
-  ! grep -q 'secret_' <<< "$feat_out"
+  if grep -q 'secret_' <<< "$feat_out"; then
+    echo "raw malformed value leaked in feature list output: ${feat_out}" >&2
+    return 1
+  fi
 
   local policy_out
   policy_out="$("$OPS_SH" policy list --env-file "$envf")"
@@ -1933,7 +1960,10 @@ EOF
   grep -q '^REPO_POLICY_MODE=invalid$' <<< "$policy_out"
   grep -q "^warning: ${envf}:3: ALLOWED_REPOS: unexpected characters after closing double quote$" <<< "$policy_out"
   grep -q "^warning: ${envf}:4: BLOCKED_REPOS: unexpected characters after closing single quote$" <<< "$policy_out"
-  ! grep -q 'secret_' <<< "$policy_out"
+  if grep -q 'secret_' <<< "$policy_out"; then
+    echo "raw malformed value leaked in policy list output: ${policy_out}" >&2
+    return 1
+  fi
 
   local status_out
   status_out="$(CURL_BIN="$curl_stub" run_ops "$dir" status --env-file "$envf" --bin "$bin" --skip-caddy-check)"
@@ -1942,7 +1972,10 @@ EOF
   grep -q "^\[WARN\] env: ${envf}:3: ALLOWED_REPOS: unexpected characters after closing double quote$" <<< "$status_out"
   grep -q "^\[WARN\] env: ${envf}:4: BLOCKED_REPOS: unexpected characters after closing single quote$" <<< "$status_out"
   grep -q "^\[WARN\] env: ${envf}:5: ENABLE_PUSH: unterminated double-quoted value$" <<< "$status_out"
-  ! grep -q 'secret_' <<< "$status_out"
+  if grep -q 'secret_' <<< "$status_out"; then
+    echo "raw malformed value leaked in status output: ${status_out}" >&2
+    return 1
+  fi
 
   # policy allow-clear can recover from a malformed-quote ALLOWED_REPOS line in place
   local envf2="${dir}/gitrelay-recover.env"
