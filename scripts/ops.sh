@@ -2656,22 +2656,22 @@ apply_env_update_with_rollback() {
   shift 4
 
   local had_env_file=false
-  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
+  tmp_env="$(mktemp "${ENV_FILE}.tmp.XXXXXX")" || return 1
   if [[ -f "$ENV_FILE" ]]; then
     had_env_file=true
-    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")"
-    cp -p "$ENV_FILE" "$backup_env"
+    backup_env="$(mktemp "${ENV_FILE}.bak.XXXXXX")" || return 1
+    cp -p "$ENV_FILE" "$backup_env" || return 1
     chown --reference="$ENV_FILE" "$backup_env" 2>/dev/null || true
-    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env"
-    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env"
+    update_env_file_keys "$ENV_FILE" "$kv_spec" > "$tmp_env" || return 1
+    chmod --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || chmod 0644 "$tmp_env" || return 1
     chown --reference="$ENV_FILE" "$tmp_env" 2>/dev/null || true
   else
-    src_empty="$(mktemp)"
-    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env"
-    chmod 0644 "$tmp_env"
+    src_empty="$(mktemp)" || return 1
+    update_env_file_keys "$src_empty" "$kv_spec" > "$tmp_env" || return 1
+    chmod 0644 "$tmp_env" || return 1
   fi
 
-  mv -f "$tmp_env" "$ENV_FILE"
+  mv -f "$tmp_env" "$ENV_FILE" || return 1
   tmp_env=""
 
   local restart_since
@@ -2895,7 +2895,7 @@ _cmd_feature_modify_locked() {
   fi
 
   apply_env_update_with_rollback "feature" "$listen_addr" "$kv_spec" \
-    verify_startup_log_flags "$modified_csv" "${exp_vals[@]}"
+    verify_startup_log_flags "$modified_csv" "${exp_vals[@]}" || return 1
 
   if [[ "$action" == "enable" ]]; then
     printf 'enabled: %s (%s)\n' "$feature_name" "$ENV_FILE"
@@ -3098,7 +3098,7 @@ _cmd_policy_modify_locked() {
   local kv_spec="${target_key}=${new_val}"
 
   apply_env_update_with_rollback "policy" "$listen_addr" "$kv_spec" \
-    verify_startup_log_policy_flags "$exp_allowlist" "$exp_blocklist"
+    verify_startup_log_policy_flags "$exp_allowlist" "$exp_blocklist" || return 1
 
   case "$action" in
     add)
