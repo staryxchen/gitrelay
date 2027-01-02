@@ -827,7 +827,7 @@ func TestSentinelCredentialAbsentFromLogsAndErrors(t *testing.T) {
 		client                                  *http.Client
 		want                                    int
 	}{
-		{"400", "/https://github.com/o/r/tree/main", "unsupported GitHub path or HTTP method: only Git Smart HTTP and enabled download or LFS endpoints are supported\n", `"error_kind":"invalid_target"`, "", "", noUpstream, http.StatusBadRequest},
+		{"400", "/https://github.com/o/r/tree/main", "unsupported GitHub path: only Git Smart HTTP endpoints are supported\n", `"error_kind":"invalid_target"`, "", "", noUpstream, http.StatusBadRequest},
 		{"403", "/https://github.com/o/r/archive/refs/heads/main.zip", "archive downloads are disabled on this relay\n", `"error_kind":"feature_disabled"`, "", "", noUpstream, http.StatusForbidden},
 		{"401", infoRefsPath, "", "", "", "", scriptUpstream(http.StatusUnauthorized, http.Header{"WWW-Authenticate": {`Basic realm="GitHub"`}}, "unauthorized", nil), http.StatusUnauthorized},
 		{"500", infoRefsPath, "", `"msg":"upstream error response"`, "", "", scriptUpstream(http.StatusInternalServerError, nil, "upstream", nil), http.StatusInternalServerError},
@@ -5480,6 +5480,44 @@ func TestActionableURLHints400(t *testing.T) {
 			enablePush: true,
 			wantBody:   "missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack or ?service=git-receive-pack\n",
 			forbid:     []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:     "bare_repo_trailing_slash_default",
+			path:     "/https://github.com/secret-org/secret-repo/",
+			wantBody: "missing GitHub path suffix: GitHub web pages are not proxied; use a Git Smart HTTP endpoint after <owner>/<repo> (for example, /info/refs?service=git-upload-pack)\n",
+			forbid:   []string{"empty upstream path component", "download", "LFS", "secret-org", "secret-repo"},
+		},
+		{
+			name:     "unsupported_github_path_default",
+			path:     "/https://github.com/secret-org/secret-repo/tree/main",
+			wantBody: "unsupported GitHub path: only Git Smart HTTP endpoints are supported\n",
+			forbid:   []string{"HTTP method", "download", "LFS", "secret-org", "secret-repo"},
+		},
+		{
+			name:          "unsupported_github_path_with_release_and_lfs",
+			path:          "/https://github.com/secret-org/secret-repo/tree/main",
+			enableRelease: true,
+			enableLFS:     true,
+			wantBody:      "unsupported GitHub path: only Git Smart HTTP, enabled download, and Git LFS endpoints are supported\n",
+			forbid:        []string{"HTTP method", "secret-org", "secret-repo"},
+		},
+		{
+			name:     "missing_host_prefix",
+			path:     "/secret-org/secret-repo.git/info/refs?service=git-upload-pack",
+			wantBody: "invalid upstream URL scheme: prefix requests with /https://github.com/<owner>/<repo>/...; only https://github.com URLs are supported\n",
+			forbid:   []string{"secret-org", "secret-repo"},
+		},
+		{
+			name:     "malformed_api_metadata_path",
+			path:     "/https://api.github.com/repos/secret-org/secret-repo/issues",
+			wantBody: "unsupported GitHub API path: expected /repos/<owner>/<repo>/releases, /releases/latest, /releases/tags/<tag>, /releases/<id>, or /tags\n",
+			forbid:   []string{"secret-org", "secret-repo", "issues"},
+		},
+		{
+			name:     "malformed_raw_host_path",
+			path:     "/https://raw.githubusercontent.com/secret-org/secret-repo/main",
+			wantBody: "invalid raw file download path: expected /<owner>/<repo>/<ref>/<path>\n",
+			forbid:   []string{"secret-org", "secret-repo", "main"},
 		},
 		{
 			name:     "info_refs_unknown_service_no_echo",
