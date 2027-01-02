@@ -71,6 +71,20 @@ func bareRepoURLError(allowRelease, allowArchive, allowRaw, allowLFS bool) error
 	}
 }
 
+func unsupportedGitHubPathError(allowRelease, allowArchive, allowRaw, allowLFS bool) error {
+	hasDownload := allowRelease || allowArchive || allowRaw
+	switch {
+	case hasDownload && allowLFS:
+		return errors.New("unsupported GitHub path: only Git Smart HTTP, enabled download, and Git LFS endpoints are supported")
+	case hasDownload:
+		return errors.New("unsupported GitHub path: only Git Smart HTTP and enabled download endpoints are supported")
+	case allowLFS:
+		return errors.New("unsupported GitHub path: only Git Smart HTTP and Git LFS endpoints are supported")
+	default:
+		return errors.New("unsupported GitHub path: only Git Smart HTTP endpoints are supported")
+	}
+}
+
 func infoRefsQueryError(allowPush bool) error {
 	if allowPush {
 		return errors.New("missing or unsupported Git Smart HTTP service query: expected ?service=git-upload-pack or ?service=git-receive-pack")
@@ -79,17 +93,18 @@ func infoRefsQueryError(allowPush bool) error {
 }
 
 var (
-	errUnsupportedRedirect     = errors.New("unsupported upstream redirect")
-	errRedirectLoop            = errors.New("upstream redirect loop")
-	errRedirectLimit           = errors.New("upstream redirect limit exceeded")
-	errFeatureDisabled         = errors.New("feature disabled")
-	errAuthPassthroughDisabled = featureDisabledError("authentication passthrough is disabled on this relay")
-	errPushDisabled            = featureDisabledError("git push is disabled on this relay")
-	errReleaseDisabled         = featureDisabledError("release downloads are disabled on this relay")
-	errArchiveDisabled         = featureDisabledError("archive downloads are disabled on this relay")
-	errRawDisabled             = featureDisabledError("raw downloads are disabled on this relay")
-	errLFSDisabled             = featureDisabledError("git lfs is disabled on this relay")
-	errReleaseMetadataDisabled = featureDisabledError("release metadata proxy is disabled on this relay")
+	errUnsupportedRedirect      = errors.New("unsupported upstream redirect")
+	errRedirectLoop             = errors.New("upstream redirect loop")
+	errRedirectLimit            = errors.New("upstream redirect limit exceeded")
+	errFeatureDisabled          = errors.New("feature disabled")
+	errAuthPassthroughDisabled  = featureDisabledError("authentication passthrough is disabled on this relay")
+	errPushDisabled             = featureDisabledError("git push is disabled on this relay")
+	errReleaseDisabled          = featureDisabledError("release downloads are disabled on this relay")
+	errArchiveDisabled          = featureDisabledError("archive downloads are disabled on this relay")
+	errRawDisabled              = featureDisabledError("raw downloads are disabled on this relay")
+	errLFSDisabled              = featureDisabledError("git lfs is disabled on this relay")
+	errReleaseMetadataDisabled  = featureDisabledError("release metadata proxy is disabled on this relay")
+	errUnsupportedGitHubAPIPath = errors.New("unsupported GitHub API path: expected /repos/<owner>/<repo>/releases, /releases/latest, /releases/tags/<tag>, /releases/<id>, or /tags")
 )
 
 func isASCIIAlphaNum(b byte) bool {
@@ -531,7 +546,7 @@ func parseReleaseMetadataTarget(method string, u *url.URL, allowReleaseMetadata 
 	}
 	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
 	if len(escapedParts) < 4 || escapedParts[0] != "repos" || slices.Contains(escapedParts, "") {
-		return target{}, errors.New("unsupported GitHub API path")
+		return target{}, errUnsupportedGitHubAPIPath
 	}
 	owner, okOwner := decodePathSegment(escapedParts[1])
 	repo, okRepo := decodePathSegment(escapedParts[2])
@@ -569,7 +584,7 @@ func parseReleaseMetadataTarget(method string, u *url.URL, allowReleaseMetadata 
 		apiPath = "/repos/" + owner + "/" + repo + "/tags"
 		allowPaging = true
 	default:
-		return target{}, errors.New("unsupported GitHub API path")
+		return target{}, errUnsupportedGitHubAPIPath
 	}
 	var canonicalQuery string
 	if allowPaging {
@@ -599,7 +614,7 @@ func parseReleaseMetadataTarget(method string, u *url.URL, allowReleaseMetadata 
 
 func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowArchive, allowRaw, allowLFS, allowReleaseMetadata bool) (target, error) {
 	if u == nil || !strings.EqualFold(u.Scheme, "https") || u.Opaque != "" {
-		return target{}, errors.New("invalid upstream URL scheme: only " + supportedUpstreamHosts(allowRaw, allowLFS, allowReleaseMetadata) + " are supported")
+		return target{}, errors.New("invalid upstream URL scheme: prefix requests with /https://github.com/<owner>/<repo>/...; only " + supportedUpstreamHosts(allowRaw, allowLFS, allowReleaseMetadata) + " are supported")
 	}
 	if u.User != nil {
 		return target{}, errors.New("upstream URL must not include userinfo; only " + supportedUpstreamHosts(allowRaw, allowLFS, allowReleaseMetadata) + " are supported")
@@ -624,7 +639,7 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 			}
 			owner, repo, rawPath, ok := parseRawHostPath(u)
 			if !ok {
-				return target{}, errors.New("invalid raw file download path")
+				return target{}, errors.New("invalid raw file download path: expected /<owner>/<repo>/<ref>/<path>")
 			}
 			if !allowRaw {
 				return target{}, errRawDisabled
@@ -678,7 +693,7 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 	if repo == "" || repo == "." || repo == ".." || strings.HasSuffix(repo, ".git") {
 		return target{}, errors.New("invalid owner or repository")
 	}
-	if len(parts) < 3 {
+	if len(parts) < 3 || (len(parts) == 3 && parts[2] == "") {
 		return target{}, bareRepoURLError(allowRelease, allowArchive, allowRaw, allowLFS)
 	}
 	if slices.Contains(parts, "") {
@@ -734,27 +749,27 @@ func parseUpstreamURL(method string, u *url.URL, allowPush, allowRelease, allowA
 	}
 	switch parts[2] {
 	case "releases":
-		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "release download", parseReleasePath, allowRelease, errReleaseDisabled, actionReleaseDownload)
+		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "release download", "/<owner>/<repo>/releases/download/<tag>/<asset> or /<owner>/<repo>/releases/latest/download/<asset>", parseReleasePath, allowRelease, errReleaseDisabled, actionReleaseDownload)
 	case "archive":
-		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "archive download", parseArchivePath, allowArchive, errArchiveDisabled, actionArchiveDownload)
+		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "archive download", "/<owner>/<repo>/archive/<ref>.tar.gz or .zip", parseArchivePath, allowArchive, errArchiveDisabled, actionArchiveDownload)
 	case "raw":
-		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", parseGitHubRawPath, allowRaw, errRawDisabled, actionRawDownload)
+		return parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", "/<owner>/<repo>/raw/<ref>/<path>", parseGitHubRawPath, allowRaw, errRawDisabled, actionRawDownload)
 	case "blob":
-		t, err := parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", parseGitHubBlobPath, allowRaw, errRawDisabled, actionRawDownload)
+		t, err := parseGitHubDownloadTarget(method, u, owner, repo, parts[1], "raw file download", "/<owner>/<repo>/blob/<ref>/<path>", parseGitHubBlobPath, allowRaw, errRawDisabled, actionRawDownload)
 		if err != nil {
 			return target{}, err
 		}
 		t.UpstreamURL.Host = rawUpstreamHost
 		return t, nil
 	}
-	return target{}, errors.New("unsupported GitHub path or HTTP method: only Git Smart HTTP and enabled download or LFS endpoints are supported")
+	return target{}, unsupportedGitHubPathError(allowRelease, allowArchive, allowRaw, allowLFS)
 }
 
 func parseGitHubDownloadTarget(
 	method string,
 	u *url.URL,
 	owner, repo, rawRepo string,
-	label string,
+	label, formatHint string,
 	parsePath func(owner, repo string, escapedParts []string) (string, bool),
 	allowed bool,
 	disabledErr error,
@@ -772,7 +787,7 @@ func parseGitHubDownloadTarget(
 	escapedParts := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
 	downloadPath, ok := parsePath(owner, repo, escapedParts)
 	if !ok {
-		return target{}, errors.New("invalid " + label + " path")
+		return target{}, errors.New("invalid " + label + " path: expected " + formatHint)
 	}
 	if !allowed {
 		return target{}, disabledErr
