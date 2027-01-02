@@ -11,6 +11,7 @@ Environment=GOMEMLIMIT=128MiB
 Environment=GOMAXPROCS=2
 Restart=on-failure
 RestartSec=3s
+RestartPreventExitStatus=78
 TimeoutStopSec=35s
 
 DynamicUser=yes

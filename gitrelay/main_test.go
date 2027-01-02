@@ -480,8 +480,13 @@ func TestRunCLI(t *testing.T) {
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI([]string{"check-config"}, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", &configError{err: errors.New("bad config")} }, func(string) error { return nil }, func() error { return nil }); code != 1 || stdout.Len() != 0 || stderr.String() != "bad config\n" {
-			t.Fatalf("check-config fail = (code=%d, stdout=%q, stderr=%q)", code, stdout.String(), stderr.String())
+		if code := runCLI([]string{"check-config"}, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", &configError{err: errors.New("bad config")} }, func(string) error { return nil }, func() error { return nil }); code != exitCodeConfig || stdout.Len() != 0 || stderr.String() != "bad config\n" {
+			t.Fatalf("check-config config fail = (code=%d, stdout=%q, stderr=%q), want (%d, \"\", \"bad config\\n\")", code, stdout.String(), stderr.String(), exitCodeConfig)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI([]string{"check-config", "--env-file", "/tmp/missing.env"}, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", errors.New("read failed") }, func(string) error { return nil }, func() error { return nil }); code != 1 || stdout.Len() != 0 || stderr.String() != "read failed\n" {
+			t.Fatalf("check-config io fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"read failed\\n\")", code, stdout.String(), stderr.String())
 		}
 		stdout.Reset()
 		stderr.Reset()
@@ -509,8 +514,8 @@ func TestRunCLI(t *testing.T) {
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := runCLI(nil, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", nil }, func(string) error { return nil }, func() error { return &configError{err: errors.New("invalid env")} }); code != 1 || stdout.Len() != 0 || stderr.String() != "invalid env\n" {
-			t.Fatalf("serve config fail = (code=%d, stdout=%q, stderr=%q), want (1, \"\", \"invalid env\\n\")", code, stdout.String(), stderr.String())
+		if code := runCLI(nil, &stdout, &stderr, info, func(string) (string, string, error) { return "", "", nil }, func(string) error { return nil }, func() error { return &configError{err: errors.New("invalid env")} }); code != exitCodeConfig || stdout.Len() != 0 || stderr.String() != "invalid env\n" {
+			t.Fatalf("serve config fail = (code=%d, stdout=%q, stderr=%q), want (%d, \"\", \"invalid env\\n\")", code, stdout.String(), stderr.String(), exitCodeConfig)
 		}
 	})
 }
@@ -597,7 +602,7 @@ func TestChildProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, stdout, stderr = runCoverChild(t, "check-config --env-file="+badKeyEnv, nil, nil)
-	if code != 1 || stdout != "" || !strings.Contains(stderr, `unknown configuration key "ENABLE_RAW"`) || !strings.Contains(stderr, `unknown configuration key "ALLOW_REPOS"`) || strings.Contains(stderr, "secret_val_123") {
+	if code != exitCodeConfig || stdout != "" || !strings.Contains(stderr, `unknown configuration key "ENABLE_RAW"`) || !strings.Contains(stderr, `unknown configuration key "ALLOW_REPOS"`) || strings.Contains(stderr, "secret_val_123") {
 		t.Fatalf("check-config --env-file badkey = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
 
@@ -673,17 +678,17 @@ func TestChildProcess(t *testing.T) {
 		`REQUEST_BURST must be an integer from 1 to 10000, got "10001"`,
 		`ENABLE_PUSH requires ENABLE_AUTH_PASSTHROUGH=true`,
 	}, "\n") + "\n"
-	if code != 1 || stdout != "" || stderr != wantMultiErr {
+	if code != exitCodeConfig || stdout != "" || stderr != wantMultiErr {
 		t.Fatalf("check-config invalid = (code=%d, stdout=%q, stderr=%q), want stderr=%q", code, stdout, stderr, wantMultiErr)
 	}
 
 	code, stdout, stderr = runCoverChild(t, "", []string{"LISTEN_ADDR=0.0.0.0:8080"}, nil)
-	if code != 1 || !strings.Contains(stdout, `"msg":"service stopped"`) || !strings.Contains(stdout, "loopback") || stderr != "LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost), got \"0.0.0.0\"\n" {
+	if code != exitCodeConfig || !strings.Contains(stdout, `"msg":"service stopped"`) || !strings.Contains(stdout, "loopback") || stderr != "LISTEN_ADDR must bind to a loopback host (127.0.0.1, ::1, or localhost), got \"0.0.0.0\"\n" {
 		t.Fatalf("listen = (code=%d, stdout=%q, stderr=%q)", code, stdout, stderr)
 	}
 
 	code, stdout, stderr = runCoverChild(t, "", []string{"LISTEN_ADDR=0.0.0.0:8080", "MAX_CONCURRENT=0", "REQUEST_BURST=10001", "ENABLE_PUSH=true"}, nil)
-	if code != 1 || !strings.Contains(stdout, `"msg":"service stopped"`) || stderr != wantMultiErr {
+	if code != exitCodeConfig || !strings.Contains(stdout, `"msg":"service stopped"`) || stderr != wantMultiErr {
 		t.Fatalf("serve multi-invalid = (code=%d, stdout=%q, stderr=%q), want stderr=%q", code, stdout, stderr, wantMultiErr)
 	}
 

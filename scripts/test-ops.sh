@@ -11,12 +11,45 @@ make_stub_gitrelay() {
   local path="$1"
   local ver="$2"
   local hc_mode="$3" # pass | fail
+  local cc_mode="${4:-pass}" # pass | fail | legacy | env_only
   cat > "$path" <<EOF
 #!/usr/bin/env bash
 case "\${1:-}" in
   --version)
     echo "gitrelay ${ver} (commit abcdef0, built 2026-01-01T00:00:00Z)"
     exit 0
+    ;;
+  check-config)
+    case "${cc_mode}" in
+      pass)
+        echo "configuration valid"
+        exit 0
+        ;;
+      fail)
+        echo 'MAX_CONCURRENT must be an integer from 1 to 10000, got "0"' >&2
+        exit 78
+        ;;
+      legacy)
+        echo "unknown command: check-config" >&2
+        exit 2
+        ;;
+      env_only)
+        if (( \$# > 1 )); then
+          echo "unknown flag: \$2" >&2
+          exit 2
+        fi
+        if [[ -n "\${MAX_CONCURRENT:-}" && ! "\${MAX_CONCURRENT}" =~ ^[1-9][0-9]*\$ ]]; then
+          echo "MAX_CONCURRENT must be an integer from 1 to 10000, got \"\${MAX_CONCURRENT}\"" >&2
+          exit 78
+        fi
+        echo "configuration valid"
+        printf 'ALLOWED_REPOS=%s\n' "\${ALLOWED_REPOS:-}"
+        exit 0
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
     ;;
   healthcheck)
     hc_attempt=1
@@ -459,6 +492,7 @@ test_help_output() {
   local out
   out="$("$OPS_SH" --help 2>&1)"
   grep -q 'ops.sh status .*--skip-caddy-check' <<< "$out"
+  grep -q 'ops.sh check-config ' <<< "$out"
   grep -q 'ops.sh upgrade ' <<< "$out"
   grep -q 'ops.sh rollback ' <<< "$out"
   grep -q 'ops.sh feature list .*--skip-caddy-check' <<< "$out"
@@ -1844,6 +1878,9 @@ case "${1:-}" in
     exit 0
     ;;
   healthcheck)
+    exit 0
+    ;;
+  check-config)
     exit 0
     ;;
   *)
@@ -4279,6 +4316,322 @@ EOF
   grep -q '^ALLOWED_REPOS=my-org/\*$' "$envf"
 }
 
+test_check_config_subcommand_and_awk_fallback() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.3.0" "pass"
+  local envf="${dir}/gitrelay.env"
+  local bin_pass="${dir}/bin/gitrelay-pass"
+  local bin_fail="${dir}/bin/gitrelay-fail"
+  local bin_legacy="${dir}/bin/gitrelay-legacy"
+  local bin_env_only="${dir}/bin/gitrelay-env-only"
+  make_stub_gitrelay "$bin_pass" "v0.3.0" "pass" "pass"
+  make_stub_gitrelay "$bin_fail" "v0.3.0" "pass" "fail"
+  make_stub_gitrelay "$bin_legacy" "v0.1.0" "pass" "legacy"
+  make_stub_gitrelay "$bin_env_only" "v0.2.0" "pass" "env_only"
+
+  printf 'LISTEN_ADDR=127.0.0.1:8080\nMAX_CONCURRENT=8\n' > "$envf"
+
+  # 1. Valid config passes and prints summary
+  local out=""
+  out="$(run_ops "$dir" check-config --env-file "$envf" --bin "$bin_pass")"
+  grep -q '^configuration valid$' <<< "$out"
+
+  # 2. Invalid config exits 78 and prints binary error
+  local rc=0
+  out="$(run_ops "$dir" check-config --env-file "$envf" --bin "$bin_fail" 2>&1)" || rc=$?
+  if (( rc != 78 )); then
+    echo "expected exit 78 from check-config on invalid config, got ${rc}: ${out}" >&2
+    return 1
+  fi
+  grep -Fq 'MAX_CONCURRENT must be an integer from 1 to 10000, got "0"' <<< "$out"
+
+  # 3. Missing explicit --env-file, missing GITRELAY_ENV_FILE, and empty paths fail cleanly
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "${dir}/does-not-exist.env" --bin "$bin_pass" 2>&1)" || rc=$?
+  if (( rc == 0 )); then
+    echo "expected check-config to fail for missing explicit --env-file" >&2
+    return 1
+  fi
+  grep -Fq 'env file not found:' <<< "$out"
+
+  rc=0
+  out="$(GITRELAY_ENV_FILE="${dir}/does-not-exist.env" run_ops "$dir" check-config --bin "$bin_pass" 2>&1)" || rc=$?
+  if (( rc == 0 )); then
+    echo "expected check-config to fail for missing GITRELAY_ENV_FILE" >&2
+    return 1
+  fi
+  grep -Fq 'env file not found:' <<< "$out"
+
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "" --bin "$bin_pass" 2>&1)" || rc=$?
+  if (( rc == 0 )); then
+    echo "expected check-config to fail for empty --env-file" >&2
+    return 1
+  fi
+  grep -Fq 'non-empty path' <<< "$out"
+
+  rc=0
+  out="$(GITRELAY_ENV_FILE="" run_ops "$dir" check-config --bin "$bin_pass" 2>&1)" || rc=$?
+  if (( rc == 0 )); then
+    echo "expected check-config to fail for empty GITRELAY_ENV_FILE" >&2
+    return 1
+  fi
+  grep -Fq 'must not be empty' <<< "$out"
+
+  # 4. Legacy binary (exit 2) surfaces clear error
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "$envf" --bin "$bin_legacy" 2>&1)" || rc=$?
+  if (( rc == 0 )); then
+    echo "expected check-config to fail for legacy binary" >&2
+    return 1
+  fi
+  grep -Fq 'does not support check-config' <<< "$out"
+
+  # 5. Strict AWK fallback passes valid globs and shell metacharacters without sourcing or globbing
+  local marker="${dir}/pwned"
+  local tricky_env="${dir}/tricky.env"
+  # shellcheck disable=SC2016
+  printf 'ALLOWED_REPOS="my-org/*"\n# comment\nMAX_CONCURRENT=16\nLISTEN_ADDR=$(touch %s)\n' "$marker" > "$tricky_env"
+  out="$(MAX_CONCURRENT=0 run_ops "$dir" check-config --env-file "$tricky_env" --bin "$bin_env_only")"
+  if [[ -e "$marker" ]]; then
+    echo "command substitution in env file was executed!" >&2
+    return 1
+  fi
+  grep -q '^configuration valid$' <<< "$out"
+  grep -Fq 'ALLOWED_REPOS=my-org/*' <<< "$out"
+
+  # 6. Strict AWK fallback fails closed (exit 78, redacted) on malformed quotes, export, missing '=', and unknown keys
+  printf 'ALLOWED_REPOS="unterminated_secret_val\n' > "$tricky_env"
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "$tricky_env" --bin "$bin_env_only" 2>&1)" || rc=$?
+  if (( rc != 78 )); then
+    echo "expected exit 78 from fallback on unterminated quote, got ${rc}: ${out}" >&2
+    return 1
+  fi
+  grep -Fq "${tricky_env}:1: ALLOWED_REPOS: unterminated double-quoted value" <<< "$out"
+  if grep -Fq 'unterminated_secret_val' <<< "$out"; then
+    echo "fallback diagnostic leaked raw value!" >&2
+    return 1
+  fi
+
+  printf 'export MAX_CONCURRENT=16\n' > "$tricky_env"
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "$tricky_env" --bin "$bin_env_only" 2>&1)" || rc=$?
+  if (( rc != 78 )); then
+    echo "expected exit 78 from fallback on export prefix, got ${rc}: ${out}" >&2
+    return 1
+  fi
+  grep -Fq "${tricky_env}:1: MAX_CONCURRENT: 'export' prefix is not supported" <<< "$out"
+
+  printf 'MALFORMED_LINE_NO_EQUALS\nUNKNOWN_KEY=secret_value_123\n' > "$tricky_env"
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "$tricky_env" --bin "$bin_env_only" 2>&1)" || rc=$?
+  if (( rc != 78 )); then
+    echo "expected exit 78 from fallback on malformed/unknown lines, got ${rc}: ${out}" >&2
+    return 1
+  fi
+  grep -Fq "${tricky_env}:1: malformed line: missing '='" <<< "$out"
+  grep -Fq "${tricky_env}:2: unknown configuration key \"UNKNOWN_KEY\"" <<< "$out"
+  if grep -Fq 'secret_value_123' <<< "$out"; then
+    echo "fallback unknown-key diagnostic leaked raw value!" >&2
+    return 1
+  fi
+
+  # 7. Strict AWK fallback catches invalid MAX_CONCURRENT from env file via env_only binary
+  printf 'MAX_CONCURRENT=0\n' > "$tricky_env"
+  rc=0
+  out="$(run_ops "$dir" check-config --env-file "$tricky_env" --bin "$bin_env_only" 2>&1)" || rc=$?
+  if (( rc != 78 )); then
+    echo "expected exit 78 from env_only fallback on invalid MAX_CONCURRENT, got ${rc}: ${out}" >&2
+    return 1
+  fi
+
+  # 8. Rejects unsupported flags and extra positional args
+  if run_ops "$dir" check-config --restart --env-file "$envf" --bin "$bin_pass" >/dev/null 2>&1; then
+    echo "expected --restart to be rejected for check-config" >&2
+    return 1
+  fi
+  if run_ops "$dir" check-config extra --env-file "$envf" --bin "$bin_pass" >/dev/null 2>&1; then
+    echo "expected positional arg to be rejected for check-config" >&2
+    return 1
+  fi
+}
+
+test_status_check_config_and_invalid_numeric_limits() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.3.0" "pass"
+  local envf="${dir}/gitrelay.env"
+  local real_bin="${dir}/bin/gitrelay-real"
+  local bin_legacy="${dir}/bin/gitrelay-legacy"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  local jfile="${dir}/journal_status.log"
+  make_stub_gitrelay "$bin_legacy" "v0.1.0" "pass" "legacy"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
+  local empty_sha
+  empty_sha="$(printf '' | sha256sum | awk '{print tolower($1)}')"
+  printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","auth_passthrough":false,"push_enabled":false,"git_push_max_bytes":134217728,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false,"repo_allowlist_sha256":"%s","repo_blocklist_sha256":"%s"}\n' \
+    "$empty_sha" "$empty_sha" > "$jfile"
+
+  (cd "${repo_root}" && go build -o "$real_bin" ./gitrelay)
+
+  # 1. Valid config with real binary reports [OK] config:
+  printf 'LISTEN_ADDR=127.0.0.1:8080\nMAX_CONCURRENT=8\nREQUEST_BURST=20\n' > "$envf"
+  local out=""
+  # Note: healthcheck against real_bin will fail (no server listening), so check [OK] config: directly
+  out="$(CURL_BIN="$curl_stub" STUB_JOURNAL_FILE="$jfile" run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$real_bin" 2>&1 || true)"
+  grep -Fq "[OK] config: valid (${envf})" <<< "$out"
+
+  # 2. Invalid numeric limits (MAX_CONCURRENT=0, REQUEST_BURST=10001) report [FAIL] config: and return non-zero
+  printf 'LISTEN_ADDR=127.0.0.1:8080\nMAX_CONCURRENT=0\nREQUEST_BURST=10001\n' > "$envf"
+  local rc=0
+  out="$(CURL_BIN="$curl_stub" STUB_JOURNAL_FILE="$jfile" run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$real_bin" 2>&1)" || rc=$?
+  if (( rc == 0 )); then
+    echo "expected status to fail on invalid numeric settings" >&2
+    return 1
+  fi
+  grep -Fq '[FAIL] config:' <<< "$out"
+  grep -Fq 'MAX_CONCURRENT must be an integer from 1 to 10000, got "0"' <<< "$out"
+  grep -Fq 'REQUEST_BURST must be an integer from 1 to 10000, got "10001"' <<< "$out"
+
+  # 3. Legacy binary reports [WARN] config: and still succeeds
+  printf 'LISTEN_ADDR=127.0.0.1:8080\n' > "$envf"
+  out="$(CURL_BIN="$curl_stub" STUB_JOURNAL_FILE="$jfile" run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin_legacy")"
+  grep -Fq '[WARN] config: skipped (' <<< "$out"
+  grep -Fq 'Summary: failures=0, warnings=1' <<< "$out"
+}
+
+test_preflight_blocks_feature_policy_and_upgrade_before_mutation() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.1.0" "pass"
+  local envf="${dir}/gitrelay.env"
+  local bin="${dir}/bin/gitrelay"
+  local sc_log="${dir}/systemctl.log"
+  local real_bin="${dir}/bin/gitrelay-real"
+  (cd "${repo_root}" && go build -o "$real_bin" ./gitrelay)
+
+  # 1. feature enable aborts before modifying ENV_FILE or restarting when preflight fails
+  #    and rewrites temporary filename to ENV_FILE in line diagnostics
+  printf 'LISTEN_ADDR=127.0.0.1:8080\nUNKNOWN_BOGUS_KEY=1\nMAX_CONCURRENT=0\n' > "$envf"
+  : > "$sc_log"
+  local err_out=""
+  if err_out="$(
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" feature enable --skip-caddy-check --env-file "$envf" --bin "$real_bin" release-download 2>&1
+  )"; then
+    echo "expected feature enable to fail preflight validation" >&2
+    return 1
+  fi
+  grep -Fq 'preflight config validation failed' <<< "$err_out"
+  grep -Fq "${envf}:2: unknown configuration key" <<< "$err_out"
+  if grep -Fq '.tmp.' <<< "$err_out"; then
+    echo "preflight error should not expose .tmp.XXXXXX path: ${err_out}" >&2
+    return 1
+  fi
+  if grep -q 'ENABLE_RELEASE_DOWNLOAD' "$envf"; then
+    echo "ENV_FILE should not have been modified on preflight failure" >&2
+    return 1
+  fi
+  if grep -q '^restart gitrelay$' "$sc_log"; then
+    echo "systemctl restart gitrelay should not have been called on preflight failure" >&2
+    return 1
+  fi
+
+  # 2. policy allow-add aborts before modifying ENV_FILE or restarting when preflight fails
+  printf 'LISTEN_ADDR=127.0.0.1:8080\nREQUEST_BURST=0\n' > "$envf"
+  : > "$sc_log"
+  if err_out="$(
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$real_bin" "my-org/*" 2>&1
+  )"; then
+    echo "expected policy allow-add to fail preflight validation" >&2
+    return 1
+  fi
+  grep -Fq 'preflight config validation failed' <<< "$err_out"
+  grep -Fq 'REQUEST_BURST must be an integer from 1 to 10000, got "0"' <<< "$err_out"
+  if grep -q 'ALLOWED_REPOS' "$envf"; then
+    echo "ENV_FILE should not have been modified on policy preflight failure" >&2
+    return 1
+  fi
+  if grep -q '^restart gitrelay$' "$sc_log"; then
+    echo "systemctl restart gitrelay should not have been called on policy preflight failure" >&2
+    return 1
+  fi
+
+  # 3. upgrade aborts before backing up, replacing BIN_PATH, or restarting when candidate binary rejects ENV_FILE
+  make_stub_gitrelay "$bin" "v0.1.0" "pass" "pass"
+  local rel_fail="${dir}/rel-fail"
+  mkdir -p "$rel_fail"
+  make_stub_gitrelay "${rel_fail}/gitrelay-linux-amd64" "v0.2.0" "pass" "fail"
+  (cd "$rel_fail" && sha256sum "gitrelay-linux-amd64" > SHA256SUMS)
+  : > "$sc_log"
+  if err_out="$(
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    STUB_ARCH="x86_64" \
+    STUB_RELEASE_DIR="$rel_fail" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" --base-url "https://relay.example.com/releases/v0.2.0" v0.2.0 2>&1
+  )"; then
+    echo "expected upgrade to abort when candidate binary fails check-config" >&2
+    return 1
+  fi
+  grep -Fq 'upgrade aborted before replacing' <<< "$err_out"
+  if [[ -e "${bin}.bak" ]]; then
+    echo "backup binary should not have been created on upgrade preflight failure" >&2
+    return 1
+  fi
+  "$bin" --version | grep -q 'v0.1.0'
+  if grep -q '^restart gitrelay$' "$sc_log"; then
+    echo "systemctl restart gitrelay should not have been called on upgrade preflight failure" >&2
+    return 1
+  fi
+
+  # 4. upgrade with legacy candidate binary (exit 2) warns and still completes upgrade
+  local rel_legacy="${dir}/rel-legacy"
+  mkdir -p "$rel_legacy"
+  make_stub_gitrelay "${rel_legacy}/gitrelay-linux-amd64" "v0.1.5" "pass" "legacy"
+  (cd "$rel_legacy" && sha256sum "gitrelay-linux-amd64" > SHA256SUMS)
+  : > "$sc_log"
+  local up_out=""
+  up_out="$(
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    STUB_ARCH="x86_64" \
+    STUB_RELEASE_DIR="$rel_legacy" \
+    run_ops "$dir" upgrade --bin "$bin" --env-file "$envf" --base-url "https://relay.example.com/releases/v0.1.5" v0.1.5 2>&1
+  )"
+  grep -Fq 'does not support check-config; skipping preflight config validation' <<< "$up_out"
+  grep -Fq 'upgraded:' <<< "$up_out"
+  "$bin" --version | grep -q 'v0.1.5'
+
+  # 5. rollback aborts before replacing BIN_PATH or restarting when backup binary rejects ENV_FILE
+  make_stub_gitrelay "$bin" "v0.2.0" "pass" "pass"
+  make_stub_gitrelay "${bin}.bak" "v0.1.9" "pass" "fail"
+  : > "$sc_log"
+  if err_out="$(
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" rollback --bin "$bin" --env-file "$envf" 2>&1
+  )"; then
+    echo "expected rollback to abort when backup binary fails check-config" >&2
+    return 1
+  fi
+  grep -Fq 'rollback aborted before replacing' <<< "$err_out"
+  "$bin" --version | grep -q 'v0.2.0'
+  if grep -q '^restart gitrelay$' "$sc_log"; then
+    echo "systemctl restart gitrelay should not have been called on rollback preflight failure" >&2
+    return 1
+  fi
+
+  # 6. rollback with legacy backup binary (exit 2) warns and still completes rollback
+  make_stub_gitrelay "${bin}.bak" "v0.1.0" "pass" "legacy"
+  : > "$sc_log"
+  local rb_out=""
+  rb_out="$(
+    STUB_SYSTEMCTL_LOG="$sc_log" \
+    run_ops "$dir" rollback --bin "$bin" --env-file "$envf" 2>&1
+  )"
+  grep -Fq 'backup binary does not support check-config; skipping preflight config validation' <<< "$rb_out"
+  grep -Fq 'rolled back:' <<< "$rb_out"
+  "$bin" --version | grep -q 'v0.1.0'
+}
+
 run_test "runner enforces errexit in test subshells" test_runner_enforces_errexit_in_subshell
 run_test "help documents new commands and flags" test_help_output
 run_test "upgrade succeeds on x86_64/amd64 with backup and atomic swap" test_upgrade_success_amd64
@@ -4349,5 +4702,8 @@ run_test "status detects policy rule drift via canonical SHA-256 digests and ign
 run_test "status detects LISTEN_ADDR and GIT_PUSH_MAX_BYTES runtime drift" test_status_runtime_drift_listen_addr_and_push_max_bytes
 run_test "feature and policy commands reconcile live runtime drift and verify policy digests" test_feature_and_policy_reconcile_live_runtime_drift
 run_test "policy list, modify, and status report deterministic shadowing and deny-all warnings" test_policy_shadowing_warnings_list_modify_and_status
+run_test "check-config subcommand validates env files, handles legacy binaries, and uses safe AWK fallback" test_check_config_subcommand_and_awk_fallback
+run_test "status runs check-config and fails on invalid numeric limits while warning on legacy binaries" test_status_check_config_and_invalid_numeric_limits
+run_test "preflight check-config blocks feature, policy, and upgrade mutations before touching live files or restarting" test_preflight_blocks_feature_policy_and_upgrade_before_mutation
 
 finish_tests

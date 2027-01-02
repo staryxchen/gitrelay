@@ -88,7 +88,7 @@ systemctl status gitrelay --no-pager
 )
 ```
 
-服务默认监听 `127.0.0.1:8080`，无需额外环境变量即可启动。调整配置可参考 `deploy/gitrelay.env.example` 创建 `/etc/gitrelay/gitrelay.env`，修改后建议先执行 `gitrelay check-config --env-file /etc/gitrelay/gitrelay.env` 校验环境变量语法、未知配置键与跨字段约束（不会绑定 `LISTEN_ADDR` 或影响运行中的服务），确认通过后再执行 `systemctl restart gitrelay`。`deploy/gitrelay.service` 已配置非 root 动态用户、只读根目录及低配资源上限（`GOMEMLIMIT=128MiB`、`MemoryHigh=128M`、`MemoryMax=192M`、`CPUQuota=100%`、`Nice=5`、`TasksMax=64`）。
+服务默认监听 `127.0.0.1:8080`，无需额外环境变量即可启动。调整配置可参考 `deploy/gitrelay.env.example` 创建 `/etc/gitrelay/gitrelay.env`，修改后建议先执行 `./scripts/ops.sh check-config`（或 `gitrelay check-config --env-file /etc/gitrelay/gitrelay.env`）校验环境变量语法、未知配置键与跨字段约束（不会绑定 `LISTEN_ADDR` 或影响运行中的服务），确认通过后再执行 `systemctl restart gitrelay`。`deploy/gitrelay.service` 已配置 `RestartPreventExitStatus=78`（`ExecStart` 在绑定端口前校验配置，遇到配置错误输出结构化错误日志并以 `78` / `EX_CONFIG` 退出，由 systemd 直接进入 `failed` 状态，避免 `RestartSec=3s` 无限重启循环）、非 root 动态用户、只读根目录及低配资源上限（`GOMEMLIMIT=128MiB`、`MemoryHigh=128M`、`MemoryMax=192M`、`CPUQuota=100%`、`Nice=5`、`TasksMax=64`）。
 
 ## 2. 接入宿主机 Caddy 2
 
@@ -348,7 +348,7 @@ systemctl restart gitrelay
 ./scripts/ops.sh status
 ```
 
-`gitrelay check-config` 不会绑定 `LISTEN_ADDR` 或打开网络套接字：配置合法时向 `stdout` 打印生效的非敏感配置摘要（监听地址、限流/请求体上限、功能开关与仓库策略规则计数）并退出 `0`；存在任意非法配置时按固定顺序向 `stderr` 一次性列出全部出错变量及带引号的原始值并退出 `1`，便于一次修完再重启。重启后确认 `./scripts/ops.sh status` 输出中的 `[OK] features:` 与预期一致（若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`）。
+`gitrelay check-config` 不会绑定 `LISTEN_ADDR` 或打开网络套接字：配置合法时向 `stdout` 打印生效的非敏感配置摘要（监听地址、限流/请求体上限、功能开关与仓库策略规则计数）并退出 `0`；存在任意非法配置时按固定顺序向 `stderr` 一次性列出全部出错变量及带引号的原始值并退出 `78`（`EX_CONFIG`；服务启动遇到非法配置同样退出 `78`，文件不可读等运行/IO 错误退出 `1`，CLI 参数错误退出 `2`），便于一次修完再重启。`./scripts/ops.sh check-config` 会以干净环境调用 `gitrelay check-config` 预检配置，`ops.sh feature`、`ops.sh policy`、`ops.sh upgrade` 与 `ops.sh rollback` 也会在替换线上文件或重启服务前自动执行预检。重启后确认 `./scripts/ops.sh status` 输出中的 `[OK] config:` 与 `[OK] features:` 均与预期一致（若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true`）。
 
 ### 5.3 配置仓库白名单与黑名单（`ALLOWED_REPOS` / `BLOCKED_REPOS`）
 
@@ -420,7 +420,7 @@ curl -fsS https://relay.example.com/
 
 ### 6.2 常用排查命令
 
-`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay --version` 二进制版本、`/etc/gitrelay/gitrelay.env` 中各可选能力开关状态（`features:`）与仓库访问策略状态（`repo_policy:`，规则不合法时输出 `[WARN]`）、`gitrelay healthcheck`、回环 `/metrics` 摘要（含存在时的推送、Release/Archive/Raw 下载、Git LFS、Release/Tag 元数据与仓库策略拒绝计数，对应 `receive_pack`、`release_downloads`、`archive_downloads`、`raw_downloads`、`lfs_batch`、`lfs_downloads`、`release_metadata`、`rejected_repo_policy`）、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`；若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true` 跳过 Caddy 单元、`:443` 监听与 `Caddyfile` 白名单检查，同时保留全部 `gitrelay` 检查项：
+`scripts/ops.sh status` 一次汇总 `gitrelay` 与 Caddy 的 `systemd` 状态、`gitrelay --version` 二进制版本、`gitrelay check-config` 离线配置校验（`[OK] config:` / `[FAIL] config:`，覆盖数值上限、未知键与跨字段约束）、`/etc/gitrelay/gitrelay.env` 中各可选能力开关状态（`features:`）与仓库访问策略状态（`repo_policy:`，规则不合法时输出 `[WARN]`）、`gitrelay healthcheck`、回环 `/metrics` 摘要（含存在时的推送、Release/Archive/Raw 下载、Git LFS、Release/Tag 元数据与仓库策略拒绝计数，对应 `receive_pack`、`release_downloads`、`archive_downloads`、`raw_downloads`、`lfs_batch`、`lfs_downloads`、`release_metadata`、`rejected_repo_policy`）、`:443` 监听数量、当前白名单，以及最近 `journalctl -u gitrelay` 中的错误与告警条目。任一项 `[FAIL]` 时退出码非 `0`；若宿主机使用 Nginx 等非 Caddy 反代，可传入 `--skip-caddy-check` 或设置 `SKIP_CADDY_CHECK=true` 跳过 Caddy 单元、`:443` 监听与 `Caddyfile` 白名单检查，同时保留全部 `gitrelay` 检查项：
 
 ```sh
 ./scripts/ops.sh status
@@ -432,6 +432,7 @@ SKIP_CADDY_CHECK=true ./scripts/ops.sh status
 也可以分别手工查看或预检配置：
 
 ```sh
+./scripts/ops.sh check-config
 /usr/local/bin/gitrelay check-config --env-file /etc/gitrelay/gitrelay.env
 systemctl status gitrelay --no-pager
 journalctl -u gitrelay -n 50 --no-pager
