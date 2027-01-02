@@ -3451,7 +3451,7 @@ EOF
     CURL_BIN="$curl_stub" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
-  grep -q '^\[OK\] repo_policy: allow=my-org/\*,golang/go block=my-org/huge$' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\*,golang/go block=my-org/huge mode=allowlist-with-blocklist$' <<< "$out"
   grep -q '\[OK\] metrics (http://127\.0\.0\.1:8080/metrics): requests=42 active=1 upstream_errors=0 uptime_s=120 rejected_repo_policy=7' <<< "$out"
 
   # 2. Empty policy
@@ -3460,7 +3460,7 @@ EOF
     CURL_BIN="$curl_stub" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
-  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty)$' <<< "$out"
+  grep -q '^\[OK\] repo_policy: allow=(empty) block=(empty) mode=unrestricted$' <<< "$out"
 
   # 3. Malformed policy emits [WARN]
   printf 'ALLOWED_REPOS=*/*\nBLOCKED_REPOS=good/repo\n' > "$envf"
@@ -3468,7 +3468,127 @@ EOF
     CURL_BIN="$curl_stub" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
-  grep -q '^\[WARN\] repo_policy: allow=invalid block=good/repo (invalid rule in ALLOWED_REPOS: \*/\*)$' <<< "$out"
+  grep -q '^\[WARN\] repo_policy: allow=invalid block=good/repo mode=invalid (invalid rule in ALLOWED_REPOS: \*/\*)$' <<< "$out"
+}
+
+test_policy_shadowing_warnings_list_modify_and_status() {
+  local dir="$1"
+  setup_stub_env "$dir" "v0.2.0" "pass"
+  local bin="${dir}/bin/gitrelay"
+  local envf="${dir}/gitrelay.env"
+  local curl_stub="${dir}/stubs/curl_metrics"
+  make_stub_curl_metrics "$curl_stub" 10 0 0 60
+
+  # 1. Valid org-minus-repo exception: allowlist-with-blocklist, zero warnings across list & status
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+ALLOWED_REPOS=my-org/*
+BLOCKED_REPOS=my-org/secret
+EOF
+  local out
+  out="$(run_ops "$dir" policy list --env-file "$envf")"
+  grep -q '^REPO_POLICY_MODE=allowlist-with-blocklist$' <<< "$out"
+  if grep -q '^warning:' <<< "$out"; then
+    echo "unexpected shadowing warning for valid org-minus-repo exception: ${out}" >&2
+    return 1
+  fi
+
+  out="$(
+    CURL_BIN="$curl_stub" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[OK\] repo_policy: allow=my-org/\* block=my-org/secret mode=allowlist-with-blocklist$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=0$' <<< "$out"
+
+  # 2. allow-add shadowed by existing owner wildcard in BLOCKED_REPOS -> non-blocking warning + deny-all
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+BLOCKED_REPOS=my-org/*
+EOF
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "my-org/app"
+  )"
+  grep -q '^added: my-org/app to ALLOWED_REPOS ' <<< "$out"
+  grep -q '^warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*$' <<< "$out"
+  grep -q '^warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories$' <<< "$out"
+
+  # policy list reports deny-all and shadowing warnings
+  out="$(run_ops "$dir" policy list --env-file "$envf")"
+  grep -q '^REPO_POLICY_MODE=deny-all$' <<< "$out"
+  grep -q '^warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*$' <<< "$out"
+  grep -q '^warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories$' <<< "$out"
+
+  # status reports [WARN] repo_policy and increments warn_count
+  out="$(
+    CURL_BIN="$curl_stub" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^\[WARN\] repo_policy: allow=my-org/app block=my-org/\* mode=deny-all (ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*; all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories)$' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+
+  # 3. Adding a reachable allow rule transitions from deny-all to allowlist-with-blocklist (partial shadowing)
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy allow-add --env-file "$envf" --bin "$bin" "other/repo"
+  )"
+  grep -q '^added: other/repo to ALLOWED_REPOS ' <<< "$out"
+  grep -q '^warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*$' <<< "$out"
+  if grep -q 'relay denies all repositories' <<< "$out"; then
+    echo "unexpected deny-all warning when reachable allow rule exists: ${out}" >&2
+    return 1
+  fi
+
+  # 4. allow-remove of the only reachable rule re-triggers deny-all lockout warning
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy allow-remove --env-file "$envf" --bin "$bin" "other/repo"
+  )"
+  grep -q '^removed: other/repo from ALLOWED_REPOS ' <<< "$out"
+  grep -q '^warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/\*$' <<< "$out"
+  grep -q '^warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories$' <<< "$out"
+
+  # 5. block-clear removes shadowing warnings cleanly
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy block-clear --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^cleared: BLOCKED_REPOS ' <<< "$out"
+  if grep -q '^warning:' <<< "$out"; then
+    echo "unexpected warning after block-clear: ${out}" >&2
+    return 1
+  fi
+
+  # 6. Exact repo overlap via block-add warns and reports deny-all
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy block-add --env-file "$envf" --bin "$bin" "my-org/app"
+  )"
+  grep -q '^added: my-org/app to BLOCKED_REPOS ' <<< "$out"
+  grep -q '^warning: ALLOWED_REPOS rule my-org/app is shadowed by BLOCKED_REPOS rule my-org/app$' <<< "$out"
+  grep -q '^warning: all ALLOWED_REPOS rules are shadowed by BLOCKED_REPOS; relay denies all repositories$' <<< "$out"
+
+  # 7. block-remove removes exact overlap warning cleanly
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy block-remove --env-file "$envf" --bin "$bin" "my-org/app"
+  )"
+  grep -q '^removed: my-org/app from BLOCKED_REPOS ' <<< "$out"
+  if grep -q '^warning:' <<< "$out"; then
+    echo "unexpected warning after block-remove: ${out}" >&2
+    return 1
+  fi
+
+  # 8. allow-clear produces no warnings
+  out="$(
+    STUB_ENV_FILE="$envf" \
+    run_ops "$dir" policy allow-clear --env-file "$envf" --bin "$bin"
+  )"
+  grep -q '^cleared: ALLOWED_REPOS ' <<< "$out"
+  if grep -q '^warning:' <<< "$out"; then
+    echo "unexpected warning after allow-clear: ${out}" >&2
+    return 1
+  fi
 }
 
 test_status_metrics_bypasses_proxy_env() {
@@ -3560,5 +3680,6 @@ run_test "policy rejects malformed repository rules before touching env file or 
 run_test "policy honors FLOCK_BIN, skips Caddy checks, and rejects unsupported flags" test_policy_lock_no_caddy_and_flag_validation
 run_test "policy rolls back env file on restart, healthcheck, or startup log mismatch" test_policy_rollback_on_restart_healthcheck_and_log_mismatch
 run_test "status reports repo_policy state/warnings and rejected_repo_policy metric" test_status_reports_repo_policy_and_rejected_metric
+run_test "policy list, modify, and status report deterministic shadowing and deny-all warnings" test_policy_shadowing_warnings_list_modify_and_status
 
 finish_tests
