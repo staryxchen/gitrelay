@@ -3673,6 +3673,7 @@ func TestLandingPage(t *testing.T) {
 			"git_smart_http: https://relay.example.com/https://github.com/<owner>/<repo>.git",
 			"git_clone: git clone https://relay.example.com/https://github.com/<owner>/<repo>.git",
 			`git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
+			`git_push_instead_of: git config --global url."https://github.com/".pushInsteadOf "https://github.com/"`,
 			"  - GitHub web pages (HTML)\n",
 			"  - Private repository authentication (Authorization passthrough disabled)\n",
 			"  - git push (git-receive-pack)\n",
@@ -3787,6 +3788,8 @@ func TestLandingPage(t *testing.T) {
 			"blocked-org",
 			"blocked-repo",
 			"git push (git-receive-pack)",
+			"git_push_instead_of",
+			"pushInsteadOf",
 			"Authorization passthrough disabled",
 			"Public release asset downloads",
 			"  - Archive downloads\n",
@@ -3803,6 +3806,9 @@ func TestLandingPage(t *testing.T) {
 			"  git_clone: git clone https://relay.example.com/https://github.com/<owner>/<repo>.git",
 			`  git_instead_of: git config --global url."https://relay.example.com/https://github.com/".insteadOf "https://github.com/"`,
 		}
+		readOnlyExamples := append(append([]string(nil), baseExamples...),
+			`  git_push_instead_of: git config --global url."https://github.com/".pushInsteadOf "https://github.com/"`,
+		)
 		for _, tc := range []struct {
 			name            string
 			authPassthrough bool
@@ -3819,7 +3825,7 @@ func TestLandingPage(t *testing.T) {
 		}{
 			{
 				name:         "all_disabled",
-				wantExamples: baseExamples,
+				wantExamples: readOnlyExamples,
 				wantUnsupported: []string{
 					"  - GitHub web pages (HTML)",
 					"  - Private repository authentication (Authorization passthrough disabled)",
@@ -3850,7 +3856,7 @@ func TestLandingPage(t *testing.T) {
 			{
 				name:            "release_only",
 				releaseDownload: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  release_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
 				),
 				wantUnsupported: []string{
@@ -3868,7 +3874,7 @@ func TestLandingPage(t *testing.T) {
 			{
 				name:            "archive_only",
 				archiveDownload: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  archive_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz",
 				),
 				wantUnsupported: []string{
@@ -3887,7 +3893,7 @@ func TestLandingPage(t *testing.T) {
 				name:            "release_and_archive",
 				releaseDownload: true,
 				archiveDownload: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  release_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
 					"  archive_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/archive/<ref>.tar.gz",
 				),
@@ -3905,7 +3911,7 @@ func TestLandingPage(t *testing.T) {
 			{
 				name:        "raw_only",
 				rawDownload: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  raw_download: curl -fsS https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
 				),
 				wantUnsupported: []string{
@@ -3923,7 +3929,7 @@ func TestLandingPage(t *testing.T) {
 			{
 				name:         "lfs_only",
 				lfs:          true,
-				wantExamples: baseExamples,
+				wantExamples: readOnlyExamples,
 				wantUnsupported: []string{
 					"  - GitHub web pages (HTML)",
 					"  - Private repository authentication (Authorization passthrough disabled)",
@@ -3939,7 +3945,7 @@ func TestLandingPage(t *testing.T) {
 			{
 				name:            "release_metadata_only",
 				releaseMetadata: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  release_metadata: curl -fsS https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest",
 				),
 				wantUnsupported: []string{
@@ -3960,7 +3966,7 @@ func TestLandingPage(t *testing.T) {
 				releaseDownload: true,
 				rawDownload:     true,
 				releaseMetadata: true,
-				wantExamples: append(append([]string(nil), baseExamples...),
+				wantExamples: append(append([]string(nil), readOnlyExamples...),
 					"  release_download: curl -fO https://relay.example.com/https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>",
 					"  raw_download: curl -fsS https://relay.example.com/https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>",
 					"  release_metadata: curl -fsS https://relay.example.com/https://api.github.com/repos/<owner>/<repo>/releases/latest",
@@ -4049,6 +4055,9 @@ func TestLandingPage(t *testing.T) {
 				}
 				if tc.releaseMetadata && !strings.Contains(body, "api.github.com/repos/") {
 					t.Errorf("landing page missing api.github.com/repos/ when release_metadata is enabled:\n%s", body)
+				}
+				if tc.enablePush && (strings.Contains(strings.ToLower(body), "git_push_instead_of") || strings.Contains(strings.ToLower(body), "pushinsteadof")) {
+					t.Errorf("landing page unexpectedly contains pushInsteadOf when push is enabled:\n%s", body)
 				}
 
 				_, afterExamples, ok := strings.Cut(body, "\nexamples (replace relay.example.com with your relay host):\n")
