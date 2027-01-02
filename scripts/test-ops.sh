@@ -3994,9 +3994,10 @@ LISTEN_ADDR=127.0.0.1:8080
 ENABLE_RELEASE_DOWNLOAD=true
 EOF
 
-  # Build a journal with 1 startup line (release_download_enabled=false) followed by 600 request lines
+  # Build a journal with 1 startup line (release_download_enabled=false) followed by 3000 request lines
+  # (>180 KiB so journalctl receives SIGPIPE/141 when awk exits early on the first matching line).
   printf '{"level":"INFO","msg":"service started","listen":"127.0.0.1:8080","auth_passthrough":false,"push_enabled":false,"git_push_max_bytes":134217728,"release_download_enabled":false,"archive_download_enabled":false,"raw_download_enabled":false,"lfs_enabled":false,"release_metadata_enabled":false,"landing_page_enabled":true,"repo_allowlist_enabled":false,"repo_blocklist_enabled":false}\n' > "$jfile"
-  awk 'BEGIN { for (i = 1; i <= 600; i++) printf "{\"level\":\"INFO\",\"msg\":\"request\",\"status\":200,\"seq\":%d}\n", i }' >> "$jfile"
+  awk 'BEGIN { for (i = 1; i <= 3000; i++) printf "{\"level\":\"INFO\",\"msg\":\"request\",\"status\":200,\"seq\":%d}\n", i }' >> "$jfile"
 
   # Custom journalctl stub that honors -n N (simulating real journald tail truncation)
   # while returning the full invocation log when _SYSTEMD_INVOCATION_ID= or --since is passed without -n.
@@ -4026,7 +4027,8 @@ fi
 EOF
   chmod 0755 "$jctl_stub"
 
-  # 1. With InvocationID available, ops.sh queries by _SYSTEMD_INVOCATION_ID and detects drift past 600 lines
+  # 1. With InvocationID available, ops.sh streams _SYSTEMD_INVOCATION_ID into awk, handles SIGPIPE (141)
+  # without falling back to --since or -n, and detects drift past 3000 lines
   local out
   out="$(
     CURL_BIN="$curl_stub" \
@@ -4034,9 +4036,14 @@ EOF
     STUB_JOURNAL_FILE="$jfile" \
     STUB_JOURNAL_LOG="$j_log" \
     STUB_SYSTEMCTL_INVOCATION_ID="0123456789abcdef0123456789abcdef" \
+    STUB_SYSTEMCTL_ACTIVE_ENTER_TS="Thu 2026-01-01 00:00:00 UTC" \
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -Fq '_SYSTEMD_INVOCATION_ID=0123456789abcdef0123456789abcdef' "$j_log"
+  if grep -Fq -- '--since' "$j_log"; then
+    echo "did not expect --since fallback after _SYSTEMD_INVOCATION_ID match" >&2
+    return 1
+  fi
   grep -Fq '[WARN] features: ' <<< "$out"
   grep -Fq 'runtime drift: release_download_enabled(disk=true, running=false); run systemctl restart gitrelay' <<< "$out"
   grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
@@ -4113,6 +4120,20 @@ EOF
     run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
   )"
   grep -Fq 'runtime drift: repo_blocklist_sha256(' <<< "$out"
+  grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
+
+  # 4. If compute_repo_policy_sha256 fails while digests are present in startup log,
+  # drift check falls back to repo_allowlist_enabled / repo_blocklist_enabled booleans
+  cat > "$envf" <<'EOF'
+LISTEN_ADDR=127.0.0.1:8080
+EOF
+  out="$(
+    CURL_BIN="$curl_stub" \
+    SHA256SUM_BIN=/bin/false \
+    STUB_JOURNAL_FILE="$jfile" \
+    run_ops "$dir" status --skip-caddy-check --env-file "$envf" --bin "$bin"
+  )"
+  grep -Fq '[WARN] repo_policy: allow=(empty) block=(empty) mode=unrestricted (runtime drift: repo_allowlist_enabled(disk=false, running=true), repo_blocklist_enabled(disk=false, running=true); run systemctl restart gitrelay)' <<< "$out"
   grep -q '^Summary: failures=0, warnings=1$' <<< "$out"
 }
 

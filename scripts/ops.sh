@@ -1299,27 +1299,30 @@ read_latest_startup_log_line() {
     return 0
   fi
 
-  local j_out=""
+  local -a pipe_rc=()
   local inv_id=""
   if inv_id="$(read_systemd_unit_property gitrelay InvocationID)"; then
-    if j_out="$("$JOURNALCTL_CMD" -u gitrelay "_SYSTEMD_INVOCATION_ID=${inv_id}" --no-pager -o cat 2>/dev/null)"; then
-      grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true
+    if "$JOURNALCTL_CMD" -u gitrelay "_SYSTEMD_INVOCATION_ID=${inv_id}" --no-pager -o cat 2>/dev/null \
+      | awk '/"msg":"service started"/{print; exit}'; then
       return 0
+    else
+      pipe_rc=("${PIPESTATUS[@]}")
+      if (( (pipe_rc[0] == 0 || pipe_rc[0] == 141) && pipe_rc[1] == 0 )); then
+        return 0
+      fi
     fi
   fi
 
   local active_ts=""
   if active_ts="$(read_systemd_unit_property gitrelay ActiveEnterTimestamp)"; then
-    if j_out="$("$JOURNALCTL_CMD" -u gitrelay --since "$active_ts" --no-pager -o cat 2>/dev/null)"; then
-      grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true
+    if "$JOURNALCTL_CMD" -u gitrelay --since "$active_ts" --no-pager -o cat 2>/dev/null \
+      | awk '/"msg":"service started"/{line=$0} END{if (line != "") print line}'; then
       return 0
     fi
   fi
 
-  if ! j_out="$("$JOURNALCTL_CMD" -u gitrelay -n "$window" --no-pager -o cat 2>/dev/null)"; then
-    return 0
-  fi
-  grep '"msg":"service started"' <<< "$j_out" | tail -n 1 || true
+  "$JOURNALCTL_CMD" -u gitrelay -n "$window" --no-pager -o cat 2>/dev/null \
+    | awk '/"msg":"service started"/{line=$0} END{if (line != "") print line}' || true
 }
 
 extract_startup_log_bool() {
@@ -1467,11 +1470,11 @@ check_repo_policy_runtime_drift() {
   local disk_bool running_val running_sha disk_sha
 
   if [[ "$allow_st" == "ok" ]]; then
-    if running_sha="$(extract_startup_log_string "$started_line" "repo_allowlist_sha256")"; then
-      if disk_sha="$(compute_repo_policy_sha256 "$allow_val")"; then
-        if [[ "$running_sha" != "$disk_sha" ]]; then
-          mismatches="${mismatches:+${mismatches}, }repo_allowlist_sha256(disk=${disk_sha}, running=${running_sha})"
-        fi
+    if running_sha="$(extract_startup_log_string "$started_line" "repo_allowlist_sha256")" \
+      && disk_sha="$(compute_repo_policy_sha256 "$allow_val")" \
+      && [[ -n "$disk_sha" ]]; then
+      if [[ "$running_sha" != "$disk_sha" ]]; then
+        mismatches="${mismatches:+${mismatches}, }repo_allowlist_sha256(disk=${disk_sha}, running=${running_sha})"
       fi
     else
       disk_bool="false"
@@ -1487,11 +1490,11 @@ check_repo_policy_runtime_drift() {
   fi
 
   if [[ "$block_st" == "ok" ]]; then
-    if running_sha="$(extract_startup_log_string "$started_line" "repo_blocklist_sha256")"; then
-      if disk_sha="$(compute_repo_policy_sha256 "$block_val")"; then
-        if [[ "$running_sha" != "$disk_sha" ]]; then
-          mismatches="${mismatches:+${mismatches}, }repo_blocklist_sha256(disk=${disk_sha}, running=${running_sha})"
-        fi
+    if running_sha="$(extract_startup_log_string "$started_line" "repo_blocklist_sha256")" \
+      && disk_sha="$(compute_repo_policy_sha256 "$block_val")" \
+      && [[ -n "$disk_sha" ]]; then
+      if [[ "$running_sha" != "$disk_sha" ]]; then
+        mismatches="${mismatches:+${mismatches}, }repo_blocklist_sha256(disk=${disk_sha}, running=${running_sha})"
       fi
     else
       disk_bool="false"
