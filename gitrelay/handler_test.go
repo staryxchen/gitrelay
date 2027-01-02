@@ -4896,6 +4896,135 @@ func TestGitBodyMaxDurationTimeoutReleasesSlots(t *testing.T) {
 	}
 }
 
+func TestIdleTimeoutReaderHardDeadlineAndThroughput(t *testing.T) {
+	newReader := func(src io.Reader, timeout, maxDuration time.Duration, minBytesPerSec int64, nowFn func() time.Time) *idleTimeoutReader {
+		return &idleTimeoutReader{
+			r:              src,
+			rc:             http.NewResponseController(httptest.NewRecorder()),
+			timeout:        timeout,
+			maxDuration:    maxDuration,
+			minBytesPerSec: minBytesPerSec,
+			now:            nowFn,
+		}
+	}
+
+	t.Run("pre_read_hard_deadline", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		src := &steppedChunkReader{
+			steps: []struct {
+				data  string
+				onEnd func()
+			}{
+				{data: "first"},
+				{data: "second"},
+			},
+		}
+		r := newReader(src, 10*time.Second, 30*time.Second, 0, func() time.Time { return now })
+
+		buf := make([]byte, 32)
+		n, err := r.Read(buf)
+		if err != nil || string(buf[:n]) != "first" {
+			t.Fatalf("first Read=(%d, %v, %q), want (5, nil, %q)", n, err, string(buf[:n]), "first")
+		}
+		if r.timedOut.Load() {
+			t.Fatal("timedOut=true after first read, want false")
+		}
+
+		now = now.Add(30 * time.Second)
+		n, err = r.Read(buf)
+		if n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("second Read=(%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
+		}
+		if !r.timedOut.Load() {
+			t.Fatal("timedOut=false after pre-read hardDeadline, want true")
+		}
+		if src.idx != 1 {
+			t.Fatalf("underlying Read calls=%d, want 1 (must not read past hardDeadline)", src.idx)
+		}
+	})
+
+	t.Run("post_read_hard_deadline", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		src := &steppedChunkReader{
+			steps: []struct {
+				data  string
+				onEnd func()
+			}{
+				{
+					data: "slow-chunk",
+					onEnd: func() {
+						now = now.Add(30 * time.Second)
+					},
+				},
+			},
+		}
+		r := newReader(src, 10*time.Second, 30*time.Second, 0, func() time.Time { return now })
+
+		buf := make([]byte, 32)
+		n, err := r.Read(buf)
+		if n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Read=(%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
+		}
+		if !r.timedOut.Load() {
+			t.Fatal("timedOut=false after post-read hardDeadline, want true")
+		}
+	})
+
+	t.Run("throughput_just_above_threshold_resets_window", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		const (
+			timeout        = 10 * time.Second
+			minBytesPerSec = 1024
+		)
+		src := &steppedChunkReader{
+			steps: []struct {
+				data  string
+				onEnd func()
+			}{
+				// t=0s: initial chunk inside grace window.
+				{data: strings.Repeat("a", 1024)},
+				// t=20s: grace window elapsed (20s * 1024 B/s = 20480 B required); 1024+19457 = 20481 B (1 B above floor).
+				{data: strings.Repeat("b", 19457)},
+				// t=30s: next 10s window (10240 B required); exact threshold resets window again.
+				{data: strings.Repeat("c", 10240)},
+				// t=40s: next 10s window; 10239 B (1 B below floor) proves prior window bytes were reset.
+				{data: strings.Repeat("d", 10239)},
+			},
+		}
+		r := newReader(src, timeout, 5*time.Minute, minBytesPerSec, func() time.Time { return now })
+
+		buf := make([]byte, 32<<10)
+		if n, err := r.Read(buf); err != nil || n != 1024 {
+			t.Fatalf("read 1=(%d, %v), want (1024, nil)", n, err)
+		}
+
+		now = now.Add(2 * timeout)
+		if n, err := r.Read(buf); err != nil || n != 19457 {
+			t.Fatalf("read 2 (just above floor)=(%d, %v), want (19457, nil)", n, err)
+		}
+		if r.timedOut.Load() || r.windowBytes != 0 || !r.windowStart.Equal(now) {
+			t.Fatalf("after read 2: timedOut=%v windowBytes=%d windowStart=%v, want false/0/%v", r.timedOut.Load(), r.windowBytes, r.windowStart, now)
+		}
+
+		now = now.Add(timeout)
+		if n, err := r.Read(buf); err != nil || n != 10240 {
+			t.Fatalf("read 3 (at floor)=(%d, %v), want (10240, nil)", n, err)
+		}
+		if r.timedOut.Load() || r.windowBytes != 0 || !r.windowStart.Equal(now) {
+			t.Fatalf("after read 3: timedOut=%v windowBytes=%d windowStart=%v, want false/0/%v", r.timedOut.Load(), r.windowBytes, r.windowStart, now)
+		}
+
+		now = now.Add(timeout)
+		n, err := r.Read(buf)
+		if n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("read 4 (below floor)=(%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
+		}
+		if !r.timedOut.Load() {
+			t.Fatal("timedOut=false after below-floor window, want true")
+		}
+	})
+}
+
 func mustRepoPolicy(t *testing.T, allowed, blocked string) repoPolicy {
 	t.Helper()
 	ao, ar, err := parseRepoRules("ALLOWED_REPOS", allowed)
